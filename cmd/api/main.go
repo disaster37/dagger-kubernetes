@@ -1719,6 +1719,7 @@ func createProvider(cfg *domain.Config, clientset kubernetes.Interface, logger *
 		RegistryMirrors:     cfg.Fleet.EngineRegistryMirrors,
 		MirrorHTTP:          cfg.Fleet.EngineRegistryMirrorsHTTP,
 		ImageCacheMirrors:   cfg.ImageCache.Mirrors,
+		PublicURL:           cfg.Server.PublicURL,
 	}
 
 	return repository.NewK8sProvider(clientset, k8sCfg), nil

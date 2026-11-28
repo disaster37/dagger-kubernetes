@@ -1902,3 +1902,36 @@ func TestK8sSetVersionIdleSincePreservesLabels(t *testing.T) {
 		t.Errorf("label version = %q, want %q", sts.Labels[engineLabelVersion], testEngineVersion)
 	}
 }
+
+// TestK8sEngineCloudURL proves engine pods get DAGGER_CLOUD_URL pointing at
+// this platform, so the engine's cache events (the remote cache's export
+// roots) reach the supervisor instead of api.dagger.cloud. An operator's
+// explicit engine_extra_env value wins.
+func TestK8sEngineCloudURL(t *testing.T) {
+	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.PublicURL = "https://dagger.example.test"
+	})
+	container := ensureEngineSet(t, p, cs).Spec.Template.Spec.Containers[0]
+	env := envByName(container.Env, "DAGGER_CLOUD_URL")
+	if env == nil || env.Value != "https://dagger.example.test" {
+		t.Fatalf("DAGGER_CLOUD_URL = %+v, want https://dagger.example.test", env)
+	}
+
+	p, cs = defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.PublicURL = "https://dagger.example.test"
+		cfg.ExtraEnv = map[string]string{"DAGGER_CLOUD_URL": "https://override.example.test"}
+	})
+	container = ensureEngineSet(t, p, cs).Spec.Template.Spec.Containers[0]
+	count := 0
+	for _, e := range container.Env {
+		if e.Name == "DAGGER_CLOUD_URL" {
+			count++
+			if e.Value != "https://override.example.test" {
+				t.Errorf("DAGGER_CLOUD_URL = %q, want the operator override", e.Value)
+			}
+		}
+	}
+	if count != 1 {
+		t.Errorf("DAGGER_CLOUD_URL appears %d times, want 1", count)
+	}
+}

@@ -76,6 +76,7 @@ type K8sProviderConfig struct {
 	MirrorHTTP          []string                       // engine.json: registries["<mirror>"].http = true
 	ImageCacheMirrors   []domain.ImageCacheMirror      // engine-image routing through TLS image-cache mirrors
 	RemoteCacheURL      string                         // engine.json remoteCache.url (>= v1.0.0-beta.28 only)
+	PublicURL           string                         // DAGGER_CLOUD_URL injected into engine pods (OTLP/engine-events target)
 	RemoteCacheToken    string                         // legacy shared DAGGER_CLOUD_TOKEN (single-org shared mode)
 	OrgTokenProvider    func(ctx context.Context, orgID string) (string, error)
 }
@@ -351,6 +352,14 @@ func (p *K8sProvider) engineEnv() []corev1.EnvVar {
 		})
 	case p.cfg.RemoteCacheToken != "":
 		env = append(env, corev1.EnvVar{Name: "DAGGER_CLOUD_TOKEN", Value: p.cfg.RemoteCacheToken})
+	}
+	// The engine exports its cache events to DAGGER_CLOUD_URL (engine events
+	// are how the remote cache service learns which entries to export). Point
+	// it at this platform unless the operator overrode it explicitly.
+	if p.cfg.PublicURL != "" {
+		if _, set := p.cfg.ExtraEnv["DAGGER_CLOUD_URL"]; !set {
+			env = append(env, corev1.EnvVar{Name: "DAGGER_CLOUD_URL", Value: p.cfg.PublicURL})
+		}
 	}
 	for _, name := range sortedKeys(p.cfg.ExtraEnv) {
 		env = append(env, corev1.EnvVar{Name: name, Value: p.cfg.ExtraEnv[name]})
