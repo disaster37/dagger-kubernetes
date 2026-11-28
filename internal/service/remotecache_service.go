@@ -131,6 +131,7 @@ func (s *RemoteCacheService) RecordCacheRoots(refs []CacheRootRef) {
 		set.seen[ref.Number] = ref.Recipe
 		set.order = append(set.order, ref)
 	}
+	s.logger.WithField("count", len(refs)).Info("remote cache: recorded engine cache roots")
 }
 
 // cacheRoots returns the roots learned for cacheID, in arrival order.
