@@ -1323,14 +1323,14 @@ func TestSyncCASecretLoopImmediateAndNotify(t *testing.T) {
 // (server.internal_control_url) in its bare, .svc and cluster-domain forms.
 func TestInternalServiceSANsCoverInternalControlHost(t *testing.T) {
 	sans := internalServiceSANs(
-		"https://dagger-kubernetes-test-dagger-kubernetes-control.dagger-kubernetes-test.svc:80",
+		"https://example-control.example.svc:80",
 		"",
 		"cluster.local",
 	)
 	want := []string{
-		"dagger-kubernetes-test-dagger-kubernetes-control.dagger-kubernetes-test.svc",
-		"dagger-kubernetes-test-dagger-kubernetes-control",
-		"dagger-kubernetes-test-dagger-kubernetes-control.dagger-kubernetes-test.svc.cluster.local",
+		"example-control.example.svc",
+		"example-control",
+		"example-control.example.svc.cluster.local",
 	}
 	for _, w := range want {
 		found := false
