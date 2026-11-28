@@ -1903,6 +1903,29 @@ func TestK8sSetVersionIdleSincePreservesLabels(t *testing.T) {
 	}
 }
 
+// TestK8sEngineCloudURLFallback proves an engine pod still gets a pinned
+// DAGGER_CLOUD_URL when server.public_url is empty: it falls back to the
+// remote-cache base URL so the org token is never sent to the engine's
+// api.dagger.cloud default.
+func TestK8sEngineCloudURLFallback(t *testing.T) {
+	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.RemoteCacheURL = "https://control.internal.example.test"
+	})
+	container := ensureEngineSet(t, p, cs).Spec.Template.Spec.Containers[0]
+	env := envByName(container.Env, "DAGGER_CLOUD_URL")
+	if env == nil || env.Value != "https://control.internal.example.test" {
+		t.Fatalf("DAGGER_CLOUD_URL = %+v, want https://control.internal.example.test", env)
+	}
+
+	// No public URL and no remote-cache base: the key is left unset (no
+	// pinning to a made-up host), never defaulted to api.dagger.cloud by us.
+	p, cs = defaultK8sProvider()
+	container = ensureEngineSet(t, p, cs).Spec.Template.Spec.Containers[0]
+	if env := envByName(container.Env, "DAGGER_CLOUD_URL"); env != nil {
+		t.Fatalf("DAGGER_CLOUD_URL = %+v, want absent when no base URL is configured", env)
+	}
+}
+
 // TestK8sEngineCloudURL proves engine pods get DAGGER_CLOUD_URL pointing at
 // this platform, so the engine's cache events (the remote cache's export
 // roots) reach the supervisor instead of api.dagger.cloud. An operator's

@@ -353,14 +353,21 @@ func (p *K8sProvider) engineEnv() []corev1.EnvVar {
 	case p.cfg.RemoteCacheToken != "":
 		env = append(env, corev1.EnvVar{Name: "DAGGER_CLOUD_TOKEN", Value: p.cfg.RemoteCacheToken})
 	}
-	// The engine exports its cache events to DAGGER_CLOUD_URL (engine events
-	// are how the remote cache service learns which entries to export). Point
-	// it at this platform unless the operator overrode it explicitly.
-	if p.cfg.PublicURL != "" {
+	// The engine exports its cache events and OTLP telemetry to DAGGER_CLOUD_URL
+	// (engine events are how the remote cache service learns which entries to
+	// export). Pin it to this platform unless the operator overrode it
+	// explicitly: left unset, the engine defaults to api.dagger.cloud and would
+	// exfiltrate the org token there (CWE-201/598). Fall back to the
+	// remote-cache base URL (public, else internal) when no public URL is set.
+	cloudURL := strings.TrimSuffix(strings.TrimSpace(p.cfg.PublicURL), "/")
+	if cloudURL == "" {
+		cloudURL = strings.TrimSuffix(strings.TrimSpace(p.cfg.RemoteCacheURL), "/")
+	}
+	if cloudURL != "" {
 		_, literal := p.cfg.ExtraEnv["DAGGER_CLOUD_URL"]
 		_, sourced := p.cfg.ExtraEnvFrom["DAGGER_CLOUD_URL"]
 		if !literal && !sourced {
-			env = append(env, corev1.EnvVar{Name: "DAGGER_CLOUD_URL", Value: p.cfg.PublicURL})
+			env = append(env, corev1.EnvVar{Name: "DAGGER_CLOUD_URL", Value: cloudURL})
 		}
 	}
 	for _, name := range sortedKeys(p.cfg.ExtraEnv) {
