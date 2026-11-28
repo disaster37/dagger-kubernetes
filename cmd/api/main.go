@@ -536,7 +536,12 @@ func run(c *cli.Context) error {
 		})
 		wsDialer = repository.NewGorillaWSLeaderDialer(dynamicCA.ForwardTLSProvider())
 		if kp, ok := provider.(*repository.K8sProvider); ok {
-			kp.SetRemoteCache(fmt.Sprintf("%s/v1/engine", strings.TrimSuffix(cfg.Server.InternalControlURL, "/")), "")
+			// remoteCache.url is the BASE URL: the engine appends
+			// protocol.EnginePath ("/v1/engine"). Use the public control URL so
+			// the engine verifies the ingress's publicly trusted certificate;
+			// the internal listener's minting-CA leaf is only trusted by the
+			// supervisor's follower->leader relay.
+			kp.SetRemoteCache(remoteCacheBaseURL(cfg.Server.PublicURL, cfg.Server.InternalControlURL), "")
 			kp.SetOrgTokenProvider(func(ctx context.Context, orgID string) (string, error) {
 				return orgsSvc.EnsureToken(ctx, orgID)
 			})
@@ -1617,6 +1622,19 @@ func internalServiceSANs(internalControlURL, internalDataHost, clusterDomain str
 		}
 	}
 	return sans
+}
+
+// remoteCacheBaseURL returns the base URL an engine dials for the remote
+// cache. The engine appends /v1/engine itself, so the value must not include
+// the path. The public control URL is preferred: its certificate (cert-manager
+// / Let's Encrypt) is trusted by the engine image, while the internal
+// listener's minting-CA leaf is only trusted by the supervisor's
+// follower->leader relay.
+func remoteCacheBaseURL(publicURL, internalURL string) string {
+	if base := strings.TrimSuffix(strings.TrimSpace(publicURL), "/"); base != "" {
+		return base
+	}
+	return strings.TrimSuffix(strings.TrimSpace(internalURL), "/")
 }
 
 // hostOf extracts the hostname from a URL or host[:port] string.
