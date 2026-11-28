@@ -115,33 +115,35 @@ func (s *Server) remoteCacheNamespaceFor(orgID string) string {
 }
 
 // relayRemoteCacheWS upgrades a follower-side /v1/engine request and relays
-// frames to the leader's internal control listener (ADR-055). The leader is
-// dialed by its internal service hostname (not the advertise IP) so the
-// minting-CA leaf's SAN matches; the caller's Authorization is forwarded and
+// frames to the leader's internal control listener (ADR-055). Transport goes to
+// the leader's advertise address (the control Service does not expose the
+// internal 8082 port), while TLS verifies the internal service hostname so the
+// minting-CA leaf's SAN matches. The caller's Authorization is forwarded and
 // the leader resolves the org from that token.
 func (s *Server) relayRemoteCacheWS(ctx context.Context, c *app.RequestContext) {
 	if s.wsDialer == nil || s.leaderInfo == nil || s.internalControlPort <= 0 {
 		writeError(c, consts.StatusServiceUnavailable, "no raft leader available")
 		return
 	}
-	host := hostOnly(s.cfg.InternalControlURL)
-	if host == "" {
-		leader := s.leaderInfo.LeaderAddress()
-		host, _, _ = net.SplitHostPort(leader)
-		if host == "" {
-			host = leader
-		}
+	leader := s.leaderInfo.LeaderAddress()
+	dialHost, _, err := net.SplitHostPort(leader)
+	if err != nil || dialHost == "" {
+		dialHost = leader
 	}
-	if host == "" {
+	serverName := hostOnly(s.cfg.InternalControlURL)
+	if serverName == "" {
+		serverName = dialHost
+	}
+	if dialHost == "" {
 		writeError(c, consts.StatusServiceUnavailable, "internal control host unknown")
 		return
 	}
-	target := fmt.Sprintf("wss://%s/v1/engine", net.JoinHostPort(host, fmt.Sprintf("%d", s.internalControlPort)))
+	target := fmt.Sprintf("wss://%s/v1/engine", net.JoinHostPort(dialHost, fmt.Sprintf("%d", s.internalControlPort)))
 	headers := map[string][]string{}
 	if auth := string(c.Request.Header.Peek("Authorization")); auth != "" {
 		headers["Authorization"] = []string{auth}
 	}
-	upstream, err := s.wsDialer.Dial(ctx, target, host, headers)
+	upstream, err := s.wsDialer.Dial(ctx, target, serverName, headers)
 	if err != nil {
 		s.logger.WithError(err).Warn("remote cache leader relay dial failed")
 		writeError(c, consts.StatusBadGateway, "leader unreachable")
