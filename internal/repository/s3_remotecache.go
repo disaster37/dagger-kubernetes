@@ -91,16 +91,7 @@ func (s *S3RemoteCacheStore) PutBundle(ctx context.Context, namespace, digest st
 
 // GetBundle reads a ValueBundle JSON document.
 func (s *S3RemoteCacheStore) GetBundle(ctx context.Context, namespace, digest string) ([]byte, error) {
-	obj, err := s.client.GetObject(ctx, s.bucket, s.bundleKey(namespace, digest), minio.GetObjectOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("get remote cache bundle: %w", err)
-	}
-	defer func() { _ = obj.Close() }()
-	data, err := io.ReadAll(obj)
-	if err != nil {
-		return nil, fmt.Errorf("read remote cache bundle: %w", err)
-	}
-	return data, nil
+	return s.GetBundleByKey(ctx, s.bundleKey(namespace, digest))
 }
 
 // GetBundleByKey reads a bundle by its stored object key.
