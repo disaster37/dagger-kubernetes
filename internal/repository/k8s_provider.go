@@ -357,7 +357,9 @@ func (p *K8sProvider) engineEnv() []corev1.EnvVar {
 	// are how the remote cache service learns which entries to export). Point
 	// it at this platform unless the operator overrode it explicitly.
 	if p.cfg.PublicURL != "" {
-		if _, set := p.cfg.ExtraEnv["DAGGER_CLOUD_URL"]; !set {
+		_, literal := p.cfg.ExtraEnv["DAGGER_CLOUD_URL"]
+		_, sourced := p.cfg.ExtraEnvFrom["DAGGER_CLOUD_URL"]
+		if !literal && !sourced {
 			env = append(env, corev1.EnvVar{Name: "DAGGER_CLOUD_URL", Value: p.cfg.PublicURL})
 		}
 	}
