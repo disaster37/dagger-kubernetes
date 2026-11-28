@@ -220,6 +220,10 @@ func (c *RemoteCacheConn) handleSettle(env domain.RCEnvelope) {
 	if err := c.reply(env, domain.RCTypeSettled, domain.Settled{}); err != nil {
 		return
 	}
+	c.stateMu.Lock()
+	cacheID := c.cacheID
+	c.stateMu.Unlock()
+	c.logger.WithFields(logrus.Fields{"period": settle.Period, "roots": len(c.svc.cacheRoots(cacheID))}).Info("remote cache: engine settled")
 	c.startReadThrough()
 }
 
@@ -246,6 +250,9 @@ func (c *RemoteCacheConn) readThrough(ctx context.Context) {
 		return
 	}
 	roots := c.svc.cacheRoots(cacheID)
+	if len(roots) == 0 {
+		c.logger.WithField("cache_id", cacheID).Info("remote cache: no roots to export")
+	}
 	for len(roots) > 0 {
 		batch := roots
 		if len(batch) > exportRootsPerRequest {
