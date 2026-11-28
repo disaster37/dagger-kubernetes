@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/disaster/dagger-kubernetes/internal/domain"
 	"github.com/disaster/dagger-kubernetes/internal/repository"
 )
 
@@ -33,6 +34,25 @@ func TestCacheRootsNormalizeIdentity(t *testing.T) {
 	svc.forgetCacheRoots("cache-abc/1", []uint64{7})
 	if got := svc.cacheRoots("cache-abc"); len(got) != 1 || got[0].Number != 8 {
 		t.Fatalf("after forget = %+v, want only root 8", got)
+	}
+}
+
+func TestRecipesForStoredDropsSkippedRoots(t *testing.T) {
+	roots := []CacheRootRef{
+		{Number: 1, Recipe: "sha256:r1"},
+		{Number: 2, Recipe: "sha256:r2"},
+		{Number: 3, Recipe: "sha256:r3"},
+	}
+	skipped := []domain.SkippedRoot{{Number: 2, Reason: "not found"}}
+	got := recipesForStored(roots, skipped)
+	if len(got) != 2 || got[0] != "sha256:r1" || got[1] != "sha256:r3" {
+		t.Fatalf("recipesForStored = %v, want [r1 r3]", got)
+	}
+	if got := recipesForStored(roots, nil); len(got) != 3 {
+		t.Fatalf("recipesForStored(no skips) = %v, want all three", got)
+	}
+	if got := recipesForStored(roots, []domain.SkippedRoot{{Number: 1}, {Number: 2}, {Number: 3}}); len(got) != 0 {
+		t.Fatalf("recipesForStored(all skipped) = %v, want empty", got)
 	}
 }
 
