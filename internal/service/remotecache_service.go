@@ -32,6 +32,13 @@ type CacheRootRef struct {
 // cache identity, so a long-lived engine cannot grow it without limit.
 const maxCacheRootsPerEngine = 20000
 
+// maxTrackedCacheIDsPerNamespace bounds the number of distinct engine cache
+// identities the service tracks per cache namespace. Telemetry cache IDs are
+// attacker-influenceable span attributes, so an unbounded map would let a
+// misbehaving client grow memory without limit (CWE-400). Legitimate usage is
+// one identity per live engine, so 4096 per namespace is ample headroom.
+const maxTrackedCacheIDsPerNamespace = 4096
+
 // exportRootsPerRequest bounds the roots asked for in one export.
 const exportRootsPerRequest = 64
 
@@ -51,7 +58,7 @@ type RemoteCacheService struct {
 	quota              *QuotaService // nil = per-org cache_bytes quota not enforced
 
 	rootsMu sync.Mutex
-	roots   map[string]*cacheRootSet
+	roots   map[string]map[string]*cacheRootSet // namespace -> engine cache identity -> set
 }
 
 // cacheRootSet is the root list learned for one engine cache identity, in
@@ -76,7 +83,7 @@ func NewRemoteCacheService(index *repository.BboltCacheIndex, store *repository.
 		index: index, store: store, ttl: ttl, maxBytes: maxBytes,
 		packMaxMemberBytes: packMaxMemberBytes, gcInterval: gcInterval,
 		exportSem: semaphore.NewWeighted(int64(workers)), metrics: metrics, logger: logger,
-		roots: make(map[string]*cacheRootSet),
+		roots: make(map[string]map[string]*cacheRootSet),
 	}
 }
 
@@ -102,25 +109,36 @@ func cacheIdentity(cacheID string) string {
 	return cacheID
 }
 
-// RecordCacheRoots records the engine cache entries observed in telemetry. The
-// service exports these roots after a settle, which is how values reach the
-// cache without the engine sending them unprompted.
-func (s *RemoteCacheService) RecordCacheRoots(refs []CacheRootRef) {
-	if len(refs) == 0 {
+// RecordCacheRoots records the engine cache entries observed in telemetry for a
+// namespace (the org the trace was attributed to). The service exports these
+// roots after a settle, which is how values reach the cache without the engine
+// sending them unprompted. Roots are scoped to the namespace, never derived
+// from the span attributes alone: the connection's org token is what decides
+// where anything is stored, and this map only seeds which roots to try.
+func (s *RemoteCacheService) RecordCacheRoots(namespace string, refs []CacheRootRef) {
+	if len(refs) == 0 || namespace == "" {
 		return
 	}
 	s.rootsMu.Lock()
 	defer s.rootsMu.Unlock()
+	ns := s.roots[namespace]
+	if ns == nil {
+		ns = make(map[string]*cacheRootSet)
+		s.roots[namespace] = ns
+	}
 	for _, ref := range refs {
 		cacheID := cacheIdentity(ref.CacheID)
 		if cacheID == "" || ref.Number == 0 || ref.Recipe == "" {
 			continue
 		}
 		ref.CacheID = cacheID
-		set := s.roots[ref.CacheID]
+		set := ns[cacheID]
 		if set == nil {
+			if len(ns) >= maxTrackedCacheIDsPerNamespace {
+				continue
+			}
 			set = &cacheRootSet{seen: make(map[uint64]string)}
-			s.roots[ref.CacheID] = set
+			ns[cacheID] = set
 		}
 		if recipe, ok := set.seen[ref.Number]; ok {
 			if recipe == ref.Recipe {
@@ -145,15 +163,19 @@ func (s *RemoteCacheService) RecordCacheRoots(refs []CacheRootRef) {
 	s.logger.WithField("count", len(refs)).Info("remote cache: recorded engine cache roots")
 }
 
-// cacheRoots returns the roots learned for cacheID, in arrival order.
-func (s *RemoteCacheService) cacheRoots(cacheID string) []CacheRootRef {
+// cacheRoots returns the roots learned for namespace/cacheID, in arrival order.
+func (s *RemoteCacheService) cacheRoots(namespace, cacheID string) []CacheRootRef {
 	cacheID = cacheIdentity(cacheID)
-	if cacheID == "" {
+	if namespace == "" || cacheID == "" {
 		return nil
 	}
 	s.rootsMu.Lock()
 	defer s.rootsMu.Unlock()
-	set := s.roots[cacheID]
+	ns := s.roots[namespace]
+	if ns == nil {
+		return nil
+	}
+	set := ns[cacheID]
 	if set == nil {
 		return nil
 	}
@@ -162,10 +184,10 @@ func (s *RemoteCacheService) cacheRoots(cacheID string) []CacheRootRef {
 	return out
 }
 
-// forgetCacheRoots drops the exported roots from the cacheID's list.
-func (s *RemoteCacheService) forgetCacheRoots(cacheID string, numbers []uint64) {
+// forgetCacheRoots drops the exported roots from the namespace/cacheID list.
+func (s *RemoteCacheService) forgetCacheRoots(namespace, cacheID string, numbers []uint64) {
 	cacheID = cacheIdentity(cacheID)
-	if cacheID == "" || len(numbers) == 0 {
+	if namespace == "" || cacheID == "" || len(numbers) == 0 {
 		return
 	}
 	drop := make(map[uint64]bool, len(numbers))
@@ -174,7 +196,11 @@ func (s *RemoteCacheService) forgetCacheRoots(cacheID string, numbers []uint64) 
 	}
 	s.rootsMu.Lock()
 	defer s.rootsMu.Unlock()
-	set := s.roots[cacheID]
+	ns := s.roots[namespace]
+	if ns == nil {
+		return
+	}
+	set := ns[cacheID]
 	if set == nil {
 		return
 	}
@@ -188,7 +214,10 @@ func (s *RemoteCacheService) forgetCacheRoots(cacheID string, numbers []uint64) 
 	}
 	set.order = kept
 	if len(set.order) == 0 {
-		delete(s.roots, cacheID)
+		delete(ns, cacheID)
+		if len(ns) == 0 {
+			delete(s.roots, namespace)
+		}
 	}
 }
 

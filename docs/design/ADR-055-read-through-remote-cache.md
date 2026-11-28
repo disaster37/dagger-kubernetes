@@ -68,8 +68,12 @@ The connection is a per-connection state machine
 - `hello` must be welcomed before any service request; a duplicate `hello` is
   answered with `error`; a `settle` for an older period with
   `error{"stale settle"}`;
-- the service never selects outputs, so blobs are presigned as standalone
-  objects; packs are accepted on the wire but not produced.
+- the service never selects outputs (`export.outputs` stays empty): it uploads
+  the bundle's layer blobs via presigned PUTs, grouping blobs ≤
+  `cache.remote.pack_max_member_bytes` (default 4 MiB) into one upstream
+  `dagger-pack v1` object and presigning the larger blobs as standalone
+  objects. Packs are produced on the wire; `offer` (placing parts on the
+  engine's own entries) is the only request the service never sends.
 
 Read path: a `lookup` miss that the index knows is answered `lookedUp` with
 `status: "merging"`, a reserved `merge` id and `parts: "complete"`, then a

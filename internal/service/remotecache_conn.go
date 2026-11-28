@@ -223,7 +223,7 @@ func (c *RemoteCacheConn) handleSettle(env domain.RCEnvelope) {
 	c.stateMu.Lock()
 	cacheID := c.cacheID
 	c.stateMu.Unlock()
-	c.logger.WithFields(logrus.Fields{"period": settle.Period, "roots": len(c.svc.cacheRoots(cacheID))}).Info("remote cache: engine settled")
+	c.logger.WithFields(logrus.Fields{"period": settle.Period, "roots": len(c.svc.cacheRoots(c.namespace, cacheID))}).Info("remote cache: engine settled")
 	c.startReadThrough()
 }
 
@@ -249,7 +249,7 @@ func (c *RemoteCacheConn) readThrough(ctx context.Context) {
 	if cacheID == "" {
 		return
 	}
-	roots := c.svc.cacheRoots(cacheID)
+	roots := c.svc.cacheRoots(c.namespace, cacheID)
 	if len(roots) == 0 {
 		c.logger.WithField("cache_id", cacheID).Info("remote cache: no roots to export")
 	}
@@ -266,8 +266,8 @@ func (c *RemoteCacheConn) readThrough(ctx context.Context) {
 		for i := range batch {
 			numbers[i] = batch[i].Number
 		}
-		c.svc.forgetCacheRoots(cacheID, numbers)
-		roots = c.svc.cacheRoots(cacheID)
+		c.svc.forgetCacheRoots(c.namespace, cacheID, numbers)
+		roots = c.svc.cacheRoots(c.namespace, cacheID)
 	}
 }
 
@@ -281,10 +281,8 @@ func (c *RemoteCacheConn) exportBatch(ctx context.Context, roots []CacheRootRef)
 	reqCtx, cancel := context.WithTimeout(ctx, remoteCacheRequestTimeout)
 	defer cancel()
 	numbers := make([]uint64, len(roots))
-	recipes := make([]string, len(roots))
 	for i := range roots {
 		numbers[i] = roots[i].Number
-		recipes[i] = roots[i].Recipe
 	}
 	reply, err := c.request(reqCtx, domain.RCTypeExport, domain.Export{Roots: numbers})
 	if err != nil {
@@ -296,6 +294,14 @@ func (c *RemoteCacheConn) exportBatch(ctx context.Context, roots []CacheRootRef)
 	}
 	if len(exported.Bundle) == 0 {
 		c.logger.WithField("namespace", c.namespace).Debug("remote cache: export returned no bundle")
+		return nil
+	}
+	// A root the engine skipped is absent from the bundle, so its recipe must
+	// not alias to the bundle: a later lookup for that recipe would otherwise
+	// return a value that is not its own (wrong cache hit).
+	recipes := recipesForStored(roots, exported.Skipped)
+	if len(recipes) == 0 {
+		c.logger.WithField("namespace", c.namespace).Debug("remote cache: export skipped every root")
 		return nil
 	}
 	if _, err := c.svc.storeBundle(ctx, c.namespace, recipes, exported.Bundle); err != nil {
@@ -323,6 +329,25 @@ func (c *RemoteCacheConn) exportBatch(ctx context.Context, roots []CacheRootRef)
 		"failed":    len(uploaded.Failed),
 	}).Debug("remote cache: export stored")
 	return nil
+}
+
+// recipesForStored returns the recipe aliases to index for a stored bundle.
+// Roots the engine skipped (exported.Skipped) are absent from the bundle, so
+// their recipes are dropped: indexing them would make a later lookup for that
+// recipe return a bundle that does not contain its value.
+func recipesForStored(roots []CacheRootRef, skipped []domain.SkippedRoot) []string {
+	skip := make(map[uint64]bool, len(skipped))
+	for _, s := range skipped {
+		skip[s.Number] = true
+	}
+	recipes := make([]string, 0, len(roots))
+	for _, r := range roots {
+		if skip[r.Number] {
+			continue
+		}
+		recipes = append(recipes, r.Recipe)
+	}
+	return recipes
 }
 
 // handleLookup answers one batch of cache misses. A hit is reported as

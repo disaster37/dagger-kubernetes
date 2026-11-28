@@ -1401,7 +1401,7 @@ func (s *Server) handleOTel(signal string) app.HandlerFunc {
 				s.remoteCache.IngestCacheEvents(ctx, s.remoteCacheNamespaceFor(org.ID), batch.CacheEvents)
 			}
 			if len(batch.Roots) > 0 {
-				s.remoteCache.RecordCacheRoots(batch.Roots)
+				s.remoteCache.RecordCacheRoots(s.remoteCacheNamespaceFor(org.ID), batch.Roots)
 			}
 		}
 
