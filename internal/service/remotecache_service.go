@@ -93,6 +93,15 @@ func (s *RemoteCacheService) NewConn(namespace string, readOnly bool, send func(
 	return newRemoteCacheConn(s, namespace, readOnly, send)
 }
 
+// cacheIdentity normalizes a telemetry cache identity ("<id>/<generation>")
+// to the bare identity the engine sends in Hello.CacheID.
+func cacheIdentity(cacheID string) string {
+	if i := strings.LastIndexByte(cacheID, '/'); i > 0 {
+		return cacheID[:i]
+	}
+	return cacheID
+}
+
 // RecordCacheRoots records the engine cache entries observed in telemetry. The
 // service exports these roots after a settle, which is how values reach the
 // cache without the engine sending them unprompted.
@@ -103,9 +112,11 @@ func (s *RemoteCacheService) RecordCacheRoots(refs []CacheRootRef) {
 	s.rootsMu.Lock()
 	defer s.rootsMu.Unlock()
 	for _, ref := range refs {
-		if ref.CacheID == "" || ref.Number == 0 || ref.Recipe == "" {
+		cacheID := cacheIdentity(ref.CacheID)
+		if cacheID == "" || ref.Number == 0 || ref.Recipe == "" {
 			continue
 		}
+		ref.CacheID = cacheID
 		set := s.roots[ref.CacheID]
 		if set == nil {
 			set = &cacheRootSet{seen: make(map[uint64]string)}
@@ -136,6 +147,7 @@ func (s *RemoteCacheService) RecordCacheRoots(refs []CacheRootRef) {
 
 // cacheRoots returns the roots learned for cacheID, in arrival order.
 func (s *RemoteCacheService) cacheRoots(cacheID string) []CacheRootRef {
+	cacheID = cacheIdentity(cacheID)
 	if cacheID == "" {
 		return nil
 	}
@@ -152,6 +164,7 @@ func (s *RemoteCacheService) cacheRoots(cacheID string) []CacheRootRef {
 
 // forgetCacheRoots drops the exported roots from the cacheID's list.
 func (s *RemoteCacheService) forgetCacheRoots(cacheID string, numbers []uint64) {
+	cacheID = cacheIdentity(cacheID)
 	if cacheID == "" || len(numbers) == 0 {
 		return
 	}
