@@ -18,21 +18,25 @@ func TestCacheRootsNormalizeIdentity(t *testing.T) {
 	t.Cleanup(func() { _ = index.Close() })
 	svc := NewRemoteCacheService(index, nil, time.Hour, 0, 1, 0, time.Hour, nil, testLogger())
 
-	svc.RecordCacheRoots([]CacheRootRef{
+	svc.RecordCacheRoots("org-a", []CacheRootRef{
 		{CacheID: "cache-abc/1", Number: 7, Recipe: "sha256:r7"},
 		{CacheID: "cache-abc/1", Number: 8, Recipe: "sha256:r8"},
 		{CacheID: "other/2", Number: 9, Recipe: "sha256:r9"},
 	})
-	roots := svc.cacheRoots("cache-abc")
+	roots := svc.cacheRoots("org-a", "cache-abc")
 	if len(roots) != 2 || roots[0].Number != 7 || roots[1].Number != 8 {
-		t.Fatalf("cacheRoots(cache-abc) = %+v, want roots 7 and 8", roots)
+		t.Fatalf("cacheRoots(org-a, cache-abc) = %+v, want roots 7 and 8", roots)
 	}
-	if got := svc.cacheRoots("other"); len(got) != 1 || got[0].Number != 9 {
-		t.Fatalf("cacheRoots(other) = %+v", got)
+	if got := svc.cacheRoots("org-a", "other"); len(got) != 1 || got[0].Number != 9 {
+		t.Fatalf("cacheRoots(org-a, other) = %+v", got)
+	}
+	// A different namespace must not see the roots: the map is per-org.
+	if got := svc.cacheRoots("org-b", "cache-abc"); len(got) != 0 {
+		t.Fatalf("cacheRoots(org-b, cache-abc) = %+v, want empty (cross-org isolation)", got)
 	}
 
-	svc.forgetCacheRoots("cache-abc/1", []uint64{7})
-	if got := svc.cacheRoots("cache-abc"); len(got) != 1 || got[0].Number != 8 {
+	svc.forgetCacheRoots("org-a", "cache-abc/1", []uint64{7})
+	if got := svc.cacheRoots("org-a", "cache-abc"); len(got) != 1 || got[0].Number != 8 {
 		t.Fatalf("after forget = %+v, want only root 8", got)
 	}
 }

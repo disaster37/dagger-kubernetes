@@ -290,7 +290,7 @@ func TestRemoteCacheBeta28FakeEngine(t *testing.T) {
 
 	// Telemetry would have reported the settled period's entries; feed the
 	// exact reference the ingestion path records.
-	remoteCache.RecordCacheRoots([]service.CacheRootRef{{CacheID: "cache-x", Number: 7, Recipe: recipe}})
+	remoteCache.RecordCacheRoots(orgID, []service.CacheRootRef{{CacheID: "cache-x", Number: 7, Recipe: recipe}})
 
 	eng.send(domain.RCTypeSettle, 2, 0, domain.Settle{Period: 1, Sessions: []domain.SettleSession{{ID: "sess-1", Marker: true}}})
 	settled := eng.recvType(domain.RCTypeSettled)

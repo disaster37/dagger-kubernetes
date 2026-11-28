@@ -223,7 +223,7 @@ func (c *RemoteCacheConn) handleSettle(env domain.RCEnvelope) {
 	c.stateMu.Lock()
 	cacheID := c.cacheID
 	c.stateMu.Unlock()
-	c.logger.WithFields(logrus.Fields{"period": settle.Period, "roots": len(c.svc.cacheRoots(cacheID))}).Info("remote cache: engine settled")
+	c.logger.WithFields(logrus.Fields{"period": settle.Period, "roots": len(c.svc.cacheRoots(c.namespace, cacheID))}).Info("remote cache: engine settled")
 	c.startReadThrough()
 }
 
@@ -249,7 +249,7 @@ func (c *RemoteCacheConn) readThrough(ctx context.Context) {
 	if cacheID == "" {
 		return
 	}
-	roots := c.svc.cacheRoots(cacheID)
+	roots := c.svc.cacheRoots(c.namespace, cacheID)
 	if len(roots) == 0 {
 		c.logger.WithField("cache_id", cacheID).Info("remote cache: no roots to export")
 	}
@@ -266,8 +266,8 @@ func (c *RemoteCacheConn) readThrough(ctx context.Context) {
 		for i := range batch {
 			numbers[i] = batch[i].Number
 		}
-		c.svc.forgetCacheRoots(cacheID, numbers)
-		roots = c.svc.cacheRoots(cacheID)
+		c.svc.forgetCacheRoots(c.namespace, cacheID, numbers)
+		roots = c.svc.cacheRoots(c.namespace, cacheID)
 	}
 }
 
