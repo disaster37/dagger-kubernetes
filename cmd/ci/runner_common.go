@@ -69,7 +69,10 @@ type daggerEnvOpts struct {
 // for the pipeline view: without it the engine exports spans only at
 // completion, so per-step state never appears while a run is live.
 func daggerEnv(base []string, o *daggerEnvOpts) []string {
-	env := upsertEnv(base, "DAGGER_CLOUD_URL", o.Server)
+	// The Dagger CLI derives dagger.io/ci and ci_provider from CI=true; without
+	// it, a check/workflow run's trace looks like an interactive local run.
+	env := upsertEnv(base, "CI", "true")
+	env = upsertEnv(env, "DAGGER_CLOUD_URL", o.Server)
 	env = upsertEnv(env, "DAGGER_CLOUD_TOKEN", o.Token)
 	env = upsertEnv(env, "OTEL_EXPORTER_OTLP_TRACES_LIVE", "1")
 	if o.RunnerHost != "" {
