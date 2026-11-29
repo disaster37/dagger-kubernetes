@@ -47,8 +47,17 @@ func NewS3RemoteCacheStore(endpoint, region, accessKey, secretKey string, useSSL
 	if presignTTL <= 0 {
 		presignTTL = time.Hour
 	}
+	// SigV4 presigned URLs cannot outlive 7 days (MinIO rejects them with
+	// "Expires cannot be greater than 7 days"). The cache entry TTL is longer
+	// (retention), but a URL only has to survive one transfer.
+	if presignTTL > maxS3PresignTTL {
+		presignTTL = maxS3PresignTTL
+	}
 	return &S3RemoteCacheStore{client: client, signer: signer, bucket: bucket, prefix: strings.Trim(prefix, "/"), presignTTL: presignTTL}, nil
 }
+
+// maxS3PresignTTL is the SigV4 limit for a presigned URL's validity.
+const maxS3PresignTTL = 7 * 24 * time.Hour
 
 // orgPrefix is the canonical tenant prefix: orgs/<org_id>/<remote.prefix>/.
 func (s *S3RemoteCacheStore) orgPrefix(namespace string) string {
@@ -91,7 +100,12 @@ func (s *S3RemoteCacheStore) PutBundle(ctx context.Context, namespace, digest st
 
 // GetBundle reads a ValueBundle JSON document.
 func (s *S3RemoteCacheStore) GetBundle(ctx context.Context, namespace, digest string) ([]byte, error) {
-	obj, err := s.client.GetObject(ctx, s.bucket, s.bundleKey(namespace, digest), minio.GetObjectOptions{})
+	return s.GetBundleByKey(ctx, s.bundleKey(namespace, digest))
+}
+
+// GetBundleByKey reads a bundle by its stored object key.
+func (s *S3RemoteCacheStore) GetBundleByKey(ctx context.Context, key string) ([]byte, error) {
+	obj, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("get remote cache bundle: %w", err)
 	}

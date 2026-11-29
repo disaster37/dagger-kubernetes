@@ -1317,3 +1317,51 @@ func TestSyncCASecretLoopImmediateAndNotify(t *testing.T) {
 		t.Fatal("syncCASecretLoop did not return after cancel")
 	}
 }
+
+// TestInternalServiceSANsCoverInternalControlHost proves the minting-CA
+// internal leaf covers the hostname engines and the follower relay dial
+// (server.internal_control_url) in its bare, .svc and cluster-domain forms.
+func TestInternalServiceSANsCoverInternalControlHost(t *testing.T) {
+	sans := internalServiceSANs(
+		"https://example-control.example.svc:80",
+		"",
+		"cluster.local",
+	)
+	want := []string{
+		"example-control.example.svc",
+		"example-control",
+		"example-control.example.svc.cluster.local",
+	}
+	for _, w := range want {
+		found := false
+		for _, san := range sans {
+			if san == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("SAN %q missing from %v", w, sans)
+		}
+	}
+}
+
+// TestRemoteCacheBaseURL proves the engine config carries a base URL: the
+// engine appends /v1/engine itself, so a "/v1/engine" suffix would double the
+// path (observed live). The public URL wins because its certificate is trusted
+// by the engine, unlike the internal minting-CA leaf.
+func TestRemoteCacheBaseURL(t *testing.T) {
+	tests := []struct {
+		public, internal, want string
+	}{
+		{"https://dagger.example.test", "https://svc.ns.svc:80", "https://dagger.example.test"},
+		{"https://dagger.example.test/", "", "https://dagger.example.test"},
+		{"", "https://svc.ns.svc:80", "https://svc.ns.svc:80"},
+		{"", "", ""},
+	}
+	for _, tc := range tests {
+		if got := remoteCacheBaseURL(tc.public, tc.internal); got != tc.want {
+			t.Errorf("remoteCacheBaseURL(%q, %q) = %q, want %q", tc.public, tc.internal, got, tc.want)
+		}
+	}
+}

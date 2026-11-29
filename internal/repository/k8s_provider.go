@@ -30,21 +30,22 @@ const (
 	enginePort         = 9999
 
 	engineConfigMapName = "dagger-engine-config"
-	engineTOMLKey       = "engine.toml"
 	// engineConfigDir is the engine container's config directory and the mount
 	// target of the projected volume carrying the image-pull auth secret plus
-	// (when configured) the engine.toml ConfigMap. Projecting the ConfigMap
-	// key engineTOMLKey here lands it at /etc/dagger/engine.toml, the engine
-	// entrypoint's hard-coded --config path, so BuildKit reads the mirrors
-	// without any extra arg. The image already ships a placeholder
-	// /etc/dagger/engine.toml; the projected volume replaces the whole
-	// directory instead of bind-mounting a file under the secret mount (the
-	// latter is rejected by runc on this cluster with "not a directory").
+	// (when configured) the engine.json ConfigMap. Each StatefulSet projects
+	// only its own per-version key (engine-<version>.json) onto the file name
+	// engineConfigFileName there, so /etc/dagger/engine.json always comes from
+	// a render for that exact engine version. The engine is fatal to parse, so
+	// a shared key would let the last provisioned version crash another.
+	// The image already ships a placeholder /etc/dagger/engine.json; the
+	// projected volume replaces the whole directory instead of bind-mounting a
+	// file under the secret mount (the latter is rejected by runc on this
+	// cluster with "not a directory").
 	engineConfigDir           = "/etc/dagger"
 	engineCAMountPath         = "/usr/local/share/ca-certificates" // Dagger auto-detects CAs here on startup
 	engineImageAuthSecretName = "engine-image-auth"                // holds engine image-pull auth (.dockerconfigjson); projected into engineConfigDir
 	volumeDaggerKubernetes    = "dagger-kubernetes"
-	volumeEngineConfig        = "engine-config" // projected secret + engine.toml ConfigMap, mounted at engineConfigDir
+	volumeEngineConfig        = "engine-config" // projected secret + engine.json ConfigMap, mounted at engineConfigDir
 	volumeCABundle            = "ca-bundle"
 	volumeCASecret            = "ca-secret" // K8s Secret volume (read-only); mounted only in init container
 
@@ -71,12 +72,13 @@ type K8sProviderConfig struct {
 	ExtraEnvFrom        map[string]domain.EnvVarSource // env vars sourced from Secret keys (proxy credentials)
 	CASecret            string                         // Secret with the custom CA PEM bundle; "" = disabled
 	CAKey               string                         // key inside CASecret (default applied in NewK8sProvider)
-	Debug               bool                           // engine.toml: debug = true
-	LogFormat           string                         // engine.toml: [log] format; "" omits the section
-	RegistryMirrors     map[string][]string            // engine.toml: [registry."<host>"] mirrors
-	MirrorHTTP          []string                       // engine.toml: [registry."<mirror>"] http = true
+	Debug               bool                           // engine.json: logLevel = "debug"
+	LogFormat           string                         // supervisor-only; the engine hardcodes its text log formatter, so this is not rendered
+	RegistryMirrors     map[string][]string            // engine.json: registries["<host>"].mirrors
+	MirrorHTTP          []string                       // engine.json: registries["<mirror>"].http = true
 	ImageCacheMirrors   []domain.ImageCacheMirror      // engine-image routing through TLS image-cache mirrors
-	RemoteCacheURL      string                         // engine.toml [remoteCache] url
+	RemoteCacheURL      string                         // engine.json remoteCache.url (>= v1.0.0-beta.28 only)
+	PublicURL           string                         // DAGGER_CLOUD_URL injected into engine pods (OTLP/engine-events target)
 	RemoteCacheToken    string                         // legacy shared DAGGER_CLOUD_TOKEN (single-org shared mode)
 	OrgTokenProvider    func(ctx context.Context, orgID string) (string, error)
 }
@@ -131,8 +133,9 @@ func NewK8sProvider(clientset kubernetes.Interface, cfg K8sProviderConfig) *K8sP
 	}
 }
 
-// SetRemoteCache configures the engine.toml [remoteCache] URL and the legacy
-// shared DAGGER_CLOUD_TOKEN injected into unscoped engine pods.
+// SetRemoteCache configures the engine.json remoteCache.url (rendered only for
+// engines >= v1.0.0-beta.28) and the legacy shared DAGGER_CLOUD_TOKEN injected
+// into unscoped engine pods.
 func (p *K8sProvider) SetRemoteCache(url, token string) {
 	p.cfg.RemoteCacheURL = url
 	p.cfg.RemoteCacheToken = token
@@ -170,24 +173,26 @@ func (p *K8sProvider) serviceName(version string) string {
 	return domain.OrgServiceName(p.scope, version)
 }
 
-// renderEngineTOML renders the fleet-wide Dagger engine configuration.
-func (p *K8sProvider) renderEngineTOML() string {
-	return engineTOML{
-		Debug:           p.cfg.Debug,
-		LogFormat:       p.cfg.LogFormat,
-		RegistryMirrors: p.cfg.RegistryMirrors,
-		MirrorHTTP:      p.cfg.MirrorHTTP,
-		RemoteCacheURL:  p.cfg.RemoteCacheURL,
-	}.render()
+// renderEngineConfig renders the fleet-wide Dagger engine configuration for a
+// specific engine version. The remote cache key is version-gated because the
+// engine rejects unknown config keys fatally.
+func (p *K8sProvider) renderEngineConfig(version string) ([]byte, error) {
+	return buildEngineConfig(&p.cfg, version).render()
 }
 
 func (p *K8sProvider) EnsureStatefulSet(version, image string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Rendered once so the ConfigMap content and the pod spec always agree.
-	daggerTOML := p.renderEngineTOML()
-	if err := p.ensureEngineConfigMap(ctx, daggerTOML); err != nil {
+	// Rendered once per version so the ConfigMap key content and the pod spec
+	// always agree. Each version owns one key; writing it never touches the
+	// keys other versions' StatefulSets still project.
+	engineConfigKey := engineConfigKeyForVersion(version)
+	engineConfig, err := p.renderEngineConfig(version)
+	if err != nil {
+		return fmt.Errorf("render engine config: %w", err)
+	}
+	if err := p.ensureEngineConfigMap(ctx, engineConfigKey, engineConfig); err != nil {
 		return fmt.Errorf("ensure engine config map: %w", err)
 	}
 
@@ -198,9 +203,9 @@ func (p *K8sProvider) EnsureStatefulSet(version, image string) error {
 	name := p.stsName(version)
 	labelMap := p.engineLabels(version)
 
-	sts := p.buildStatefulSet(name, version, image, labelMap, daggerTOML)
+	sts := p.buildStatefulSet(name, version, image, labelMap, engineConfigKey, engineConfig)
 
-	_, err := p.clientset.AppsV1().StatefulSets(p.cfg.Namespace).Create(ctx, sts, metav1.CreateOptions{})
+	_, err = p.clientset.AppsV1().StatefulSets(p.cfg.Namespace).Create(ctx, sts, metav1.CreateOptions{})
 	if err != nil && apierrors.IsAlreadyExists(err) {
 		existing, getErr := p.clientset.AppsV1().StatefulSets(p.cfg.Namespace).Get(ctx, name, metav1.GetOptions{})
 		if getErr != nil {
@@ -222,9 +227,9 @@ func (p *K8sProvider) EnsureStatefulSet(version, image string) error {
 
 // buildStatefulSet renders the engine StatefulSet for a version. It always
 // starts at zero replicas; scaling is handled separately by setReplicas.
-// daggerTOML is the rendered engine.toml content ("" omits the ConfigMap
-// volume and mount).
-func (p *K8sProvider) buildStatefulSet(name, version, image string, labelMap map[string]string, daggerTOML string) *appsv1.StatefulSet {
+// engineConfigKey is this version's ConfigMap data key; engineConfig is its
+// rendered engine.json content (empty omits the ConfigMap volume and mount).
+func (p *K8sProvider) buildStatefulSet(name, version, image string, labelMap map[string]string, engineConfigKey string, engineConfig []byte) *appsv1.StatefulSet {
 	graceSec := p.cfg.TerminationGraceSec
 	privileged := p.cfg.Privileged
 	replicas := int32(0)
@@ -267,7 +272,7 @@ func (p *K8sProvider) buildStatefulSet(name, version, image string, labelMap map
 	}
 
 	containers := []corev1.Container{container}
-	volumes := p.podVolumes(daggerTOML)
+	volumes := p.podVolumes(engineConfigKey, engineConfig)
 	initContainers := p.initContainers(image)
 
 	vctSpec := corev1.PersistentVolumeClaimSpec{
@@ -353,6 +358,23 @@ func (p *K8sProvider) engineEnv() []corev1.EnvVar {
 	case p.cfg.RemoteCacheToken != "":
 		env = append(env, corev1.EnvVar{Name: "DAGGER_CLOUD_TOKEN", Value: p.cfg.RemoteCacheToken})
 	}
+	// The engine exports its cache events and OTLP telemetry to DAGGER_CLOUD_URL
+	// (engine events are how the remote cache service learns which entries to
+	// export). Pin it to this platform unless the operator overrode it
+	// explicitly: left unset, the engine defaults to api.dagger.cloud and would
+	// exfiltrate the org token there (CWE-201/598). Fall back to the
+	// remote-cache base URL (public, else internal) when no public URL is set.
+	cloudURL := strings.TrimSuffix(strings.TrimSpace(p.cfg.PublicURL), "/")
+	if cloudURL == "" {
+		cloudURL = strings.TrimSuffix(strings.TrimSpace(p.cfg.RemoteCacheURL), "/")
+	}
+	if cloudURL != "" {
+		_, literal := p.cfg.ExtraEnv["DAGGER_CLOUD_URL"]
+		_, sourced := p.cfg.ExtraEnvFrom["DAGGER_CLOUD_URL"]
+		if !literal && !sourced {
+			env = append(env, corev1.EnvVar{Name: "DAGGER_CLOUD_URL", Value: cloudURL})
+		}
+	}
 	for _, name := range sortedKeys(p.cfg.ExtraEnv) {
 		env = append(env, corev1.EnvVar{Name: name, Value: p.cfg.ExtraEnv[name]})
 	}
@@ -380,7 +402,7 @@ func secretEnvVar(name, secretName, key string) corev1.EnvVar {
 
 // engineVolumeMounts returns the engine container mounts: the data dir and
 // the engine-config volume (image-pull auth secret plus the projected
-// engine.toml) at the engine's config directory, plus the CA bundle when
+// engine.json) at the engine's config directory, plus the CA bundle when
 // enabled.
 func (p *K8sProvider) engineVolumeMounts() []corev1.VolumeMount {
 	mounts := []corev1.VolumeMount{
@@ -397,18 +419,22 @@ func (p *K8sProvider) engineVolumeMounts() []corev1.VolumeMount {
 }
 
 // podVolumes returns the pod volumes: the engine image-pull auth secret,
-// projected together with the engine.toml ConfigMap in one volume when a
-// config is rendered (an empty daggerTOML keeps the secret-only volume), plus
-// the CA bundle volumes when a CA secret is configured.
-func (p *K8sProvider) podVolumes(daggerTOML string) []corev1.Volume {
-	engineConfig := corev1.Volume{
+// projected together with the version's own engine.json ConfigMap key in one
+// volume when a config is rendered (empty engineConfig keeps the secret-only
+// volume), plus the CA bundle volumes when a CA secret is configured.
+// engineConfigKey is the only ConfigMap key projected: there is deliberately no
+// fallback to a shared key, so a missing key keeps the pod in
+// ContainerCreating with a "couldn't find key" event (the projection is
+// not Optional) instead of starting the engine on another version's render.
+func (p *K8sProvider) podVolumes(engineConfigKey string, engineConfig []byte) []corev1.Volume {
+	engineConfigVolume := corev1.Volume{
 		Name: volumeEngineConfig,
 		VolumeSource: corev1.VolumeSource{
 			Secret: &corev1.SecretVolumeSource{SecretName: engineImageAuthSecretName},
 		},
 	}
-	if daggerTOML != "" {
-		engineConfig.VolumeSource = corev1.VolumeSource{
+	if len(engineConfig) > 0 {
+		engineConfigVolume.VolumeSource = corev1.VolumeSource{
 			Projected: &corev1.ProjectedVolumeSource{
 				Sources: []corev1.VolumeProjection{
 					{
@@ -420,7 +446,7 @@ func (p *K8sProvider) podVolumes(daggerTOML string) []corev1.Volume {
 						ConfigMap: &corev1.ConfigMapProjection{
 							LocalObjectReference: corev1.LocalObjectReference{Name: engineConfigMapName},
 							Items: []corev1.KeyToPath{
-								{Key: engineTOMLKey, Path: engineTOMLKey},
+								{Key: engineConfigKey, Path: engineConfigFileName},
 							},
 						},
 					},
@@ -428,7 +454,7 @@ func (p *K8sProvider) podVolumes(daggerTOML string) []corev1.Volume {
 			},
 		}
 	}
-	volumes := []corev1.Volume{engineConfig}
+	volumes := []corev1.Volume{engineConfigVolume}
 	if p.cfg.CASecret != "" {
 		volumes = append(volumes,
 			corev1.Volume{
@@ -500,9 +526,6 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-// ensureEngineConfigMap creates or updates the fleet-wide ConfigMap holding
-// engine.toml. When the rendered config is empty, a stale ConfigMap is
-// deleted best-effort so pods are not pinned to a removed volume source.
 // engineTokenSecretName returns the per-org engine token Secret name.
 func engineTokenSecretName(orgID string) string {
 	return fmt.Sprintf("dagger-engine-token-%s", orgID)
@@ -588,36 +611,70 @@ func (p *K8sProvider) DeleteOrgFleets(ctx context.Context, orgID string) error {
 	return errors.Join(errs...)
 }
 
-func (p *K8sProvider) ensureEngineConfigMap(ctx context.Context, daggerTOML string) error {
-	if daggerTOML == "" {
-		err := p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Delete(ctx, engineConfigMapName, metav1.DeleteOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("delete configmap %s: %w", engineConfigMapName, err)
+// ensureEngineConfigMap writes the engine.json render for one engine version
+// under its own key in the fleet-wide ConfigMap. Only that key is touched:
+// every other key belongs to another version's StatefulSet, which may still be
+// running, and a wrong render is fatal to the engine.
+//
+// An empty render writes nothing. The version's StatefulSet drops the ConfigMap
+// projection in that case, so the old key is left behind rather than deleted.
+// Keys are never pruned among versions: a prune races a concurrent acquire
+// (which writes the key before creating the StatefulSet) and a missing
+// projected key leaves a pod unmountable. The leak is bounded — one key of a
+// few hundred bytes per engine version ever provisioned — and is the documented
+// retention rule in ADR-055.
+func (p *K8sProvider) ensureEngineConfigMap(ctx context.Context, engineConfigKey string, engineConfig []byte) error {
+	if len(engineConfig) == 0 {
+		return nil
+	}
+	return p.mutateEngineConfigMap(ctx, func(cm *corev1.ConfigMap) {
+		if cm.Data == nil {
+			cm.Data = map[string]string{}
+		}
+		cm.Data[engineConfigKey] = string(engineConfig)
+	})
+}
+
+// mutateEngineConfigMap applies mutate to the fleet-wide engine ConfigMap,
+// creating it on demand. Concurrent acquires for different versions
+// read-modify-write the same object, so conflicts are retried.
+func (p *K8sProvider) mutateEngineConfigMap(ctx context.Context, mutate func(*corev1.ConfigMap)) error {
+	const attempts = 5
+	var err error
+	for i := 0; i < attempts; i++ {
+		cm, getErr := p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Get(ctx, engineConfigMapName, metav1.GetOptions{})
+		if apierrors.IsNotFound(getErr) {
+			cm = &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      engineConfigMapName,
+					Namespace: p.cfg.Namespace,
+					Labels:    map[string]string{engineLabelApp: engineLabelValue},
+				},
+			}
+			mutate(cm)
+			_, err = p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Create(ctx, cm, metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(err) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("create configmap %s: %w", engineConfigMapName, err)
+			}
+			return nil
+		}
+		if getErr != nil {
+			return fmt.Errorf("get configmap %s: %w", engineConfigMapName, getErr)
+		}
+		mutate(cm)
+		_, err = p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Update(ctx, cm, metav1.UpdateOptions{})
+		if apierrors.IsConflict(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("update configmap %s: %w", engineConfigMapName, err)
 		}
 		return nil
 	}
-
-	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      engineConfigMapName,
-			Namespace: p.cfg.Namespace,
-			Labels:    map[string]string{engineLabelApp: engineLabelValue},
-		},
-		Data: map[string]string{engineTOMLKey: daggerTOML},
-	}
-	_, err := p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Create(ctx, cm, metav1.CreateOptions{})
-	if err != nil && apierrors.IsAlreadyExists(err) {
-		existing, getErr := p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Get(ctx, engineConfigMapName, metav1.GetOptions{})
-		if getErr != nil {
-			return fmt.Errorf("get existing configmap %s: %w", engineConfigMapName, getErr)
-		}
-		cm.ResourceVersion = existing.ResourceVersion
-		_, err = p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Update(ctx, cm, metav1.UpdateOptions{})
-	}
-	if err != nil {
-		return fmt.Errorf("create/update configmap %s: %w", engineConfigMapName, err)
-	}
-	return nil
+	return fmt.Errorf("update configmap %s: %w", engineConfigMapName, err)
 }
 
 func (p *K8sProvider) DeleteStatefulSet(version string) error {
@@ -629,6 +686,11 @@ func (p *K8sProvider) DeleteStatefulSet(version string) error {
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete statefulset %s: %w", name, err)
 	}
+	// The version's engine.json key is intentionally retained: pruning it
+	// races a concurrent acquire (which writes the key before creating the
+	// StatefulSet), and a missing projected key leaves a pod unmountable. Keys
+	// are a few hundred bytes and only one exists per engine version ever
+	// provisioned, so leaking them is the safe, bounded choice.
 	return nil
 }
 

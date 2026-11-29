@@ -1,9 +1,12 @@
 package repository
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -1535,7 +1539,7 @@ func TestK8sEngineCAInjectionDisabled(t *testing.T) {
 	}
 }
 
-func TestK8sEngineTOMLConfigMap(t *testing.T) {
+func TestK8sEngineConfigMap(t *testing.T) {
 	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
 		cfg.Debug = true
 		cfg.LogFormat = "json"
@@ -1546,13 +1550,14 @@ func TestK8sEngineTOMLConfigMap(t *testing.T) {
 
 	sts := ensureEngineSet(t, p, cs)
 
-	wantTOML := "debug = true\n\n[log]\n  format = \"json\"\n\n[registry.\"docker.io\"]\n  mirrors = [\"mirror.gcr.io\"]\n"
-	if got := engineConfigMap(t, cs).Data[engineTOMLKey]; got != wantTOML {
-		t.Errorf("configmap %s = %q, want %q", engineTOMLKey, got, wantTOML)
+	want := `{"logLevel":"debug","registries":{"docker.io":{"mirrors":["mirror.gcr.io"]}}}`
+	wantKey := engineConfigKeyForVersion(testEngineVersion)
+	if got := engineConfigMap(t, cs).Data[wantKey]; got != want {
+		t.Errorf("configmap %s = %q, want %q", wantKey, got, want)
 	}
 
 	// STS has a single projected engine-config volume carrying the image-auth
-	// secret plus the engine.toml ConfigMap key.
+	// secret plus this version's engine.json ConfigMap key.
 	authVol := volumeByName(sts, volumeEngineConfig)
 	if authVol == nil || authVol.Projected == nil {
 		t.Fatalf("expected projected %s volume, got %+v", volumeEngineConfig, sts.Spec.Template.Spec.Volumes)
@@ -1567,25 +1572,26 @@ func TestK8sEngineTOMLConfigMap(t *testing.T) {
 	if cm == nil || cm.Name != engineConfigMapName {
 		t.Fatalf("second projection = %+v, want configmap %s", authVol.Projected.Sources[1], engineConfigMapName)
 	}
-	if len(cm.Items) != 1 || cm.Items[0].Key != engineTOMLKey || cm.Items[0].Path != engineTOMLKey {
-		t.Errorf("configmap items = %+v, want key/path %s", cm.Items, engineTOMLKey)
+	if len(cm.Items) != 1 || cm.Items[0].Key != wantKey || cm.Items[0].Path != engineConfigFileName {
+		t.Errorf("configmap items = %+v, want key %s / path %s", cm.Items, wantKey, engineConfigFileName)
 	}
 
 	// The projected volume is mounted at /etc/dagger, so the ConfigMap key
-	// lands at /etc/dagger/engine.toml — the engine's hard-coded --config
-	// path. Assert the literal end path (not just the constant) so a wrong
-	// mount path that BuildKit would silently ignore fails the test.
+	// lands at /etc/dagger/engine.json — the path the engine's
+	// config.LoadDefault() reads. Assert the literal end path (not just the
+	// constant) so a wrong mount path that the engine would silently ignore
+	// fails the test.
 	container := sts.Spec.Template.Spec.Containers[0]
 	authMount := mountByName(&container, volumeEngineConfig)
 	if authMount == nil || authMount.MountPath != "/etc/dagger" || authMount.SubPath != "" {
 		t.Fatalf("engine-config mount = %+v, want path /etc/dagger with no subPath", authMount)
 	}
-	if got := authMount.MountPath + "/" + cm.Items[0].Path; got != "/etc/dagger/engine.toml" {
-		t.Errorf("engine.toml lands at %s, want /etc/dagger/engine.toml", got)
+	if got := authMount.MountPath + "/" + cm.Items[0].Path; got != "/etc/dagger/engine.json" {
+		t.Errorf("engine.json lands at %s, want /etc/dagger/engine.json", got)
 	}
 }
 
-func TestK8sEngineTOMLMirrorHTTP(t *testing.T) {
+func TestK8sEngineConfigMirrorHTTP(t *testing.T) {
 	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
 		cfg.RegistryMirrors = map[string][]string{
 			"docker.io": {"docker-io-mirror.dagger-kubernetes.svc:5000"},
@@ -1595,48 +1601,64 @@ func TestK8sEngineTOMLMirrorHTTP(t *testing.T) {
 
 	ensureEngineSet(t, p, cs)
 
-	wantTOML := "[registry.\"docker.io\"]\n  mirrors = [\"docker-io-mirror.dagger-kubernetes.svc:5000\"]\n\n" +
-		"[registry.\"docker-io-mirror.dagger-kubernetes.svc:5000\"]\n  http = true\n"
-	if got := engineConfigMap(t, cs).Data[engineTOMLKey]; got != wantTOML {
-		t.Errorf("configmap %s = %q, want %q", engineTOMLKey, got, wantTOML)
+	want := `{"registries":{"docker-io-mirror.dagger-kubernetes.svc:5000":{"http":true},` +
+		`"docker.io":{"mirrors":["docker-io-mirror.dagger-kubernetes.svc:5000"]}}}`
+	wantKey := engineConfigKeyForVersion(testEngineVersion)
+	if got := engineConfigMap(t, cs).Data[wantKey]; got != want {
+		t.Errorf("configmap %s = %q, want %q", wantKey, got, want)
 	}
 }
 
-func TestK8sEngineTOMLDefaultLogFormat(t *testing.T) {
+func TestK8sEngineConfigLogFormatNotRendered(t *testing.T) {
+	// The engine hardcodes its text log formatter: engine_log_format has no
+	// engine.json equivalent, so a format-only config renders no file (and
+	// leaves the engine defaults intact).
 	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
 		cfg.LogFormat = "json"
 	})
-	ensureEngineSet(t, p, cs)
+	sts := ensureEngineSet(t, p, cs)
 
-	wantTOML := "[log]\n  format = \"json\"\n"
-	if got := engineConfigMap(t, cs).Data[engineTOMLKey]; got != wantTOML {
-		t.Errorf("configmap %s = %q, want %q", engineTOMLKey, got, wantTOML)
+	if _, err := cs.CoreV1().ConfigMaps("dagger-kubernetes").Get(context.Background(), engineConfigMapName, metav1.GetOptions{}); err == nil {
+		t.Errorf("expected no %s ConfigMap for a log-format-only config", engineConfigMapName)
+	}
+	vol := volumeByName(sts, volumeEngineConfig)
+	if vol == nil || vol.Secret == nil || vol.Projected != nil {
+		t.Errorf("engine-config volume = %+v, want secret-only", vol)
 	}
 }
 
-func TestK8sEngineTOMLEmpty(t *testing.T) {
+func TestK8sEngineConfigEmpty(t *testing.T) {
 	p, cs := defaultK8sProvider()
 
-	// Pre-create a stale ConfigMap to verify deletion.
+	// Pre-create the ConfigMap with a legacy shared engine.json key to verify
+	// an empty render neither creates a per-version key nor disturbs (prunes)
+	// anything: an older StatefulSet may still project the legacy key.
 	_, err := cs.CoreV1().ConfigMaps("dagger-kubernetes").Create(context.Background(), &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      engineConfigMapName,
 			Namespace: "dagger-kubernetes",
 		},
-		Data: map[string]string{engineTOMLKey: "stale"},
+		Data: map[string]string{engineConfigFileName: "stale"},
 	}, metav1.CreateOptions{})
 	if err != nil {
-		t.Fatalf("pre-create stale configmap: %v", err)
+		t.Fatalf("pre-create configmap: %v", err)
 	}
 
 	sts := ensureEngineSet(t, p, cs)
 
-	// ConfigMap should be deleted.
-	if _, err := cs.CoreV1().ConfigMaps("dagger-kubernetes").Get(context.Background(), engineConfigMapName, metav1.GetOptions{}); err == nil {
-		t.Error("expected stale configmap to be deleted")
+	// The empty render writes no key and leaves the existing Data untouched.
+	cm, err := cs.CoreV1().ConfigMaps("dagger-kubernetes").Get(context.Background(), engineConfigMapName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get configmap: %v", err)
+	}
+	if _, ok := cm.Data[engineConfigKeyForVersion(testEngineVersion)]; ok {
+		t.Errorf("unexpected per-version key for an empty render: %v", cm.Data)
+	}
+	if cm.Data[engineConfigFileName] != "stale" {
+		t.Errorf("legacy key = %q, want untouched %q", cm.Data[engineConfigFileName], "stale")
 	}
 
-	// No engine.toml projection: the engine-config volume stays a plain
+	// No engine.json projection: the engine-config volume stays a plain
 	// secret-only volume (no projected source, no file mount).
 	vol := volumeByName(sts, volumeEngineConfig)
 	if vol == nil || vol.Secret == nil || vol.Secret.SecretName != engineImageAuthSecretName || vol.Projected != nil {
@@ -1644,23 +1666,307 @@ func TestK8sEngineTOMLEmpty(t *testing.T) {
 	}
 	container := sts.Spec.Template.Spec.Containers[0]
 	for _, m := range container.VolumeMounts {
-		if m.MountPath == "/etc/dagger/engine.toml" {
-			t.Errorf("expected no engine.toml file mount, got %+v", m)
+		if m.MountPath == "/etc/dagger/engine.json" {
+			t.Errorf("expected no engine.json file mount, got %+v", m)
+		}
+	}
+}
+
+func TestK8sEngineConfigRemoteCacheVersionGate(t *testing.T) {
+	tests := []struct {
+		version string
+		want    bool
+	}{
+		{"v0.19.0", false},
+		{"v0.20.0", false},
+		{"v0.21.12", false},
+		{"v1.0.0-beta.10", false},
+		{"v1.0.0-beta.15", false},
+		{"v1.0.0-beta.19", false},
+		{"v1.0.0-beta.20", false},
+		{"v1.0.0-beta.28", true},
+		{"v1.0.0", true},
+		{"dev", false},
+		{"latest", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.version, func(t *testing.T) {
+			p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+				cfg.Debug = true
+				cfg.RemoteCacheURL = "https://control.example.test/v1/engine"
+			})
+			if err := p.EnsureStatefulSet(tt.version, "registry.dagger.io/engine:"+tt.version); err != nil {
+				t.Fatalf("EnsureStatefulSet: %v", err)
+			}
+			raw := engineConfigMap(t, cs).Data[engineConfigKeyForVersion(tt.version)]
+			var decoded map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+				t.Fatalf("decode engine.json %q: %v", raw, err)
+			}
+			_, got := decoded["remoteCache"]
+			if got != tt.want {
+				t.Errorf("remoteCache rendered = %v, want %v (config %s)", got, tt.want, raw)
+			}
+		})
+	}
+}
+
+func TestK8sEngineConfigDeterministic(t *testing.T) {
+	cfg := K8sProviderConfig{
+		Debug: true,
+		RegistryMirrors: map[string][]string{
+			"ghcr.io":            {"ghcr-mirror.example:5000"},
+			"docker.io":          {"docker-mirror.example:5000"},
+			"public.ecr.aws":     {"ecr-mirror.example:5000"},
+			"quay.io":            {"quay-mirror.example:5000"},
+			"registry.dagger.io": {"dagger-mirror.example:5000"},
+		},
+		MirrorHTTP:     []string{"docker-mirror.example:5000", "quay-mirror.example:5000"},
+		RemoteCacheURL: "https://control.example.test/v1/engine",
+	}
+	first, err := buildEngineConfig(&cfg, "v1.0.0-beta.28").render()
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	for i := 0; i < 20; i++ {
+		next, err := buildEngineConfig(&cfg, "v1.0.0-beta.28").render()
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		if !bytes.Equal(next, first) {
+			t.Fatalf("non-deterministic render:\n%s\n%s", first, next)
 		}
 	}
 }
 
 func TestK8sEngineConfigMapIdempotent(t *testing.T) {
 	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
-		cfg.LogFormat = "json"
+		cfg.Debug = true
 	})
 
 	ensureEngineSet(t, p, cs)
 	ensureEngineSet(t, p, cs) // second ensure takes the update path
 
-	wantTOML := "[log]\n  format = \"json\"\n"
-	if got := engineConfigMap(t, cs).Data[engineTOMLKey]; got != wantTOML {
-		t.Errorf("configmap %s = %q, want %q", engineTOMLKey, got, wantTOML)
+	want := `{"logLevel":"debug"}`
+	wantKey := engineConfigKeyForVersion(testEngineVersion)
+	if got := engineConfigMap(t, cs).Data[wantKey]; got != want {
+		t.Errorf("configmap %s = %q, want %q", wantKey, got, want)
+	}
+}
+
+// TestK8sEngineConfigMapConcurrentRetry is the regression proof for the
+// fleet-wide engine ConfigMap read-modify-write: two EnsureStatefulSet calls
+// for different versions race on one shared ConfigMap, and a stale
+// resourceVersion must not lose the other version's key. The fake clientset
+// does not simulate optimistic-concurrency conflicts, so a reactor injects one
+// conflict on the first update; mutateEngineConfigMap must re-Get (picking up
+// the other writer's key) and re-apply its own on the next attempt.
+func TestK8sEngineConfigMapConcurrentRetry(t *testing.T) {
+	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.Debug = true
+	})
+
+	// The "other writer": a second version's key already present in the shared
+	// ConfigMap. Its render must survive our version's read-modify-write.
+	otherKey := engineConfigKeyForVersion("v0.21.12")
+	if _, err := cs.CoreV1().ConfigMaps("dagger-kubernetes").Create(context.Background(), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: engineConfigMapName, Namespace: "dagger-kubernetes"},
+		Data:       map[string]string{otherKey: "other-version-config"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("pre-create configmap: %v", err)
+	}
+
+	// Simulate a concurrent writer bumping the resourceVersion between our Get
+	// and Update: the first update conflicts, later ones pass through. The CAS
+	// counts injected conflicts (one), not update attempts.
+	var conflicts int32
+	cs.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if atomic.CompareAndSwapInt32(&conflicts, 0, 1) {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, engineConfigMapName, errors.New("the object has been modified; please apply your changes to the latest version and try again"))
+		}
+		return false, nil, nil
+	})
+
+	if err := p.EnsureStatefulSet(testEngineVersion, testEngineImage); err != nil {
+		t.Fatalf("EnsureStatefulSet: %v", err)
+	}
+	if atomic.LoadInt32(&conflicts) != 1 {
+		t.Fatalf("conflicts = %d, want exactly one injected conflict", conflicts)
+	}
+
+	data := engineConfigMap(t, cs).Data
+	wantKey := engineConfigKeyForVersion(testEngineVersion)
+	if data[wantKey] != `{"logLevel":"debug"}` {
+		t.Errorf("own key %s = %q, want the rendered config", wantKey, data[wantKey])
+	}
+	if data[otherKey] != "other-version-config" {
+		t.Errorf("other version's key %s = %q, want it preserved across the conflict retry", otherKey, data[otherKey])
+	}
+}
+
+// engineConfigProjection returns the engine ConfigMap projection of a rendered
+// StatefulSet, failing when the volume is not the expected projected shape.
+func engineConfigProjection(t *testing.T, sts *appsv1.StatefulSet) *corev1.ConfigMapProjection {
+	t.Helper()
+	vol := volumeByName(sts, volumeEngineConfig)
+	if vol == nil || vol.Projected == nil || len(vol.Projected.Sources) != 2 {
+		t.Fatalf("engine-config volume = %+v, want two projected sources", vol)
+	}
+	cm := vol.Projected.Sources[1].ConfigMap
+	if cm == nil {
+		t.Fatalf("second projection = %+v, want configmap", vol.Projected.Sources[1])
+	}
+	return cm
+}
+
+// TestK8sEngineConfigPerVersionKey proves the regression that motivated the
+// per-version ConfigMap keys: provisioning a beta.28 engine (whose render has
+// remoteCache) must not change the render a 0.21.x StatefulSet projects, in
+// either provision order. A shared engine.json key used to make the last
+// provisioned version win, so a restarted 0.21.x pod mounted remoteCache and
+// exited fatally on the unknown field.
+func TestK8sEngineConfigPerVersionKey(t *testing.T) {
+	const (
+		oldVersion = "v0.21.12"
+		newVersion = "v1.0.0-beta.28"
+	)
+	for _, order := range [][]string{
+		{oldVersion, newVersion},
+		{newVersion, oldVersion},
+	} {
+		t.Run(strings.Join(order, "_then_"), func(t *testing.T) {
+			p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+				cfg.Debug = true
+				cfg.RemoteCacheURL = "https://control.example.test/v1/engine"
+			})
+			for _, version := range order {
+				if err := p.EnsureStatefulSet(version, "registry.dagger.io/engine:"+version); err != nil {
+					t.Fatalf("EnsureStatefulSet(%s): %v", version, err)
+				}
+			}
+
+			oldKey := engineConfigKeyForVersion(oldVersion)
+			newKey := engineConfigKeyForVersion(newVersion)
+			if oldKey == newKey {
+				t.Fatalf("version keys collide: %q", oldKey)
+			}
+
+			for _, tc := range []struct {
+				version string
+				key     string
+			}{
+				{oldVersion, oldKey},
+				{newVersion, newKey},
+			} {
+				sts, err := cs.AppsV1().StatefulSets("dagger-kubernetes").Get(
+					context.Background(), domain.StsName(tc.version), metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get statefulset for %s: %v", tc.version, err)
+				}
+				cm := engineConfigProjection(t, sts)
+				if cm.Name != engineConfigMapName {
+					t.Errorf("%s projects configmap %q, want %q", tc.version, cm.Name, engineConfigMapName)
+				}
+				if len(cm.Items) != 1 || cm.Items[0].Key != tc.key || cm.Items[0].Path != engineConfigFileName {
+					t.Errorf("%s projects %+v, want only key %q at path %q", tc.version, cm.Items, tc.key, engineConfigFileName)
+				}
+			}
+
+			data := engineConfigMap(t, cs).Data
+			if len(data) != 2 {
+				t.Errorf("configmap keys = %v, want one key per version and no shared engine.json", sortedKeys(data))
+			}
+			if _, ok := data[engineConfigFileName]; ok {
+				t.Errorf("configmap still carries the shared %q key", engineConfigFileName)
+			}
+			if bytes.Contains([]byte(data[oldKey]), []byte(`"remoteCache"`)) {
+				t.Errorf("0.21 render must not carry remoteCache: %s", data[oldKey])
+			}
+			if !bytes.Contains([]byte(data[newKey]), []byte(`"remoteCache"`)) {
+				t.Errorf("beta.28 render must carry remoteCache: %s", data[newKey])
+			}
+		})
+	}
+}
+
+// TestEngineConfigKeyForVersion pins the sanitization: keys must be valid
+// ConfigMap keys and distinct versions must never share one (a collision would
+// mount the wrong render).
+func TestEngineConfigKeyForVersion(t *testing.T) {
+	seen := map[string]string{}
+	tests := []string{
+		"v0.21.12",
+		"v1.0.0-beta.28",
+		"v1.0.0-beta.28+856a3dac",
+		"v1.0.0-beta.28-856a3dac",
+		"dev",
+		"latest",
+		"registry.dagger.io/engine:v0.21.12",
+		"",
+	}
+	for _, version := range tests {
+		key := engineConfigKeyForVersion(version)
+		if !validConfigMapKey(key) {
+			t.Errorf("%q -> invalid ConfigMap key %q", version, key)
+		}
+		if prev, ok := seen[key]; ok {
+			t.Errorf("%q and %q collide on key %q", prev, version, key)
+		}
+		seen[key] = version
+		if again := engineConfigKeyForVersion(version); again != key {
+			t.Errorf("%q not deterministic: %q != %q", version, again, key)
+		}
+	}
+	// Readable when the version already fits the alphabet.
+	if got := engineConfigKeyForVersion("v0.21.12"); got != "engine-v0.21.12.json" {
+		t.Errorf("key = %q, want engine-v0.21.12.json", got)
+	}
+}
+
+// validConfigMapKey mirrors the API server's ConfigMap key validation.
+func validConfigMapKey(key string) bool {
+	if key == "" || len(key) > 253 {
+		return false
+	}
+	for _, r := range key {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// TestK8sEngineConfigKeyRetained covers the retention rule: engine.json keys
+// are never pruned, even after every StatefulSet for the version is gone. A
+// prune would race a concurrent acquire (which writes the key before creating
+// the StatefulSet) and a missing projected key leaves a pod unmountable; the
+// leak is one small key per version ever provisioned.
+func TestK8sEngineConfigKeyRetained(t *testing.T) {
+	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.Debug = true
+		cfg.RemoteCacheURL = "https://control.example.test/v1/engine"
+	})
+	orgA := p.WithScope("org-a").(*K8sProvider)
+	orgB := p.WithScope("org-b").(*K8sProvider)
+	for _, provider := range []*K8sProvider{orgA, orgB} {
+		if err := provider.EnsureStatefulSet("v0.21.12", "registry.dagger.io/engine:v0.21.12"); err != nil {
+			t.Fatalf("EnsureStatefulSet: %v", err)
+		}
+	}
+
+	key := engineConfigKeyForVersion("v0.21.12")
+	for _, provider := range []*K8sProvider{orgA, orgB} {
+		if err := provider.DeleteStatefulSet("v0.21.12"); err != nil {
+			t.Fatalf("DeleteStatefulSet: %v", err)
+		}
+		if _, ok := engineConfigMap(t, cs).Data[key]; !ok {
+			t.Fatalf("key %q pruned after DeleteStatefulSet; keys must be retained", key)
+		}
+	}
+	if _, ok := engineConfigMap(t, cs).Data[key]; !ok {
+		t.Fatalf("key %q disappeared", key)
 	}
 }
 
@@ -1824,5 +2130,61 @@ func TestK8sSetVersionIdleSincePreservesLabels(t *testing.T) {
 	}
 	if sts.Labels[engineLabelVersion] != testEngineVersion {
 		t.Errorf("label version = %q, want %q", sts.Labels[engineLabelVersion], testEngineVersion)
+	}
+}
+
+// TestK8sEngineCloudURLFallback proves an engine pod still gets a pinned
+// DAGGER_CLOUD_URL when server.public_url is empty: it falls back to the
+// remote-cache base URL so the org token is never sent to the engine's
+// api.dagger.cloud default.
+func TestK8sEngineCloudURLFallback(t *testing.T) {
+	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.RemoteCacheURL = "https://control.internal.example.test"
+	})
+	container := ensureEngineSet(t, p, cs).Spec.Template.Spec.Containers[0]
+	env := envByName(container.Env, "DAGGER_CLOUD_URL")
+	if env == nil || env.Value != "https://control.internal.example.test" {
+		t.Fatalf("DAGGER_CLOUD_URL = %+v, want https://control.internal.example.test", env)
+	}
+
+	// No public URL and no remote-cache base: the key is left unset (no
+	// pinning to a made-up host), never defaulted to api.dagger.cloud by us.
+	p, cs = defaultK8sProvider()
+	container = ensureEngineSet(t, p, cs).Spec.Template.Spec.Containers[0]
+	if env := envByName(container.Env, "DAGGER_CLOUD_URL"); env != nil {
+		t.Fatalf("DAGGER_CLOUD_URL = %+v, want absent when no base URL is configured", env)
+	}
+}
+
+// TestK8sEngineCloudURL proves engine pods get DAGGER_CLOUD_URL pointing at
+// this platform, so the engine's cache events (the remote cache's export
+// roots) reach the supervisor instead of api.dagger.cloud. An operator's
+// explicit engine_extra_env value wins.
+func TestK8sEngineCloudURL(t *testing.T) {
+	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.PublicURL = "https://dagger.example.test"
+	})
+	container := ensureEngineSet(t, p, cs).Spec.Template.Spec.Containers[0]
+	env := envByName(container.Env, "DAGGER_CLOUD_URL")
+	if env == nil || env.Value != "https://dagger.example.test" {
+		t.Fatalf("DAGGER_CLOUD_URL = %+v, want https://dagger.example.test", env)
+	}
+
+	p, cs = defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.PublicURL = "https://dagger.example.test"
+		cfg.ExtraEnv = map[string]string{"DAGGER_CLOUD_URL": "https://override.example.test"}
+	})
+	container = ensureEngineSet(t, p, cs).Spec.Template.Spec.Containers[0]
+	count := 0
+	for _, e := range container.Env {
+		if e.Name == "DAGGER_CLOUD_URL" {
+			count++
+			if e.Value != "https://override.example.test" {
+				t.Errorf("DAGGER_CLOUD_URL = %q, want the operator override", e.Value)
+			}
+		}
+	}
+	if count != 1 {
+		t.Errorf("DAGGER_CLOUD_URL appears %d times, want 1", count)
 	}
 }

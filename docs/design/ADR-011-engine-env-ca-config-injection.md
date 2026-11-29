@@ -73,6 +73,13 @@ at supervisor startup and rendered into the engine StatefulSet pod template:
 - The ConfigMap is fleet-wide (shared by all version STSes) and is NOT
   deleted by `DeleteStatefulSet` — a version's GC must not remove fleet
   config.
+- **2026-11-29 revision (per-version key):** the ConfigMap now holds one key
+  per engine version (`engine-<sanitized-version>.json`) and each StatefulSet
+  projects only its own key; a shared key made the last provisioned version's
+  render win and crashed older engines on restart. Keys are never pruned (a
+  prune races a concurrent acquire and can unmount a pod); the leak is a few
+  hundred bytes per version ever provisioned. See ADR-055 D1, which supersedes
+  this ADR's `engine.toml` channel.
 - **2026-09-16 revision:** D3 originally mounted the ConfigMap file via
   `subPath` at `/etc/dagger/engine.toml`, nested under the
   `engine-image-auth` Secret mount at `/etc/dagger`. The k3s `home` cluster's
