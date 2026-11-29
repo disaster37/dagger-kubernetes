@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
+	"github.com/disaster/dagger-kubernetes/internal/repository"
 )
 
 // seedPushRun creates a check run through a signed push webhook and returns the
@@ -28,13 +30,18 @@ func seedPushRun(t *testing.T, srv *parityServer, runner *recordingCheckRunner, 
 
 // TestCheckRunTestsVisibility proves per-test results reach both the check-run
 // API (read-time enrichment from the run's trace) and the trace detail endpoint,
-// without persisting tests in the replicated record.
+// without persisting tests in the replicated record. The trace id is resolved
+// server-side (ADR-064): the runner payload's trace_id is deliberately a
+// different, valid-looking id and must be ignored in favour of the trace_meta
+// backfill.
 func TestCheckRunTestsVisibility(t *testing.T) {
 	runner := &recordingCheckRunner{}
 	srv := newParityServer(t, domain.GraphQLConfig{MaxDepth: 15, MaxSelections: 250, MaxQueryBytes: 65536, MaxParallelism: 10}, nil, nil, runner, nil)
 	seedResidualForgeSource(t, srv)
+	traceMeta := repository.NewTraceMetaRepo(srv.store)
 
-	const traceID = "trace-tests-visibility"
+	const traceID = "0123456789abcdef0123456789abcdef"
+	const clientTraceID = "ffffffffffffffffffffffffffffffff"
 	srv.traces.set(&domain.TraceInfo{
 		TraceID: traceID,
 		RootSpan: &domain.SpanNode{
@@ -59,8 +66,15 @@ func TestCheckRunTestsVisibility(t *testing.T) {
 	}, runToken); len(body) == 0 {
 		t.Fatal("empty load response")
 	}
+	// Seed the trace identity the way OTLP ingest would, then complete. The
+	// server must ignore the payload's clientTraceID and backfill traceID.
+	if err := traceMeta.UpsertIngest(context.Background(), &domain.TraceMeta{
+		TraceID: traceID, OrgID: "acme", CheckName: "go", ModuleCommit: "abc123",
+	}); err != nil {
+		t.Fatalf("seed trace_meta: %v", err)
+	}
 	if _, body := srv.doWithRunToken(t, fmt.Sprintf("/api/v1/checks/runs/%s/complete", runID), map[string]any{ //nolint:bodyclose // doWithRunToken closes the body
-		"checks": []map[string]any{{"name": "go", "state": "success", "trace_id": traceID}},
+		"checks": []map[string]any{{"name": "go", "state": "success", "trace_id": clientTraceID}},
 	}, runToken); len(body) == 0 {
 		t.Fatal("empty complete response")
 	}
@@ -100,7 +114,21 @@ func TestCheckRunTestsVisibility(t *testing.T) {
 		t.Fatalf("trace tests = %+v body=%s", trace.Tests, traceBody)
 	}
 
-	// A missing trace is not an error and yields no tests.
+	// A missing trace identity is not an error and yields no tests. Removing
+	// the stored id and the trace_meta row makes the backfill inert, and the
+	// payload's trace_id is ignored.
+	checkRepo := repository.NewCheckRunRepo(srv.store)
+	stored, err := checkRepo.Get(context.Background(), runID)
+	if err != nil {
+		t.Fatalf("read stored run: %v", err)
+	}
+	stored.Checks[0].TraceID = ""
+	if err := checkRepo.Upsert(context.Background(), stored); err != nil {
+		t.Fatalf("clear stored trace id: %v", err)
+	}
+	if err := traceMeta.Delete(context.Background(), traceID); err != nil {
+		t.Fatalf("delete trace_meta: %v", err)
+	}
 	srv.traces.set(&domain.TraceInfo{TraceID: "other", RootSpan: &domain.SpanNode{SpanID: "r", Status: "success"}})
 	if resp, body := srv.doWithRunToken(t, fmt.Sprintf("/api/v1/checks/runs/%s/complete", runID), map[string]any{ //nolint:bodyclose // doWithRunToken closes the body
 		"checks": []map[string]any{{"name": "go", "state": "success", "trace_id": "absent"}},

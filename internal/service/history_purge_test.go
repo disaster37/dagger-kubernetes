@@ -56,6 +56,23 @@ func (r *fakeTraceMetaRepo) Get(_ context.Context, traceID string) (*domain.Trac
 func (r *fakeTraceMetaRepo) List(context.Context, *domain.TraceFilter) ([]*domain.TraceListResult, error) {
 	return nil, nil
 }
+func (r *fakeTraceMetaRepo) ListByCheck(_ context.Context, orgID, checkName, commitSHA string) ([]*domain.TraceMeta, error) {
+	if orgID == "" || checkName == "" || commitSHA == "" {
+		return nil, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*domain.TraceMeta
+	for _, m := range r.traces {
+		if m.OrgID != orgID || m.CheckName != checkName || !domain.CommitMatchesSHA(m.ModuleCommit, commitSHA) {
+			continue
+		}
+		cp := *m
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].TraceID < out[j].TraceID })
+	return out, nil
+}
 func (r *fakeTraceMetaRepo) ListBefore(_ context.Context, cutoff time.Time, protectRunning bool) ([]*domain.TraceMeta, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

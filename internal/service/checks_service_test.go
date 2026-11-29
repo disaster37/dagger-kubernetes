@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -703,8 +704,22 @@ func (f *fakeCheckRunRepo) List(_ context.Context, filter *domain.CheckRunFilter
 	defer f.mu.Unlock()
 	var out []*domain.CheckRunRecord
 	for _, rec := range f.records {
-		if filter != nil && filter.Status != "" && rec.Status != filter.Status {
-			continue
+		if filter != nil {
+			if filter.OrgID != "" && rec.OrgID != filter.OrgID {
+				continue
+			}
+			if filter.ProjectID != "" && rec.ProjectID != filter.ProjectID {
+				continue
+			}
+			if filter.Status != "" && rec.Status != filter.Status {
+				continue
+			}
+			if filter.Repo != "" && rec.Repo != filter.Repo {
+				continue
+			}
+			if filter.SHA != "" && !strings.EqualFold(rec.SHA, filter.SHA) {
+				continue
+			}
 		}
 		cp := *rec
 		out = append(out, &cp)

@@ -41,6 +41,7 @@ type ChecksService struct {
 	orgs          *OrgService
 	runner        domain.CheckJobRunner
 	checkRuns     domain.CheckRunRepository
+	traceMeta     domain.TraceMetaRepository
 	repoSettings  domain.RepoSettingRepository
 	workflows     *WorkflowService
 	providers     map[domain.ForgeKind]domain.ForgeProvider
@@ -92,6 +93,13 @@ func (s *ChecksService) WithSilent(silent bool) *ChecksService {
 // WithRepoSettings enables the per-repo trigger gate.
 func (s *ChecksService) WithRepoSettings(repoSettings domain.RepoSettingRepository) *ChecksService {
 	s.repoSettings = repoSettings
+	return s
+}
+
+// WithTraceMeta enables server-side check-trace correlation (OTLP ingest) and
+// the completion backfill. Without it both paths are inert.
+func (s *ChecksService) WithTraceMeta(tm domain.TraceMetaRepository) *ChecksService {
+	s.traceMeta = tm
 	return s
 }
 
@@ -337,6 +345,222 @@ func (s *ChecksService) RecordLoad(ctx context.Context, callerOrgID, runID strin
 	return record, nil
 }
 
+// checkCandidate is one (record, item) pair a trace's check identity matched.
+type checkCandidate struct {
+	record   *domain.CheckRunRecord
+	itemName string
+}
+
+// AttributeCheckTrace best-effort correlates one ingested check trace with the
+// check item it belongs to and stores the trace ID server-side. The trace ID is
+// the OTLP trace's own hex id; checkName/moduleCommit are client-influenced
+// lookup keys only. Any failure leaves the item's TraceID empty (never guessed).
+func (s *ChecksService) AttributeCheckTrace(ctx context.Context, orgID, traceID, checkName, moduleCommit string) {
+	if s.checkRuns == nil || s.traceMeta == nil {
+		return
+	}
+	checkName = domain.StripControl(strings.TrimSpace(checkName))
+	if checkName == "" || !domain.ValidTraceIDKey(traceID) {
+		return
+	}
+	checkName = clampIngestField(checkName)
+	moduleCommit = clampIngestField(domain.StripControl(strings.TrimSpace(moduleCommit)))
+
+	if err := s.persistCheckTraceIdentity(ctx, orgID, traceID, checkName, moduleCommit); err != nil {
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"org_id":   orgID,
+			"trace_id": traceID,
+		}).Warn("persist check trace identity failed")
+	}
+
+	cand, ok := s.findCheckForTrace(ctx, orgID, checkName, moduleCommit)
+	if !ok {
+		return
+	}
+	// Re-read before writing so a concurrent completion cannot be clobbered by
+	// the list-time snapshot (which may still say "running").
+	record, err := s.checkRuns.Get(ctx, cand.record.ID)
+	if err != nil {
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"org_id":       orgID,
+			"check_run_id": cand.record.ID,
+		}).Warn("reload check run for trace attribution failed")
+		return
+	}
+	idx := checkItemIndex(record, cand.itemName)
+	if idx < 0 || record.Checks[idx].TraceID != "" {
+		return
+	}
+	record.Checks[idx].TraceID = traceID
+	if err := s.checkRuns.Upsert(ctx, record); err != nil {
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"org_id":       orgID,
+			"check_run_id": record.ID,
+			"trace_id":     traceID,
+		}).Warn("persist check trace id failed")
+	}
+}
+
+// persistCheckTraceIdentity stores the check name/commit a trace reports so a
+// later batch can complete correlation. The write is skipped when the stored
+// row already carries the same identity, bounding Raft churn from the many
+// batches a live check emits.
+func (s *ChecksService) persistCheckTraceIdentity(ctx context.Context, orgID, traceID, checkName, moduleCommit string) error {
+	existing, err := s.traceMeta.Get(ctx, traceID)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return err
+	}
+	if err == nil {
+		nameChanged := checkName != "" && existing.CheckName != checkName
+		commitChanged := moduleCommit != "" && existing.ModuleCommit != moduleCommit
+		if !nameChanged && !commitChanged {
+			return nil
+		}
+	}
+	return s.traceMeta.UpsertIngest(ctx, &domain.TraceMeta{
+		TraceID:      traceID,
+		OrgID:        orgID,
+		CheckName:    checkName,
+		ModuleCommit: moduleCommit,
+		UpdatedAt:    time.Now().UTC(),
+	})
+}
+
+// findCheckForTrace resolves the unique (record, item) a trace belongs to.
+// Ordering is deliberate: a SHA-based match is precise; the runtime fallback
+// (A1) is narrow and used only when the trace reports no commit at all.
+func (s *ChecksService) findCheckForTrace(ctx context.Context, orgID, checkName, moduleCommit string) (checkCandidate, bool) {
+	if moduleCommit != "" {
+		// A present commit is authoritative. An unmatched commit must never
+		// degrade to runtime matching: that could link a foreign or incorrect
+		// commit to a running check.
+		records, err := s.checkRuns.List(ctx, &domain.CheckRunFilter{OrgID: orgID, SHA: moduleCommit})
+		if err != nil {
+			s.logger.WithError(err).Warn("list check runs by sha failed")
+			return checkCandidate{}, false
+		}
+		cands := resolveCheckCandidates(records, checkName, moduleCommit, false)
+		if len(cands) == 1 {
+			return cands[0], true
+		}
+		if len(cands) > 1 {
+			return checkCandidate{}, false
+		}
+		// No exact match: try the short-commit prefix fallback below.
+		if len(moduleCommit) < 7 {
+			return checkCandidate{}, false
+		}
+		records, err = s.checkRuns.List(ctx, &domain.CheckRunFilter{OrgID: orgID})
+		if err != nil {
+			s.logger.WithError(err).Warn("list check runs for prefix match failed")
+			return checkCandidate{}, false
+		}
+		if cands := resolveCheckCandidates(records, checkName, moduleCommit, false); len(cands) == 1 {
+			return cands[0], true
+		}
+		return checkCandidate{}, false
+	}
+
+	// A1 degradation path: the trace carries no commit attribute. Only check
+	// runs currently in flight are eligible, and exactly one must match.
+	records, err := s.checkRuns.List(ctx, &domain.CheckRunFilter{OrgID: orgID, Status: "running"})
+	if err != nil {
+		s.logger.WithError(err).Warn("list running check runs failed")
+		return checkCandidate{}, false
+	}
+	cands := resolveCheckCandidates(records, checkName, "", true)
+	if len(cands) != 1 {
+		return checkCandidate{}, false
+	}
+	return cands[0], true
+}
+
+// resolveCheckCandidates applies the exact-name rule first and only falls back
+// to the module-qualified suffix when no exact name matched. The returned set is
+// never narrowed to one: callers enforce the exactly-one rule.
+func resolveCheckCandidates(records []*domain.CheckRunRecord, checkName, commitSHA string, runningOnly bool) []checkCandidate {
+	if cands := collectCheckCandidates(records, checkName, commitSHA, runningOnly, false); len(cands) > 0 {
+		return cands
+	}
+	return collectCheckCandidates(records, checkName, commitSHA, runningOnly, true)
+}
+
+func collectCheckCandidates(records []*domain.CheckRunRecord, checkName, commitSHA string, runningOnly, suffix bool) []checkCandidate {
+	var out []checkCandidate
+	for _, rec := range records {
+		if rec == nil || (runningOnly && rec.Status != "running") {
+			continue
+		}
+		if commitSHA != "" && !domain.CommitMatchesSHA(commitSHA, rec.SHA) {
+			continue
+		}
+		for i := range rec.Checks {
+			if checkItemNameMatches(rec.Checks[i].Name, checkName, suffix) {
+				out = append(out, checkCandidate{record: rec, itemName: domain.StripControl(rec.Checks[i].Name)})
+			}
+		}
+	}
+	return out
+}
+
+// checkItemNameMatches compares a stored check name with the OTLP check name.
+// Exact names win; the suffix pass accepts a module-qualified spelling
+// ("build:lint" vs "lint") in either direction.
+func checkItemNameMatches(itemName, checkName string, suffix bool) bool {
+	itemName = domain.StripControl(itemName)
+	if !suffix {
+		return itemName == checkName
+	}
+	if itemName == "" {
+		return false
+	}
+	return checkNameSuffix(itemName) == checkName || checkNameSuffix(checkName) == itemName
+}
+
+func checkNameSuffix(name string) string {
+	if i := strings.LastIndexByte(name, ':'); i >= 0 && i < len(name)-1 {
+		return name[i+1:]
+	}
+	return ""
+}
+
+// checkItemIndex returns the index of the item with the given sanitized name.
+func checkItemIndex(record *domain.CheckRunRecord, itemName string) int {
+	for i := range record.Checks {
+		if domain.StripControl(record.Checks[i].Name) == itemName {
+			return i
+		}
+	}
+	return -1
+}
+
+// resolveCheckTraceIDs backfills still-empty trace IDs from traces already
+// ingested under the exact (org, check name, commit) key. Exactly one candidate
+// trace is required; zero or several leave the item unanswered.
+func (s *ChecksService) resolveCheckTraceIDs(ctx context.Context, record *domain.CheckRunRecord) {
+	if s.traceMeta == nil {
+		return
+	}
+	for i := range record.Checks {
+		if record.Checks[i].TraceID != "" {
+			continue
+		}
+		name := domain.StripControl(record.Checks[i].Name)
+		if name == "" {
+			continue
+		}
+		traces, err := s.traceMeta.ListByCheck(ctx, record.OrgID, name, record.SHA)
+		if err != nil {
+			s.logger.WithError(err).Warn("list traces for check backfill failed")
+			continue
+		}
+		if len(traces) != 1 || !domain.ValidTraceIDKey(traces[0].TraceID) {
+			continue
+		}
+		record.Checks[i].TraceID = traces[0].TraceID
+	}
+}
+
 // sanitizeCheckFilters normalizes CLI-derived typed-artifact filters: header
 // names and cell values come from `dagger check -l`, whose styled cells can
 // carry ANSI escapes.
@@ -387,6 +611,16 @@ func (s *ChecksService) RecordComplete(ctx context.Context, callerOrgID, runID s
 		return nil, fmt.Errorf("%w: check run belongs to another org", domain.ErrForbidden)
 	}
 	now := time.Now().UTC()
+	// Server-resolved trace IDs must survive the runner-payload overwrite. The
+	// runner payload is client-supplied, so its own TraceID is never trusted:
+	// only IDs already stored server-side are re-applied by sanitized name.
+	existingTraceIDs := make(map[string]string, len(record.Checks))
+	for _, item := range record.Checks {
+		name := domain.StripControl(item.Name)
+		if name != "" && domain.ValidTraceIDKey(item.TraceID) {
+			existingTraceIDs[name] = item.TraceID
+		}
+	}
 	record.Checks = make([]domain.CheckItem, 0, len(in.Checks))
 	for _, item := range in.Checks {
 		// Names reach the GraphQL ID scalar; summary/description is displayed.
@@ -396,9 +630,11 @@ func (s *ChecksService) RecordComplete(ctx context.Context, callerOrgID, runID s
 		if item.Name == "" {
 			continue
 		}
+		item.TraceID = existingTraceIDs[item.Name]
 		item.Filters = sanitizeCheckFilters(item.Filters)
 		record.Checks = append(record.Checks, item)
 	}
+	s.resolveCheckTraceIDs(ctx, record)
 	record.Error = domain.StripANSI(in.Error)
 	record.Status = "success"
 	for _, item := range record.Checks {

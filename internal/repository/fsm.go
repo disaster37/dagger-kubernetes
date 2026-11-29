@@ -3162,6 +3162,15 @@ func (s *fsmState) upsertTraceIngest(m *domain.TraceMeta) {
 	if m.CIRepo != "" {
 		existing.CIRepo = m.CIRepo
 	}
+	// Check identity is write-once in practice (one check invocation per
+	// trace), but follow the same new-non-empty-wins rule as the other ingest
+	// fields so a late batch can complete an earlier partial extraction.
+	if m.CheckName != "" {
+		existing.CheckName = m.CheckName
+	}
+	if m.ModuleCommit != "" {
+		existing.ModuleCommit = m.ModuleCommit
+	}
 	if m.DurationMS != 0 {
 		existing.DurationMS = m.DurationMS
 	}
@@ -3522,6 +3531,27 @@ func (f *FSM) listRunningTraces() []*domain.TraceMeta {
 		}
 		return ki.Before(kj)
 	})
+	return out
+}
+
+// listTracesByCheck returns deep copies of trace_meta rows for one org whose
+// check name matches exactly and whose module commit matches commitSHA (equal
+// or a >=7-char prefix). Read-only: safe on every node without a new command.
+func (f *FSM) listTracesByCheck(orgID, checkName, commitSHA string) []*domain.TraceMeta {
+	if orgID == "" || checkName == "" || commitSHA == "" {
+		return nil
+	}
+	f.state.mu.RLock()
+	defer f.state.mu.RUnlock()
+	var out []*domain.TraceMeta
+	for _, m := range f.state.traces {
+		if m.OrgID != orgID || m.CheckName != checkName || !domain.CommitMatchesSHA(m.ModuleCommit, commitSHA) {
+			continue
+		}
+		cp := *m
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].TraceID < out[j].TraceID })
 	return out
 }
 

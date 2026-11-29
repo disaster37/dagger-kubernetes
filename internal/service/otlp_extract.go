@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -13,6 +14,8 @@ import (
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
 
 // TraceIngestSummary is the parsed root-span metadata extracted from an OTLP
@@ -341,15 +344,130 @@ type CacheEvent struct {
 	Size    int64
 }
 
+// CheckTraceSpan is the per-trace check identity derived from OTLP spans. The
+// trace ID is the OTLP trace's own id; CheckName/ModuleCommit are
+// client-influenced lookup keys and are never trusted for authorization.
+type CheckTraceSpan struct {
+	TraceID      string
+	CheckName    string
+	ModuleCommit string
+}
+
+// Check telemetry attribute keys. `dagger.io/check.name` is emitted by the
+// engine (ADR-061). `dagger.io/module.commit` / `dagger.io/module.ref` are not
+// guaranteed to be present in every CLI/engine build, so their absence is a
+// supported degradation path (ADR-064 A1).
+const (
+	checkNameAttr    = "dagger.io/check.name"
+	moduleCommitAttr = "dagger.io/module.commit"
+	moduleRefAttr    = "dagger.io/module.ref"
+)
+
+// clampIngestField bounds a client-influenced OTLP string before persistence
+// (CWE-770), sharing the attribution ingest limit.
+func clampIngestField(s string) string {
+	if len(s) > maxIngestFieldLen {
+		return s[:maxIngestFieldLen]
+	}
+	return s
+}
+
+// checkSpansFromSpans extracts, per trace, the single check name its spans
+// represent and the module commit they report. A trace is emitted only when it
+// carries exactly one distinct non-empty check name; multiple names leave the
+// trace unattributed rather than guessing.
+func checkSpansFromSpans(spans []spanWithResource) []CheckTraceSpan {
+	if len(spans) == 0 {
+		return nil
+	}
+	type traceCheck struct {
+		names  map[string]struct{}
+		commit string
+	}
+	byTrace := make(map[string]*traceCheck)
+	order := make([]string, 0, len(spans))
+	for i := range spans {
+		sp := spans[i].span
+		tid := hex.EncodeToString(sp.GetTraceId())
+		if tid == "" {
+			continue
+		}
+		acc, ok := byTrace[tid]
+		if !ok {
+			acc = &traceCheck{names: make(map[string]struct{}, 1)}
+			byTrace[tid] = acc
+			order = append(order, tid)
+		}
+		name := domain.StripControl(strings.TrimSpace(spanStringAttr(sp, checkNameAttr)))
+		if name != "" {
+			acc.names[name] = struct{}{}
+		}
+		if acc.commit == "" {
+			acc.commit = checkModuleCommit(sp, spans[i].resource)
+		}
+	}
+
+	out := make([]CheckTraceSpan, 0, len(order))
+	for _, tid := range order {
+		acc := byTrace[tid]
+		if len(acc.names) != 1 {
+			continue
+		}
+		var name string
+		for n := range acc.names {
+			name = n
+		}
+		name = clampIngestField(name)
+		if name == "" {
+			continue
+		}
+		out = append(out, CheckTraceSpan{
+			TraceID:      tid,
+			CheckName:    name,
+			ModuleCommit: clampIngestField(domain.StripControl(strings.TrimSpace(acc.commit))),
+		})
+	}
+	return out
+}
+
+// checkModuleCommit resolves the commit a check span reports: the explicit
+// module.commit attribute (span, then resource) wins; otherwise a commit after
+// the final `@` of module.ref is used. "" means the engine did not report one.
+func checkModuleCommit(sp *tracepb.Span, resource map[string]string) string {
+	if commit := strings.TrimSpace(spanStringAttr(sp, moduleCommitAttr)); commit != "" {
+		return commit
+	}
+	if commit := strings.TrimSpace(resource[moduleCommitAttr]); commit != "" {
+		return commit
+	}
+	if commit := commitFromModuleRef(spanStringAttr(sp, moduleRefAttr)); commit != "" {
+		return commit
+	}
+	return commitFromModuleRef(resource[moduleRefAttr])
+}
+
+// commitFromModuleRef parses the commit after the final `@` in a module ref.
+// A ref without a suffix (or ending in `@`) yields "".
+func commitFromModuleRef(ref string) string {
+	ref = strings.TrimSpace(ref)
+	at := strings.LastIndexByte(ref, '@')
+	if at < 0 || at == len(ref)-1 {
+		return ""
+	}
+	return strings.TrimSpace(ref[at+1:])
+}
+
 // OTLPBatch is the complete result of decoding one OTLP request body exactly
-// once: trace summaries, every trace ID present, log trace IDs, and cache
-// events. Callers must not re-unmarshal the body after calling ExtractOTLPBatch.
+// once: trace summaries, every trace ID present, log trace IDs, cache events,
+// and per-trace check identity. Callers must not re-unmarshal the body after
+// calling ExtractOTLPBatch.
 type OTLPBatch struct {
 	Summaries   []TraceIngestSummary
 	TraceIDs    []string
 	LogTraceIDs []string
 	CacheEvents []CacheEvent
 	Roots       []CacheRootRef
+	CheckSpans  []CheckTraceSpan
 }
 
 // ExtractOTLPBatch decodes an OTLP/HTTP protobuf body at most once and returns
@@ -367,6 +485,7 @@ func ExtractOTLPBatch(signal string, body []byte) OTLPBatch {
 			TraceIDs:    traceIDsFromSpans(spans),
 			CacheEvents: cacheEventsFromSpans(spans),
 			Roots:       cacheRootsFromSpans(spans),
+			CheckSpans:  checkSpansFromSpans(spans),
 		}
 	case "logs":
 		return extractLogBatch(body)

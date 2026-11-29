@@ -583,7 +583,8 @@ func run(c *cli.Context) error {
 	checksSvc := service.NewChecksService(forgeSourceRepo, secretSvc, projectsSvc, orgsSvc, checkRunner, checkRunRepo, workflowSvc, forgeProviders, cfg.Server.PublicURL, cfg.Forge.WebhookSecret, logger).
 		WithEnabled(cfg.Checks.Enabled).
 		WithSilent(cfg.Checks.Silent).
-		WithRepoSettings(repoSettingRepo)
+		WithRepoSettings(repoSettingRepo).
+		WithTraceMeta(traceMetaRepo)
 	cloudGraphQL.WithForgeSources(forgeSourceRepo).WithProjects(projectRepo).WithPublicURL(cfg.Server.PublicURL).
 		WithGitHubConnections(githubConnRepo).
 		WithGitHubAccountSources(githubAccountRepo).

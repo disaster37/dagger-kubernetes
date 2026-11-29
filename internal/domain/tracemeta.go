@@ -36,19 +36,25 @@ func ValidTraceIDKey(id string) bool {
 // TraceMeta is the persisted metadata for a trace, used for scoped listing
 // and visibility checks.
 type TraceMeta struct {
-	TraceID       string    `json:"trace_id"`
-	OrgID         string    `json:"org_id,omitempty"`
-	UserID        string    `json:"user_id,omitempty"`
-	GroupID       string    `json:"group_id,omitempty"`
-	ProjectName   string    `json:"project_name,omitempty"`
-	Status        string    `json:"status,omitempty"`
-	FailureReason string    `json:"failure_reason,omitempty"`
-	Version       string    `json:"version,omitempty"`
-	CIProvider    string    `json:"ci_provider,omitempty"`
-	CIRepo        string    `json:"ci_repo,omitempty"`
-	DurationMS    int64     `json:"duration_ms"`
-	StartedAt     time.Time `json:"started_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	TraceID       string `json:"trace_id"`
+	OrgID         string `json:"org_id,omitempty"`
+	UserID        string `json:"user_id,omitempty"`
+	GroupID       string `json:"group_id,omitempty"`
+	ProjectName   string `json:"project_name,omitempty"`
+	Status        string `json:"status,omitempty"`
+	FailureReason string `json:"failure_reason,omitempty"`
+	Version       string `json:"version,omitempty"`
+	CIProvider    string `json:"ci_provider,omitempty"`
+	CIRepo        string `json:"ci_repo,omitempty"`
+	// CheckName and ModuleCommit are derived from client-influenced OTLP span
+	// attributes (`dagger.io/check.name`, `dagger.io/module.commit`). They are
+	// lookup keys for server-side check correlation only and are never trusted
+	// for authorization decisions.
+	CheckName    string    `json:"check_name,omitempty"`
+	ModuleCommit string    `json:"module_commit,omitempty"`
+	DurationMS   int64     `json:"duration_ms"`
+	StartedAt    time.Time `json:"started_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // TraceListResult enriches TraceMeta with joined display names.
@@ -83,6 +89,12 @@ type TraceMetaRepository interface {
 	UpsertIngest(ctx context.Context, m *TraceMeta) error
 	Get(ctx context.Context, traceID string) (*TraceMeta, error)
 	List(ctx context.Context, f *TraceFilter) ([]*TraceListResult, error)
+
+	// ListByCheck returns trace_meta rows for one organization whose check
+	// name matches exactly and whose module commit matches commitSHA (equal
+	// case-insensitively, or a hex prefix of at least 7 characters). Used by
+	// check-trace backfill; an empty org/name/commit matches nothing.
+	ListByCheck(ctx context.Context, orgID, checkName, commitSHA string) ([]*TraceMeta, error)
 
 	// ListBefore returns trace_meta rows whose COALESCE(started_at, updated_at)
 	// is older than cutoff. When protectRunning is true, rows with status ""

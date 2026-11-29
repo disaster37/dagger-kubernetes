@@ -86,6 +86,12 @@ func (r *TraceMetaRepo) List(ctx context.Context, f *domain.TraceFilter) ([]*dom
 	return r.store.fsmRead().listTraces(f), nil
 }
 
+// ListByCheck returns trace_meta rows for one org/check/commit key (see FSM
+// helper). Used by the check-trace backfill.
+func (r *TraceMetaRepo) ListByCheck(ctx context.Context, orgID, checkName, commitSHA string) ([]*domain.TraceMeta, error) {
+	return r.store.fsmRead().listTracesByCheck(orgID, checkName, commitSHA), nil
+}
+
 // ListBefore returns trace_meta rows older than cutoff (see FSM helper).
 func (r *TraceMetaRepo) ListBefore(ctx context.Context, cutoff time.Time, protectRunning bool) ([]*domain.TraceMeta, error) {
 	return r.store.fsmRead().listTracesBefore(cutoff, protectRunning), nil

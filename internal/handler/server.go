@@ -1414,6 +1414,11 @@ func (s *Server) handleOTel(signal string) app.HandlerFunc {
 				sums := batch.Summaries[i]
 				s.attribution.Ingest(ctx, org.ID, sums.TraceID, attributionUserID(id), sums.CIRepo, sums.GitRemote, sums.CIProvider, sums.Version, sums.Status, sums.DurationMS, sums.StartedAt)
 			}
+			if s.checks != nil {
+				for _, cs := range batch.CheckSpans {
+					s.checks.AttributeCheckTrace(ctx, org.ID, cs.TraceID, cs.CheckName, cs.ModuleCommit)
+				}
+			}
 		}
 
 		s.metrics.OTelIngestTotal.WithLabelValues(signal, "request").Inc()

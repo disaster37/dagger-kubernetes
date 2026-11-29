@@ -126,7 +126,9 @@ func newParityServerWith(t *testing.T, graphqlCfg domain.GraphQLConfig, otlp *se
 
 	workflowSvc := service.NewWorkflowService(workflowRepo, envRepo, orgsSvc, projectsSvc, forgeRepo, repository.NewWorkflowFileParser(), repository.NewWorkflowExprEvaluator(), nil, flowRunner, secretSvc, service.WorkflowServiceConfig{DefaultTimeout: time.Minute, MaxParallel: 1}, logger)
 	forgeProviders := []domain.ForgeProvider{repository.NewGitHubForge(""), repository.NewGitLabForge(""), repository.NewGiteaForge("")}
-	checksSvc := service.NewChecksService(forgeRepo, secretSvc, projectsSvc, orgsSvc, checkRunner, checkRunRepo, workflowSvc, forgeProviders, "https://example.com", "", logger)
+	checksSvc := service.NewChecksService(forgeRepo, secretSvc, projectsSvc, orgsSvc, checkRunner, checkRunRepo, workflowSvc, forgeProviders, "https://example.com", "", logger).
+		WithTraceMeta(traceMetaRepo)
+	attributionSvc := service.NewAttributionService(projectsSvc, groupRepo, traceMetaRepo, logger)
 	graphql.WithForgeSources(forgeRepo).WithProjects(projectRepo).WithPublicURL("https://example.com")
 	if checkRunner != nil {
 		graphql.WithCheckRerunner(checksSvc.RerunWithFilters)
@@ -159,7 +161,7 @@ func newParityServerWith(t *testing.T, graphqlCfg domain.GraphQLConfig, otlp *se
 		FleetManager: fleetManager, Sessions: sessions, SessionRegistry: repository.NewSessionRepo(store),
 		VersionResolver: versionResolver, Auth: authSvc, Users: usersSvc, Groups: groupsSvc,
 		Tokens: tokensSvc, TraceMeta: traceMetaRepo, Traces: traceStore, JWT: jwtSvc, DeviceAuth: deviceSvc,
-		CloudGraphQL: graphql, OTLPStream: otlp, RemoteCache: remote,
+		CloudGraphQL: graphql, OTLPStream: otlp, RemoteCache: remote, Attribution: attributionSvc,
 		Orgs: orgsSvc, Projects: projectsSvc, Secrets: secretSvc, Forge: service.NewForgeService(forgeRepo, secretSvc, nil, "https://example.com", logger),
 		Checks: checksSvc, Workflows: workflowSvc, Environments: service.NewEnvironmentService(envRepo, logger),
 	})

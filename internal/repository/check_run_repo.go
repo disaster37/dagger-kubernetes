@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
@@ -74,6 +75,9 @@ func (f *FSM) listCheckRuns(filter *domain.CheckRunFilter) []*domain.CheckRunRec
 				continue
 			}
 			if filter.Repo != "" && rec.Repo != filter.Repo {
+				continue
+			}
+			if filter.SHA != "" && !strings.EqualFold(rec.SHA, filter.SHA) {
 				continue
 			}
 		}

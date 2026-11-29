@@ -234,7 +234,31 @@ type CheckRunFilter struct {
 	ProjectID string
 	Status    string
 	Repo      string
-	Limit     int
+	// SHA matches a record's commit case-insensitively. "" means no SHA
+	// restriction. A short (>=7) commit prefix is not matched here; callers
+	// that need prefix matching compare with CommitMatchesSHA in memory.
+	SHA   string
+	Limit int
+}
+
+// CommitMatchesSHA reports whether an OTLP-reported module commit identifies
+// the same commit as a check run's SHA. A full SHA matches case-insensitively;
+// a shortened commit is accepted only as a prefix of at least 7 characters
+// (the usual git abbreviation floor). Anything shorter or different is a
+// non-match so callers can never guess a commit identity.
+func CommitMatchesSHA(commit, sha string) bool {
+	commit = strings.TrimSpace(commit)
+	sha = strings.TrimSpace(sha)
+	if commit == "" || sha == "" {
+		return false
+	}
+	if strings.EqualFold(commit, sha) {
+		return true
+	}
+	if len(commit) < 7 || len(commit) > len(sha) {
+		return false
+	}
+	return strings.EqualFold(sha[:len(commit)], commit)
 }
 
 // CheckRunRepository persists Cloud Checks run records.
