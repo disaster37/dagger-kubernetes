@@ -617,18 +617,17 @@ func (p *K8sProvider) DeleteOrgFleets(ctx context.Context, orgID string) error {
 // running, and a wrong render is fatal to the engine.
 //
 // An empty render writes nothing. The version's StatefulSet drops the ConfigMap
-// projection in that case, so the old key is left behind rather than deleted:
-// pruning while a pod of that version could still be scheduled is worse than
-// leaking a few hundred bytes. Keys are only pruned by DeleteStatefulSet, after
-// no StatefulSet carrying the version label is left (see
-// pruneEngineConfigKey). Growth is therefore bounded by the number of engine
-// versions that still have a StatefulSet, and releases that are swept away give
-// their key back.
+// projection in that case, so the old key is left behind rather than deleted.
+// Keys are never pruned among versions: a prune races a concurrent acquire
+// (which writes the key before creating the StatefulSet) and a missing
+// projected key leaves a pod unmountable. The leak is bounded — one key of a
+// few hundred bytes per engine version ever provisioned — and is the documented
+// retention rule in ADR-055.
 func (p *K8sProvider) ensureEngineConfigMap(ctx context.Context, engineConfigKey string, engineConfig []byte) error {
 	if len(engineConfig) == 0 {
 		return nil
 	}
-	return p.mutateEngineConfigMap(ctx, true, func(cm *corev1.ConfigMap) {
+	return p.mutateEngineConfigMap(ctx, func(cm *corev1.ConfigMap) {
 		if cm.Data == nil {
 			cm.Data = map[string]string{}
 		}
@@ -636,38 +635,15 @@ func (p *K8sProvider) ensureEngineConfigMap(ctx context.Context, engineConfigKey
 	})
 }
 
-// pruneEngineConfigKey removes the ConfigMap key for version once no
-// StatefulSet for it remains in the namespace. The same key is shared by every
-// org's StatefulSet for that version, so the label check (not the deleting
-// provider's scope) decides.
-func (p *K8sProvider) pruneEngineConfigKey(ctx context.Context, version string) error {
-	list, err := p.clientset.AppsV1().StatefulSets(p.cfg.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.SelectorFromSet(labels.Set{engineLabelVersion: version}).String(),
-	})
-	if err != nil {
-		return fmt.Errorf("list statefulsets for version %s: %w", version, err)
-	}
-	if len(list.Items) > 0 {
-		return nil
-	}
-	return p.mutateEngineConfigMap(ctx, false, func(cm *corev1.ConfigMap) {
-		delete(cm.Data, engineConfigKeyForVersion(version))
-	})
-}
-
-// mutateEngineConfigMap applies mutate to the fleet-wide engine ConfigMap.
-// Concurrent acquires for different versions read-modify-write the same object,
-// so conflicts are retried. create=false skips a missing ConfigMap (nothing to
-// prune) and create=true creates it on demand.
-func (p *K8sProvider) mutateEngineConfigMap(ctx context.Context, create bool, mutate func(*corev1.ConfigMap)) error {
+// mutateEngineConfigMap applies mutate to the fleet-wide engine ConfigMap,
+// creating it on demand. Concurrent acquires for different versions
+// read-modify-write the same object, so conflicts are retried.
+func (p *K8sProvider) mutateEngineConfigMap(ctx context.Context, mutate func(*corev1.ConfigMap)) error {
 	const attempts = 5
 	var err error
 	for i := 0; i < attempts; i++ {
 		cm, getErr := p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Get(ctx, engineConfigMapName, metav1.GetOptions{})
 		if apierrors.IsNotFound(getErr) {
-			if !create {
-				return nil
-			}
 			cm = &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      engineConfigMapName,
@@ -710,11 +686,11 @@ func (p *K8sProvider) DeleteStatefulSet(version string) error {
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete statefulset %s: %w", name, err)
 	}
-	// The StatefulSet is gone; give its engine.json key back unless another
-	// org's StatefulSet for the same version still exists.
-	if err := p.pruneEngineConfigKey(ctx, version); err != nil {
-		return fmt.Errorf("prune engine config key for %s: %w", version, err)
-	}
+	// The version's engine.json key is intentionally retained: pruning it
+	// races a concurrent acquire (which writes the key before creating the
+	// StatefulSet), and a missing projected key leaves a pod unmountable. Keys
+	// are a few hundred bytes and only one exists per engine version ever
+	// provisioned, so leaking them is the safe, bounded choice.
 	return nil
 }
 

@@ -704,11 +704,10 @@ Dagger `engine.json` into every engine pod, driven by `fleet.*` config:
   beta.28 render and exit on its `remoteCache` key. Version characters outside
   the ConfigMap key alphabet are sanitized and, when that rewrite is lossy, a
   short digest of the raw tag is appended so distinct versions never collide.
-  Keys are **not pruned** while any StatefulSet carrying that version label
-  still exists (the key is shared by every org's StatefulSet for the version);
-  `DeleteStatefulSet` removes the key only after that check, and an empty
-  render writes no key. Leaking a small key is preferable to an unmountable
-  pod; growth is bounded because swept versions give their key back. The
+  Keys are **not pruned**: a prune would race a concurrent acquire (which
+  writes the key before creating the StatefulSet) and a missing projected key
+  leaves a pod unmountable. The leak is one key of a few hundred bytes per
+  engine version ever provisioned, and an empty render writes no key. The
   projection is **not** `Optional`: a missing key keeps the pod in
   `ContainerCreating` with a `couldn't find key` event rather than falling back
   to another version's render.

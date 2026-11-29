@@ -1886,10 +1886,12 @@ func validConfigMapKey(key string) bool {
 	return true
 }
 
-// TestK8sEngineConfigKeyPrune covers the retention rule: a key is only removed
-// once no StatefulSet for that version remains, so another org's StatefulSet
-// (which shares the version's key) keeps it.
-func TestK8sEngineConfigKeyPrune(t *testing.T) {
+// TestK8sEngineConfigKeyRetained covers the retention rule: engine.json keys
+// are never pruned, even after every StatefulSet for the version is gone. A
+// prune would race a concurrent acquire (which writes the key before creating
+// the StatefulSet) and a missing projected key leaves a pod unmountable; the
+// leak is one small key per version ever provisioned.
+func TestK8sEngineConfigKeyRetained(t *testing.T) {
 	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
 		cfg.Debug = true
 		cfg.RemoteCacheURL = "https://control.example.test/v1/engine"
@@ -1902,19 +1904,17 @@ func TestK8sEngineConfigKeyPrune(t *testing.T) {
 		}
 	}
 
-	if err := orgA.DeleteStatefulSet("v0.21.12"); err != nil {
-		t.Fatalf("DeleteStatefulSet: %v", err)
-	}
 	key := engineConfigKeyForVersion("v0.21.12")
+	for _, provider := range []*K8sProvider{orgA, orgB} {
+		if err := provider.DeleteStatefulSet("v0.21.12"); err != nil {
+			t.Fatalf("DeleteStatefulSet: %v", err)
+		}
+		if _, ok := engineConfigMap(t, cs).Data[key]; !ok {
+			t.Fatalf("key %q pruned after DeleteStatefulSet; keys must be retained", key)
+		}
+	}
 	if _, ok := engineConfigMap(t, cs).Data[key]; !ok {
-		t.Fatalf("key %q pruned while org-b's StatefulSet still exists", key)
-	}
-
-	if err := orgB.DeleteStatefulSet("v0.21.12"); err != nil {
-		t.Fatalf("DeleteStatefulSet: %v", err)
-	}
-	if _, ok := engineConfigMap(t, cs).Data[key]; ok {
-		t.Errorf("key %q not pruned after the last StatefulSet for the version was deleted", key)
+		t.Fatalf("key %q disappeared", key)
 	}
 }
 

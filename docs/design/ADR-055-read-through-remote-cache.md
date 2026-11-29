@@ -56,14 +56,14 @@ independent of provision order.
 Key naming: characters outside the ConfigMap key alphabet
 (`[-._a-zA-Z0-9]`) are replaced, and when that rewrite is lossy a short digest
 of the raw version is appended, so two distinct tags can never collide on one
-key. Keys are never pruned while a StatefulSet carrying the version label
-exists, in this or any other org (the key is shared across orgs for the same
-version); `DeleteStatefulSet` prunes the key only after that check. An empty
-render writes no key. Leaking a small key is preferable to an unmountable pod,
-and growth is naturally bounded because swept versions give their key back.
-The ConfigMap projection is **not** `Optional`: a missing key leaves the pod in
-`ContainerCreating` with a `couldn't find key` event instead of silently
-falling back to another version's render.
+key. Keys are **never pruned**, even after a version's StatefulSet is gone: a
+prune would race a concurrent acquire (which writes the key before creating the
+StatefulSet) and a missing projected key leaves a pod unmountable. The leak is
+bounded in practice — one key of a few hundred bytes per engine version ever
+provisioned — and is preferable to an unmountable pod. An empty render writes
+no key. The ConfigMap projection is **not** `Optional`: a missing key leaves
+the pod in `ContainerCreating` with a `couldn't find key` event instead of
+silently falling back to another version's render.
 
 Because the engine's decode is fatal on unknown fields, `remoteCache` is
 rendered **only** when `domain.Parse(version).Compare(Parse("v1.0.0-beta.28")) >= 0`.
