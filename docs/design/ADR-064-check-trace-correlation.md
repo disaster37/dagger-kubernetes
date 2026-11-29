@@ -109,8 +109,18 @@ otherwise a foreign or incorrect SHA could attach a link.
 - Org scoping is part of every read and write key.
 - Writes are idempotent (set only when empty) and the `trace_meta` identity
   write is skipped when unchanged, bounding Raft churn from the many batches a
-  live check emits. `AttributeCheckTrace` re-reads the record before writing so
-  a concurrent completion is not clobbered by a stale list snapshot.
+  live check emits.
+- `AttributeCheckTrace` attributes through a **surgical merge**
+  (`CheckRunRepository.SetCheckTraceID`): only the named item's `TraceID` is
+  written and only when still empty, leaving status, item states and every
+  other field untouched. A concurrent `RecordComplete` is therefore never
+  reverted by a stale snapshot (the whole-record `Upsert` read-modify-write
+  race is avoided). The payload carries the caller's snapshot so an older node
+  that ignores the merge hint falls back to a full-record `Upsert`, which is no
+  worse than the pre-merge behaviour.
+- The completion backfill re-runs the cross-record uniqueness rule: a stored
+  trace whose short `module.commit` is a prefix of more than one record's SHA in
+  the org is rejected, so it can never link a check to a different run.
 
 ## Failure modes (all degrade to an empty `trace_id`)
 
@@ -126,10 +136,12 @@ otherwise a foreign or incorrect SHA could attach a link.
 
 ## Rolling upgrade
 
-No new Raft command kind and no new config. The new fields ride the existing
-`kindUpsertTraceIngest` JSON payload: old nodes ignore unknown fields, new nodes
-tolerate missing fields. `CheckItem.TraceID` already existed. Reads
-(`ListByCheck`) are read-only and safe on every node.
+No new Raft command kind and no new config. The new `TraceMeta` fields ride the
+existing `kindUpsertTraceIngest` JSON payload and the surgical-merge hint rides
+the existing `kindUpsertCheckRun` payload (`trace_only_item`/`trace_only_id`):
+old nodes ignore unknown fields (and perform a full-record upsert for the
+attribution write), new nodes tolerate missing fields. `CheckItem.TraceID`
+already existed. Reads (`ListByCheck`) are read-only and safe on every node.
 
 ## Tests
 

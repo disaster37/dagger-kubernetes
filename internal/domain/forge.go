@@ -267,6 +267,13 @@ type CheckRunRepository interface {
 	Get(ctx context.Context, id string) (*CheckRunRecord, error)
 	List(ctx context.Context, f *CheckRunFilter) ([]*CheckRunRecord, error)
 	Delete(ctx context.Context, id string) error
+	// SetCheckTraceID sets the TraceID of the check item named itemName (matched
+	// by sanitized name) if it is still empty, leaving every other field of the
+	// stored record untouched. It is the race-safe path for OTLP trace
+	// attribution: a concurrent RecordComplete can never be clobbered by a stale
+	// snapshot. rec is the caller's current snapshot and is only used by older
+	// nodes that treat this as a full-record Upsert.
+	SetCheckTraceID(ctx context.Context, rec *CheckRunRecord, itemName, traceID string) error
 }
 
 // CheckRunSpec is the leader-side description of one check-run Job.

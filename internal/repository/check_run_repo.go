@@ -37,6 +37,18 @@ func (r *CheckRunRepo) Delete(ctx context.Context, id string) error {
 	return r.store.applyCtx(ctx, kindDeleteCheckRun, cmdDeleteCheckRun{ID: id})
 }
 
+// SetCheckTraceID performs a surgical, race-safe trace attribution: only the
+// named item's TraceID is written (when still empty), so a concurrent
+// RecordComplete is never reverted. The full record snapshot is carried in the
+// payload so an older node that ignores the merge hint performs a full-record
+// Upsert instead (no worse than the pre-merge behaviour).
+func (r *CheckRunRepo) SetCheckTraceID(ctx context.Context, rec *domain.CheckRunRecord, itemName, traceID string) error {
+	cmd := cmdCheckRunFrom(rec)
+	cmd.TraceOnlyItem = itemName
+	cmd.TraceOnlyID = traceID
+	return r.store.applyCtx(ctx, kindUpsertCheckRun, cmd)
+}
+
 func copyCheckRun(rec *domain.CheckRunRecord) *domain.CheckRunRecord {
 	cp := *rec
 	cp.Checks = append([]domain.CheckItem(nil), rec.Checks...)

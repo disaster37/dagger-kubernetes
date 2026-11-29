@@ -357,3 +357,87 @@ func TestRecordCompleteBackfillsTraceID(t *testing.T) {
 		})
 	}
 }
+
+// TestRecordCompleteBackfillRejectsShortCommitCollision proves the backfill
+// never resurrects an ingest-rejected ambiguous match: when one stored trace's
+// short module commit is a prefix of two records' SHAs in the org, neither
+// record's completion may link to it (the never-wrong-link rule).
+func TestRecordCompleteBackfillRejectsShortCommitCollision(t *testing.T) {
+	svc, store := newCorrelationService(t)
+	traceRepo := repository.NewTraceMetaRepo(store)
+	if err := traceRepo.UpsertIngest(context.Background(), &domain.TraceMeta{
+		TraceID: corrTraceID, OrgID: "acme", CheckName: corrCheckName, ModuleCommit: "0123456789ab",
+	}); err != nil {
+		t.Fatalf("seed trace_meta: %v", err)
+	}
+	// Two records sharing the "0123456789ab" prefix, both with the same check.
+	seedCorrRuns(t, store, []corrSeed{
+		{id: "run-1", orgID: "acme", sha: "0123456789abcdef0123456789abcdef01234567", status: "running", items: []domain.CheckItem{{Name: corrCheckName, State: domain.CheckPending}}},
+		{id: "run-2", orgID: "acme", sha: "0123456789ab0000000000000000000000000000", status: "running", items: []domain.CheckItem{{Name: corrCheckName, State: domain.CheckPending}}},
+	})
+
+	got, err := svc.RecordComplete(context.Background(), "acme", "run-1", CompleteReportInput{
+		Checks: []domain.CheckItem{{Name: corrCheckName, State: domain.CheckSuccess}},
+	})
+	if err != nil {
+		t.Fatalf("RecordComplete: %v", err)
+	}
+	if got.Checks[0].TraceID != "" {
+		t.Fatalf("trace_id = %q, want empty for a colliding short commit", got.Checks[0].TraceID)
+	}
+}
+
+// TestSetCheckTraceIDDoesNotRevertCompletion proves the surgical merge never
+// reverts a concurrent RecordComplete: a stale pre-completion snapshot (status
+// "running", item pending) carrying the trace only sets the item's TraceID and
+// leaves the stored terminal status and item states intact.
+func TestSetCheckTraceIDDoesNotRevertCompletion(t *testing.T) {
+	_, store := newCorrelationService(t)
+	repo := repository.NewCheckRunRepo(store)
+	if err := repo.Upsert(context.Background(), &domain.CheckRunRecord{
+		ID: "run-1", OrgID: "acme", SHA: corrFullSHA, Status: "success",
+		Checks: []domain.CheckItem{{Name: corrCheckName, State: domain.CheckSuccess}},
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	stale := &domain.CheckRunRecord{
+		ID: "run-1", OrgID: "acme", SHA: corrFullSHA, Status: "running",
+		Checks: []domain.CheckItem{{Name: corrCheckName, State: domain.CheckPending, TraceID: corrTraceID}},
+	}
+	if err := repo.SetCheckTraceID(context.Background(), stale, corrCheckName, corrTraceID); err != nil {
+		t.Fatalf("SetCheckTraceID: %v", err)
+	}
+	got, err := repo.Get(context.Background(), "run-1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Status != "success" || got.Checks[0].State != domain.CheckSuccess {
+		t.Fatalf("surgical merge reverted completion: status=%q state=%q", got.Status, got.Checks[0].State)
+	}
+	if got.Checks[0].TraceID != corrTraceID {
+		t.Fatalf("trace_id = %q, want %q", got.Checks[0].TraceID, corrTraceID)
+	}
+}
+
+// TestSetCheckTraceIDPreservesTraceID proves the merge is write-once: an
+// already-populated TraceID is never overwritten by a later trace.
+func TestSetCheckTraceIDPreservesTraceID(t *testing.T) {
+	_, store := newCorrelationService(t)
+	repo := repository.NewCheckRunRepo(store)
+	if err := repo.Upsert(context.Background(), &domain.CheckRunRecord{
+		ID: "run-1", OrgID: "acme", SHA: corrFullSHA, Status: "running",
+		Checks: []domain.CheckItem{{Name: corrCheckName, State: domain.CheckPending, TraceID: corrTraceID}},
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := repo.SetCheckTraceID(context.Background(), &domain.CheckRunRecord{ID: "run-1"}, corrCheckName, corrTraceID2); err != nil {
+		t.Fatalf("SetCheckTraceID: %v", err)
+	}
+	got, err := repo.Get(context.Background(), "run-1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Checks[0].TraceID != corrTraceID {
+		t.Fatalf("trace_id = %q, want first-write-wins %q", got.Checks[0].TraceID, corrTraceID)
+	}
+}

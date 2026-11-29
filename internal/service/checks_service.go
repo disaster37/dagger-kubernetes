@@ -377,8 +377,8 @@ func (s *ChecksService) AttributeCheckTrace(ctx context.Context, orgID, traceID,
 	if !ok {
 		return
 	}
-	// Re-read before writing so a concurrent completion cannot be clobbered by
-	// the list-time snapshot (which may still say "running").
+	// Re-read before writing: skip the write entirely when the item already
+	// carries a trace ID, so a live check's repeated batches don't churn Raft.
 	record, err := s.checkRuns.Get(ctx, cand.record.ID)
 	if err != nil {
 		s.logger.WithError(err).WithFields(logrus.Fields{
@@ -391,8 +391,12 @@ func (s *ChecksService) AttributeCheckTrace(ctx context.Context, orgID, traceID,
 	if idx < 0 || record.Checks[idx].TraceID != "" {
 		return
 	}
+	// Apply the trace id to the in-memory snapshot (for older-node full-replace
+	// compatibility) and request a surgical merge: only the named item's
+	// TraceID is written and only when still empty, so a concurrent
+	// RecordComplete can never be reverted by this stale snapshot.
 	record.Checks[idx].TraceID = traceID
-	if err := s.checkRuns.Upsert(ctx, record); err != nil {
+	if err := s.checkRuns.SetCheckTraceID(ctx, record, cand.itemName, traceID); err != nil {
 		s.logger.WithError(err).WithFields(logrus.Fields{
 			"org_id":       orgID,
 			"check_run_id": record.ID,
@@ -541,6 +545,7 @@ func (s *ChecksService) resolveCheckTraceIDs(ctx context.Context, record *domain
 	if s.traceMeta == nil {
 		return
 	}
+	var orgRecords []*domain.CheckRunRecord
 	for i := range record.Checks {
 		if record.Checks[i].TraceID != "" {
 			continue
@@ -555,6 +560,21 @@ func (s *ChecksService) resolveCheckTraceIDs(ctx context.Context, record *domain
 			continue
 		}
 		if len(traces) != 1 || !domain.ValidTraceIDKey(traces[0].TraceID) {
+			continue
+		}
+		// A short module.commit is a prefix of many full SHAs. The ingest path
+		// already rejects a commit that collides across records; the backfill
+		// must not resurrect such an ambiguous match, or one check's trace
+		// would link to a different run. Re-run the cross-record uniqueness
+		// rule against the whole org before trusting the single stored row.
+		if orgRecords == nil {
+			orgRecords, err = s.checkRuns.List(ctx, &domain.CheckRunFilter{OrgID: record.OrgID})
+			if err != nil {
+				s.logger.WithError(err).Warn("list check runs for backfill uniqueness failed")
+				continue
+			}
+		}
+		if cands := collectCheckCandidates(orgRecords, name, traces[0].ModuleCommit, false, false); len(cands) != 1 || cands[0].record.ID != record.ID {
 			continue
 		}
 		record.Checks[i].TraceID = traces[0].TraceID

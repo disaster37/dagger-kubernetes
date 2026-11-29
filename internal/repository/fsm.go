@@ -329,6 +329,12 @@ type (
 	cmdCheckRun struct {
 		Record       domain.CheckRunRecord `json:"record"`
 		RunTokenHash string                `json:"run_token_hash,omitempty"`
+		// TraceOnlyItem/TraceOnlyID turn this into a surgical merge: set only
+		// the named item's TraceID (when still empty) and leave every other
+		// field of the stored record untouched. Older nodes ignore these fields
+		// and perform a full-record Upsert of Record (the caller's snapshot).
+		TraceOnlyItem string `json:"trace_only_item,omitempty"`
+		TraceOnlyID   string `json:"trace_only_id,omitempty"`
 	}
 
 	cmdDeleteCheckRun struct {
@@ -1127,6 +1133,9 @@ func (s *fsmState) applyEntityCommand(cmd *command) (interface{}, error, bool) {
 		}), true
 	case kindUpsertCheckRun:
 		return nil, applyPayload(cmd, "check run", func(p cmdCheckRun) error {
+			if p.TraceOnlyItem != "" {
+				return s.setCheckTraceID(p.Record.ID, p.TraceOnlyItem, p.TraceOnlyID)
+			}
 			return s.upsertCheckRun(p.toDomain())
 		}), true
 	case kindDeleteCheckRun:
@@ -1782,6 +1791,27 @@ func (s *fsmState) upsertCheckRun(rec *domain.CheckRunRecord) error {
 	cp.ContextFiles = copyBytesMap(rec.ContextFiles)
 	cp.ApprovedAt = copyTime(rec.ApprovedAt)
 	s.checkRuns[rec.ID] = &cp
+	return nil
+}
+
+// setCheckTraceID is the surgical, race-safe trace attribution: it sets only
+// the named item's TraceID (when still empty) on the already-stored record,
+// leaving status, states and every other field untouched. A concurrent
+// RecordComplete is therefore never reverted by a stale snapshot. It runs
+// under the apply write lock, so the in-place mutation is safe.
+func (s *fsmState) setCheckTraceID(runID, itemName, traceID string) error {
+	rec, ok := s.checkRuns[runID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	for i := range rec.Checks {
+		if domain.StripControl(rec.Checks[i].Name) == itemName {
+			if rec.Checks[i].TraceID == "" {
+				rec.Checks[i].TraceID = traceID
+			}
+			return nil
+		}
+	}
 	return nil
 }
 

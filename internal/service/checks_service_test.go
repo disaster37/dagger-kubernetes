@@ -734,6 +734,25 @@ func (f *fakeCheckRunRepo) Delete(_ context.Context, id string) error {
 	return nil
 }
 
+// SetCheckTraceID mirrors the Raft implementation's surgical merge semantics.
+func (f *fakeCheckRunRepo) SetCheckTraceID(_ context.Context, rec *domain.CheckRunRecord, itemName, traceID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	stored, ok := f.records[rec.ID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	for i := range stored.Checks {
+		if domain.StripControl(stored.Checks[i].Name) == itemName {
+			if stored.Checks[i].TraceID == "" {
+				stored.Checks[i].TraceID = traceID
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
 // TestRerunWithFilters proves typed filters merge into the record, reach the
 // dispatched spec as validated argv, and that an invalid filter fails with
 // ErrValidation before the record is mutated or a Job is dispatched.
