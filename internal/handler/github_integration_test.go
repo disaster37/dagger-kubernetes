@@ -53,6 +53,12 @@ func (f *handlerFakeGitHub) ListAccessibleRepos(context.Context, string, string)
 func (f *handlerFakeGitHub) GetRepository(context.Context, string, string, string, string) (*domain.GitHubRemoteRepo, error) {
 	return &domain.GitHubRemoteRepo{ID: 1, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true}, nil
 }
+func (f *handlerFakeGitHub) RegisterOrgWebhook(context.Context, string, string, string, string, string) (string, error) {
+	return "42", nil
+}
+func (f *handlerFakeGitHub) DeleteOrgWebhook(context.Context, string, string, string, string) error {
+	return nil
+}
 func (f *handlerFakeGitHub) RefreshToken(context.Context, string) (*domain.GitHubTokenResult, error) {
 	return &domain.GitHubTokenResult{AccessToken: "gho_refreshed", Scopes: []string{"repo"}}, nil
 }
@@ -97,7 +103,7 @@ func newGitHubHandlerEnvWithConfig(t *testing.T, cfg *service.GitHubIntegrationC
 		Connections: repository.NewGitHubConnectionRepo(store), AccountSources: repository.NewGitHubAccountSourceRepo(store),
 		RepoSettings: repository.NewRepoSettingRepo(store), ForgeSources: repository.NewForgeSourceRepo(store),
 		OAuthStates: repository.NewGitHubOAuthStateRepo(store), DeviceSessions: service.NewMemoryGitHubDeviceSessionStore(),
-		Users: repository.NewUserRepo(store), Orgs: env.server.orgs, Sealer: sealer, GitHub: gh,
+		Users: repository.NewUserRepo(store), Orgs: env.server.orgs, Sealer: sealer, Secrets: sealer, GitHub: gh,
 		ForgeProvider: handlerFakeForge{}, Logger: observ.NewTestLogger(),
 	})
 	env.server.githubIntegration = integration
@@ -384,4 +390,89 @@ func mustUsers(t *testing.T, env *testEnv) []*domain.User {
 		t.Fatal(err)
 	}
 	return users
+}
+
+// TestGitHubIntegrationDefaultsEndpoint exposes forge.github.default_events to
+// the UI so enabling a repository pre-selects exactly what it will receive.
+func TestGitHubIntegrationDefaultsEndpoint(t *testing.T) {
+	env, _ := newGitHubHandlerEnvWithConfig(t, &service.GitHubIntegrationConfig{
+		PublicURL: "https://supv.example.com", DefaultAPIURL: "https://api.github.com",
+		DefaultEvents: domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: false, BranchPush: true},
+	})
+	e := newAuthEngine(env.server)
+
+	if resp := ut.PerformRequest(e, "GET", "/api/v1/github/defaults", nil); resp.Result().StatusCode() != http.StatusUnauthorized {
+		t.Fatalf("anonymous status = %d, want 401", resp.Result().StatusCode())
+	}
+	resp := ut.PerformRequest(e, "GET", "/api/v1/github/defaults", nil, ut.Header{Key: "Authorization", Value: env.loginAsAdmin(t)})
+	if resp.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("status = %d body=%s", resp.Result().StatusCode(), resp.Result().Body())
+	}
+	var got map[string]bool
+	if err := json.Unmarshal(resp.Result().Body(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !got["run_checks_on_default_branch"] || got["run_checks_on_pull_request"] || !got["run_checks_on_branch_push"] {
+		t.Fatalf("defaults = %v", got)
+	}
+}
+
+// TestGitHubIntegrationOrgWebhookRoutes covers the bridge state + one-time
+// secret reveal endpoints, including the org-admin gate.
+func TestGitHubIntegrationOrgWebhookRoutes(t *testing.T) {
+	env, _ := newGitHubHandlerEnvWithConfig(t, &service.GitHubIntegrationConfig{
+		PublicURL: "https://supv.example.com", DefaultAPIURL: "https://api.github.com",
+		WebhookBridgeURL: "https://bridge.example.com/hooks",
+	})
+	e := newAuthEngine(env.server)
+	admin := env.loginAsAdmin(t)
+	orgPath := env.orgPath("") + "/github/webhook"
+
+	resp := ut.PerformRequest(e, "GET", orgPath, nil, ut.Header{Key: "Authorization", Value: admin})
+	if resp.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("state status = %d body=%s", resp.Result().StatusCode(), resp.Result().Body())
+	}
+	var state map[string]any
+	_ = json.Unmarshal(resp.Result().Body(), &state)
+	if state["bridge_url"] != "https://bridge.example.com/hooks" || state["secret_exists"] != false {
+		t.Fatalf("state = %v", state)
+	}
+
+	// A non-admin org member cannot read or rotate the secret.
+	memberBearer, member := env.createUserAndToken(t)
+	if err := env.server.orgs.SetMember(context.Background(), env.orgID, member.ID, domain.OrgMember); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []struct{ method, path string }{
+		{"GET", orgPath},
+		{"POST", orgPath},
+	} {
+		resp := ut.PerformRequest(e, req.method, req.path, nil, ut.Header{Key: "Authorization", Value: memberBearer})
+		if resp.Result().StatusCode() != http.StatusForbidden {
+			t.Fatalf("%s %s as member = %d, want 403", req.method, req.path, resp.Result().StatusCode())
+		}
+	}
+
+	resp = ut.PerformRequest(e, "POST", orgPath, nil, ut.Header{Key: "Authorization", Value: admin})
+	if resp.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("generate status = %d body=%s", resp.Result().StatusCode(), resp.Result().Body())
+	}
+	var generated map[string]string
+	if err := json.Unmarshal(resp.Result().Body(), &generated); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(generated["secret"]) != 64 {
+		t.Fatalf("secret = %q, want a 64-char hex secret", generated["secret"])
+	}
+
+	// The plaintext is only returned by the generate call; GET reports presence.
+	resp = ut.PerformRequest(e, "GET", orgPath, nil, ut.Header{Key: "Authorization", Value: admin})
+	var after map[string]any
+	_ = json.Unmarshal(resp.Result().Body(), &after)
+	if after["secret_exists"] != true {
+		t.Fatalf("state after generate = %v", after)
+	}
+	if strings.Contains(string(resp.Result().Body()), generated["secret"]) {
+		t.Fatalf("GET must never return the secret plaintext: %s", resp.Result().Body())
+	}
 }

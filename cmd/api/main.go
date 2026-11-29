@@ -271,7 +271,8 @@ func run(c *cli.Context) error {
 		repository.NewGiteaForge(cfg.Forge.GiteaAPIURL),
 	}
 	forgeSvc := service.NewForgeService(forgeSourceRepo, secretSvc, forgeProviders, cfg.Server.PublicURL, logger).
-		WithGitHubSync(githubAccountRepo, repoSettingRepo)
+		WithGitHubSync(githubAccountRepo, repoSettingRepo).
+		WithDefaultGitHubEvents(cfg.Forge.GitHub.DefaultEvents)
 	githubClient, err := repository.NewGitHubClient(repository.GitHubClientConfig{
 		ClientID:       cfg.Forge.GitHub.OAuth.ClientID,
 		ClientSecret:   cfg.Forge.GitHub.OAuth.ClientSecret,
@@ -298,11 +299,13 @@ func run(c *cli.Context) error {
 		AllowedRedirectURIs: cfg.Forge.GitHub.OAuth.AllowedRedirectURIs,
 		RefreshEnabled:      cfg.Forge.GitHub.OAuth.RefreshEnabled,
 		RefreshSkew:         cfg.Forge.GitHub.OAuth.RefreshSkew,
+		DefaultEvents:       cfg.Forge.GitHub.DefaultEvents,
+		WebhookBridgeURL:    cfg.Forge.GitHub.WebhookBridge.URL,
 	}, service.GitHubIntegrationDeps{
 		Connections: githubConnRepo, AccountSources: githubAccountRepo, RepoSettings: repoSettingRepo,
 		ForgeSources: forgeSourceRepo, OAuthStates: githubOAuthStateRepo,
 		DeviceSessions: service.NewMemoryGitHubDeviceSessionStore(), Users: userRepo,
-		Orgs: orgsSvc, Projects: projectsSvc, Sealer: secretSvc, GitHub: githubClient,
+		Orgs: orgsSvc, Projects: projectsSvc, Sealer: secretSvc, Secrets: secretSvc, GitHub: githubClient,
 		ForgeProvider: githubForge, Logger: logger, IsLeader: raftStore.IsLeader, Metrics: metrics,
 	})
 	var checkRunner domain.CheckJobRunner

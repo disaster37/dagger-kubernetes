@@ -378,7 +378,7 @@ func TestChecksServiceRejectsCrossOrgLoad(t *testing.T) {
 // newChecksServiceWithRecordingProvider builds a ChecksService whose provider
 // records the secret passed to VerifyWebhook. sourceSecret is sealed onto the
 // seeded source ("" stores an empty ciphertext).
-func newChecksServiceWithRecordingProvider(t *testing.T, fallbackSecret, sourceSecret string) (*ChecksService, *recordingForgeProvider, *repository.RaftStore) {
+func newChecksServiceWithRecordingProvider(t *testing.T, fallbackSecret, sourceSecret, orgSecret string) (*ChecksService, *recordingForgeProvider, *repository.RaftStore) {
 	t.Helper()
 	store, err := repository.NewInmemRaftStore("checks-fallback-test", testLogger(), 5*time.Second)
 	if err != nil {
@@ -405,6 +405,11 @@ func newChecksServiceWithRecordingProvider(t *testing.T, fallbackSecret, sourceS
 	checkRuns := repository.NewCheckRunRepo(store)
 	tokenCT, _ := secretSvc.SealRaw(domain.SecretScopeOrg, "acme", "forge-token")
 	secretCT, _ := secretSvc.SealRaw(domain.SecretScopeOrg, "acme", sourceSecret)
+	if orgSecret != "" {
+		if _, err := secretSvc.Put(ctx, domain.SecretScopeGitHubOrgWebhook, "acme", domain.GitHubOrgWebhookSecretName, orgSecret); err != nil {
+			t.Fatal(err)
+		}
+	}
 	src := &domain.ForgeSource{ID: "src-1", OrgID: "acme", Provider: domain.ForgeGitHub, Repo: "acme/repo", TokenCiphertext: tokenCT, WebhookSecretCiphertext: secretCT}
 	if err := sources.Upsert(ctx, src); err != nil {
 		t.Fatal(err)
@@ -420,16 +425,20 @@ func TestChecksServiceWebhookSecretFallback(t *testing.T) {
 		name          string
 		fallback      string
 		sourceSecret  string
+		orgSecret     string
 		wantSecret    string
 		wantVerifyErr bool
 	}{
 		{name: "fallback used when source secret empty", fallback: "fallback-secret", sourceSecret: "", wantSecret: "fallback-secret"},
 		{name: "source secret wins over fallback", fallback: "fallback-secret", sourceSecret: "source-secret", wantSecret: "source-secret"},
+		{name: "org secret used when source secret empty", fallback: "fallback-secret", orgSecret: "org-secret", wantSecret: "org-secret"},
+		{name: "source secret wins over org secret", fallback: "fallback-secret", sourceSecret: "source-secret", orgSecret: "org-secret", wantSecret: "source-secret"},
+		{name: "org secret wins over deployment fallback", fallback: "fallback-secret", orgSecret: "org-secret", wantSecret: "org-secret"},
 		{name: "both empty fails closed", fallback: "", sourceSecret: "", wantSecret: "", wantVerifyErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, provider, _ := newChecksServiceWithRecordingProvider(t, tc.fallback, tc.sourceSecret)
+			svc, provider, _ := newChecksServiceWithRecordingProvider(t, tc.fallback, tc.sourceSecret, tc.orgSecret)
 			provider.accept = !tc.wantVerifyErr
 			_, err := svc.HandleWebhook(context.Background(), domain.ForgeGitHub, "src-1", headers, body)
 			if tc.wantVerifyErr {

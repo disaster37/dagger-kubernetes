@@ -34,6 +34,11 @@ type fakeGitHubAPI struct {
 	refreshCalls        int
 	profileRevokedCalls int
 	reposRevokedCalls   int
+	orgHookCalls        int
+	orgHookURL          string
+	orgHookSecret       string
+	orgHookErr          error
+	deletedOrgHooks     int
 }
 
 func (f *fakeGitHubAPI) AuthorizeURL(clientID, redirectURI, state, codeChallenge string, scopes []string) string {
@@ -138,6 +143,24 @@ func (f *fakeGitHubAPI) GetRepository(_ context.Context, _, _, owner, repo strin
 	return nil, fmt.Errorf("404 not found")
 }
 
+func (f *fakeGitHubAPI) RegisterOrgWebhook(_ context.Context, _, _, _, callbackURL, secret string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.orgHookCalls++
+	f.orgHookURL, f.orgHookSecret = callbackURL, secret
+	if f.orgHookErr != nil {
+		return "", f.orgHookErr
+	}
+	return "77", nil
+}
+
+func (f *fakeGitHubAPI) DeleteOrgWebhook(context.Context, string, string, string, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletedOrgHooks++
+	return nil
+}
+
 // failingRepoSettingRepo injects a Raft apply failure for rollback tests.
 type failingRepoSettingRepo struct {
 	domain.RepoSettingRepository
@@ -171,6 +194,7 @@ type gitHubEnv struct {
 	repoSets    domain.RepoSettingRepository
 	forges      domain.ForgeSourceRepository
 	oauthState  domain.GitHubOAuthStateRepository
+	secrets     *SecretService
 }
 
 func newGitHubEnv(t *testing.T) *gitHubEnv {
@@ -221,14 +245,16 @@ func newGitHubEnv(t *testing.T) *gitHubEnv {
 		Scopes: []string{"repo", "read:org", "admin:repo_hook"}, StateTTL: 10 * time.Minute,
 		DeviceFlowEnabled: true, AllowedRedirectURIs: []string{"https://alt.example.com/github/callback"},
 		RefreshEnabled: true,
+		DefaultEvents:  domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: true, BranchPush: true},
 	}, GitHubIntegrationDeps{
 		Connections: connections, AccountSources: accounts, RepoSettings: repoSets,
 		ForgeSources: forges, OAuthStates: states, DeviceSessions: NewMemoryGitHubDeviceSessionStore(),
-		Users: userRepo, Orgs: orgsSvc, Sealer: secrets, GitHub: gh, ForgeProvider: provider, Logger: logger,
+		Users: userRepo, Orgs: orgsSvc, Sealer: secrets, Secrets: secrets, GitHub: gh, ForgeProvider: provider, Logger: logger,
 	})
 	return &gitHubEnv{
 		svc: svc, gh: gh, provider: provider, store: store, org: org, alice: alice, bob: bob,
 		connections: connections, accounts: accounts, repoSets: repoSets, forges: forges, oauthState: states,
+		secrets: secrets,
 	}
 }
 
@@ -1255,5 +1281,223 @@ func TestGitHubIntegrationAccountRelinkBumpsTokenVersion(t *testing.T) {
 	acct, err = env.accounts.GetByOrgAndOwner(ctx, env.org.ID, "alice")
 	if err != nil || acct.TokenVersion != 2 {
 		t.Fatalf("re-link account version = %d (want 2) acct=%+v err=%v", acct.TokenVersion, acct, err)
+	}
+}
+
+// TestGitHubIntegrationApplyTriggersDefaults proves a freshly materialized
+// repository takes forge.github.default_events while an explicit mutation (or
+// a later update) always wins.
+func TestGitHubIntegrationApplyTriggersDefaults(t *testing.T) {
+	yes, no := true, false
+	cases := []struct {
+		name        string
+		defaults    domain.RepoTriggerDefaults
+		in          domain.RepoSettingMutation
+		materialize bool
+		want        domain.RepoTriggerDefaults
+	}{
+		{
+			name:        "all defaults on",
+			defaults:    domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: true, BranchPush: true},
+			materialize: true,
+			want:        domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: true, BranchPush: true},
+		},
+		{
+			name:        "all defaults off",
+			defaults:    domain.RepoTriggerDefaults{},
+			materialize: true,
+			want:        domain.RepoTriggerDefaults{},
+		},
+		{
+			name:        "mixed defaults",
+			defaults:    domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: false, BranchPush: true},
+			materialize: true,
+			want:        domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: false, BranchPush: true},
+		},
+		{
+			name:        "explicit mutation overrides defaults",
+			defaults:    domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: true, BranchPush: true},
+			in:          domain.RepoSettingMutation{RunChecksOnDefaultBranch: &no, RunChecksOnPullRequest: &yes, RunChecksOnBranchPush: &no},
+			materialize: true,
+			want:        domain.RepoTriggerDefaults{DefaultBranch: false, PullRequest: true, BranchPush: false},
+		},
+		{
+			name:        "update never applies defaults",
+			defaults:    domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: true, BranchPush: true},
+			materialize: false,
+			want:        domain.RepoTriggerDefaults{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &GitHubIntegrationService{cfg: GitHubIntegrationConfig{DefaultEvents: tc.defaults}}
+			setting := &domain.RepoSetting{}
+			svc.applyTriggers(setting, tc.in, tc.materialize)
+			got := domain.RepoTriggerDefaults{
+				DefaultBranch: setting.RunChecksOnDefaultBranch,
+				PullRequest:   setting.RunChecksOnPullRequest,
+				BranchPush:    setting.RunChecksOnBranchPush,
+			}
+			if got != tc.want {
+				t.Fatalf("triggers = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestGitHubIntegrationMaterializedRepoUsesDefaults proves the defaults reach a
+// real materialization path, not just applyTriggers.
+func TestGitHubIntegrationMaterializedRepoUsesDefaults(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.DefaultEvents = domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: false, BranchPush: true}
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "alice", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/alice/api", SourceID: &acct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	setting, err := env.repoSets.Get(ctx, env.org.ID, "github.com/alice/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !setting.RunChecksOnDefaultBranch || setting.RunChecksOnPullRequest || !setting.RunChecksOnBranchPush {
+		t.Fatalf("setting triggers = %+v, want the configured defaults", setting)
+	}
+}
+
+func TestGitHubIntegrationOrgWebhookSecret(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+
+	exists, err := env.svc.OrgWebhookSecret(ctx, env.org.ID)
+	if err != nil || exists {
+		t.Fatalf("secret before generate: exists=%v err=%v", exists, err)
+	}
+	if _, err := env.svc.GenerateOrgWebhookSecret(ctx, env.bob.ID, false, env.org); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("non-admin rotate err = %v, want ErrForbidden", err)
+	}
+	secret, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(secret) != 64 {
+		t.Fatalf("secret length = %d, want 64 hex chars", len(secret))
+	}
+	exists, err = env.svc.OrgWebhookSecret(ctx, env.org.ID)
+	if err != nil || !exists {
+		t.Fatalf("secret after generate: exists=%v err=%v", exists, err)
+	}
+	// The stored copy is sealed and reveals to the same plaintext.
+	stored, err := env.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, env.org.ID, domain.GitHubOrgWebhookSecretName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored != secret {
+		t.Fatalf("stored secret does not match the revealed plaintext")
+	}
+	raw, err := env.secrets.List(ctx, domain.SecretScopeGitHubOrgWebhook, env.org.ID)
+	if err != nil || len(raw) != 1 {
+		t.Fatalf("stored rows = %d err=%v", len(raw), err)
+	}
+	if raw[0].Ciphertext == secret || raw[0].Ciphertext == "" {
+		t.Fatal("the stored ciphertext must be sealed, not plaintext")
+	}
+
+	rotated, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, true, env.org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated == secret {
+		t.Fatal("rotation must produce a new secret")
+	}
+	stored, err = env.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, env.org.ID, domain.GitHubOrgWebhookSecretName)
+	if err != nil || stored != rotated {
+		t.Fatalf("rotated secret not persisted: err=%v", err)
+	}
+}
+
+// TestGitHubIntegrationBridgeOrgWebhook proves that with a bridge URL an
+// Organization account gets ONE org-level hook instead of per-repo hooks, that
+// releases leave the org hook alone, and that user-owned repos keep per-repo
+// hooks.
+func TestGitHubIntegrationBridgeOrgWebhook(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.WebhookBridgeURL = "https://bridge.example.com/hooks"
+	env.gh.repos = append(env.gh.repos,
+		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
+		domain.GitHubRemoteRepo{ID: 10, Name: "web", FullName: "acme/web", Owner: "acme", Private: false, DefaultBranch: "main", AdminPerm: true},
+	)
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "acme", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/acme/api", SourceID: &acct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if env.provider.registerCalls != 0 {
+		t.Fatalf("per-repo registration calls = %d, want 0 in bridge mode", env.provider.registerCalls)
+	}
+	if env.gh.orgHookCalls != 1 || env.gh.orgHookURL != "https://bridge.example.com/hooks" {
+		t.Fatalf("org hook calls = %d url=%q", env.gh.orgHookCalls, env.gh.orgHookURL)
+	}
+	orgSecret := env.gh.orgHookSecret
+	if orgSecret == "" {
+		t.Fatal("org hook must be registered with the org-global secret")
+	}
+
+	// The bridge-managed source stores no per-repo webhook secret, so
+	// HandleWebhook falls through to the org secret.
+	setting, err := env.repoSets.Get(ctx, env.org.ID, "github.com/acme/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := env.forges.Get(ctx, setting.ForgeSourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.WebhookSecretCiphertext != "" {
+		t.Fatal("bridge-mode source must not carry a per-repo webhook secret")
+	}
+
+	// A second repo reuses the same org hook + secret (idempotent registration).
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/acme/web", SourceID: &acct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if env.gh.orgHookCalls != 2 || env.gh.orgHookSecret != orgSecret {
+		t.Fatalf("org hook calls = %d, want the same secret reused", env.gh.orgHookCalls)
+	}
+
+	// Releasing one repo keeps the org hook (it covers every repo).
+	if err := env.svc.DeleteOrgRepoSetting(ctx, env.alice.ID, false, env.org, "github.com/acme/api"); err != nil {
+		t.Fatal(err)
+	}
+	if env.provider.deleteCalls != 0 || env.gh.deletedOrgHooks != 0 {
+		t.Fatalf("release deleted hooks: per-repo=%d org=%d", env.provider.deleteCalls, env.gh.deletedOrgHooks)
+	}
+
+	// User-type accounts keep the per-repo path even with a bridge configured.
+	userAcct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "alice", "", "ghp_user_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/alice/api", SourceID: &userAcct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if env.provider.registerCalls != 1 {
+		t.Fatalf("user-owned repo registration calls = %d, want 1", env.provider.registerCalls)
+	}
+	if env.gh.orgHookCalls != 2 {
+		t.Fatalf("user-owned repo must not touch the org hook, calls = %d", env.gh.orgHookCalls)
 	}
 }

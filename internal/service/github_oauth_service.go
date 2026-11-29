@@ -55,6 +55,12 @@ type GitHubIntegrationConfig struct {
 	RefreshEnabled bool
 	// RefreshSkew is how long before expiry a token is proactively rotated.
 	RefreshSkew time.Duration
+	// DefaultEvents is the deployment-global trigger default applied when a
+	// repository is newly materialized for Cloud Checks (ADR-063).
+	DefaultEvents domain.RepoTriggerDefaults
+	// WebhookBridgeURL is the external org-level webhook bridge URL ("" =
+	// disabled, per-repo webhooks). See ADR-062.
+	WebhookBridgeURL string
 }
 
 // GitHubIntegrationDeps bundles the service's collaborators.
@@ -69,6 +75,7 @@ type GitHubIntegrationDeps struct {
 	Orgs           *OrgService
 	Projects       *ProjectService
 	Sealer         domain.TokenSealer
+	Secrets        *SecretService
 	GitHub         domain.GitHubAPIClient
 	ForgeProvider  domain.ForgeProvider
 	Logger         *logrus.Logger
@@ -118,6 +125,7 @@ type GitHubIntegrationService struct {
 	users          domain.UserRepository
 	orgs           *OrgService
 	sealer         domain.TokenSealer
+	secrets        *SecretService
 	github         domain.GitHubAPIClient
 	forgeProvider  domain.ForgeProvider
 	logger         *logrus.Logger
@@ -155,6 +163,7 @@ func NewGitHubIntegrationService(cfg GitHubIntegrationConfig, deps GitHubIntegra
 		users:          deps.Users,
 		orgs:           deps.Orgs,
 		sealer:         deps.Sealer,
+		secrets:        deps.Secrets,
 		github:         deps.GitHub,
 		forgeProvider:  deps.ForgeProvider,
 		logger:         deps.Logger,
@@ -172,6 +181,92 @@ func (s *GitHubIntegrationService) OAuthEnabled() bool { return s.cfg.OAuthEnabl
 // URL), so it is independent of the redirect flow's OAuthEnabled gate.
 func (s *GitHubIntegrationService) DeviceFlowEnabled() bool {
 	return s.cfg.ClientID != "" && s.cfg.DeviceFlowEnabled
+}
+
+// DefaultEvents returns the deployment-global trigger defaults for a freshly
+// materialized repository.
+func (s *GitHubIntegrationService) DefaultEvents() domain.RepoTriggerDefaults {
+	return s.cfg.DefaultEvents
+}
+
+// WebhookBridgeURL returns the configured org-level webhook bridge URL
+// ("" = per-repo webhooks).
+func (s *GitHubIntegrationService) WebhookBridgeURL() string { return s.cfg.WebhookBridgeURL }
+
+// OrgWebhookSecret reports whether the org-global GitHub webhook secret is
+// stored. The plaintext is never returned here.
+func (s *GitHubIntegrationService) OrgWebhookSecret(ctx context.Context, orgID string) (bool, error) {
+	if s.secrets == nil {
+		return false, nil
+	}
+	_, err := s.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, orgID, domain.GitHubOrgWebhookSecretName)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// GenerateOrgWebhookSecret creates or rotates the org-global GitHub webhook
+// secret and returns the plaintext exactly once, for the operator to paste into
+// the bridge. The stored copy is sealed.
+func (s *GitHubIntegrationService) GenerateOrgWebhookSecret(ctx context.Context, actorUserID string, actorIsGlobalAdmin bool, org *domain.Org) (string, error) {
+	if !s.isOrgAdmin(ctx, org.ID, actorUserID, actorIsGlobalAdmin) {
+		return "", fmt.Errorf("%w: organization administrator role required", domain.ErrForbidden)
+	}
+	if s.secrets == nil {
+		return "", fmt.Errorf("%w: secret storage is not configured", domain.ErrValidation)
+	}
+	secret := randomHex(32)
+	if _, err := s.secrets.Put(ctx, domain.SecretScopeGitHubOrgWebhook, org.ID, domain.GitHubOrgWebhookSecretName, secret); err != nil {
+		return "", err
+	}
+	s.logger.WithFields(logrus.Fields{"event": "github_org_webhook_secret_rotated", "org_id": org.ID, "actor_user_id": actorUserID}).Info("github org webhook secret rotated")
+	return secret, nil
+}
+
+// orgWebhookBridgeEnabled reports whether ownerAcct's webhooks go through the
+// org-level bridge: a bridge URL must be configured AND the account must own a
+// GitHub Organization (user-owned repos have no org hook API).
+func (s *GitHubIntegrationService) orgWebhookBridgeEnabled(acct *domain.GitHubAccountSource) bool {
+	return acct != nil && s.cfg.WebhookBridgeURL != "" && strings.EqualFold(acct.OwnerType, "Organization")
+}
+
+// ensureOrgWebhookSecret returns the org-global webhook plaintext, generating
+// it once when no secret is stored yet. The generated value is never revealed
+// to a caller here: the operator rotates it explicitly through
+// GenerateOrgWebhookSecret when the bridge needs a copy.
+func (s *GitHubIntegrationService) ensureOrgWebhookSecret(ctx context.Context, orgID string) (string, error) {
+	if s.secrets == nil {
+		return "", fmt.Errorf("%w: secret storage is not configured", domain.ErrValidation)
+	}
+	secret, err := s.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, orgID, domain.GitHubOrgWebhookSecretName)
+	if err == nil {
+		return secret, nil
+	}
+	if !errors.Is(err, domain.ErrNotFound) {
+		return "", err
+	}
+	secret = randomHex(32)
+	if _, err := s.secrets.Put(ctx, domain.SecretScopeGitHubOrgWebhook, orgID, domain.GitHubOrgWebhookSecretName, secret); err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
+// registerOrgWebhook installs the org-level bridge webhook for acct (ADR-062).
+// It is idempotent: the client replaces an existing hook with the same URL.
+func (s *GitHubIntegrationService) registerOrgWebhook(ctx context.Context, acct *domain.GitHubAccountSource, token string) error {
+	secret, err := s.ensureOrgWebhookSecret(ctx, acct.OrgID)
+	if err != nil {
+		return err
+	}
+	if _, err := s.github.RegisterOrgWebhook(ctx, acct.BaseURL, token, acct.Owner, s.cfg.WebhookBridgeURL, secret); err != nil {
+		return fmt.Errorf("register org webhook: %w", err)
+	}
+	return nil
 }
 
 // BuildOAuthURL creates a replicated single-use state and returns the GitHub
@@ -773,7 +868,7 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 	}
 	if existing != nil {
 		setting := *existing
-		applyTriggers(&setting, in, false)
+		s.applyTriggers(&setting, in, false)
 		return s.repoSettings.BatchUpsert(ctx, org.ID, []domain.RepoSettingWrite{{Setting: &setting}})
 	}
 	if legacy != nil {
@@ -782,7 +877,7 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 			SourceID: firstNonEmptyString(accountIDOrEmpty(acct), legacy.ID), ForgeSourceID: legacy.ID,
 			IsPublic: in.IsPublic != nil && *in.IsPublic, ClaimedByUserID: actorUserID,
 		}
-		applyTriggers(setting, in, true)
+		s.applyTriggers(setting, in, true)
 		return s.repoSettings.BatchUpsert(ctx, org.ID, []domain.RepoSettingWrite{{Setting: setting}})
 	}
 	if acct == nil {
@@ -807,14 +902,21 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 		return fmt.Errorf("repository %s is not available through this GitHub connection: %w", canonical, domain.ErrRepoInaccessible)
 	}
 	forgeID := domain.MaterializedForgeSourceID(org.ID, canonical)
-	webhookSecret := randomHex(32)
+	// In bridge mode the org-level hook (ADR-062) covers every repository, so
+	// no per-repo hook is registered and the source carries no webhook secret:
+	// HandleWebhook then falls back to the org-global secret.
+	bridge := s.orgWebhookBridgeEnabled(acct)
 	tokenCT, err := s.sealer.SealRaw(domain.SecretScopeOrg, org.ID, token)
 	if err != nil {
 		return err
 	}
-	secretCT, err := s.sealer.SealRaw(domain.SecretScopeOrg, org.ID, webhookSecret)
-	if err != nil {
-		return err
+	var webhookSecret, secretCT string
+	if !bridge {
+		webhookSecret = randomHex(32)
+		secretCT, err = s.sealer.SealRaw(domain.SecretScopeOrg, org.ID, webhookSecret)
+		if err != nil {
+			return err
+		}
 	}
 	now := time.Now().UTC()
 	src := &domain.ForgeSource{
@@ -822,7 +924,14 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 		Repo: fmt.Sprintf("%s/%s", owner, name), AccountSourceID: acct.ID,
 		TokenCiphertext: tokenCT, WebhookSecretCiphertext: secretCT, CreatedAt: now, UpdatedAt: now,
 	}
-	if s.forgeProvider != nil {
+	if bridge {
+		if err := s.registerOrgWebhook(ctx, acct, token); err != nil {
+			if strings.Contains(err.Error(), "status 401") {
+				return fmt.Errorf("%w: github rejected the webhook credential; reconnect the account", domain.ErrGitHubTokenRevoked)
+			}
+			return fmt.Errorf("cannot register the organization webhook for %s (the GitHub credential needs the admin:org_hook scope): %w", owner, err)
+		}
+	} else if s.forgeProvider != nil {
 		callback := fmt.Sprintf("%s/v1/webhooks/github/%s", strings.TrimRight(s.cfg.PublicURL, "/"), forgeID)
 		if err := s.forgeProvider.DeleteWebhook(ctx, src, token, ""); err != nil {
 			s.logger.WithError(err).WithField("source_id", forgeID).Warn("github webhook pre-clean failed")
@@ -845,9 +954,9 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 		OrgID: org.ID, Repo: canonical, Provider: domain.ForgeGitHub, SourceID: acct.ID,
 		ForgeSourceID: forgeID, IsPublic: isPublic, ClaimedByUserID: actorUserID,
 	}
-	applyTriggers(setting, in, true)
+	s.applyTriggers(setting, in, true)
 	if err := s.repoSettings.BatchUpsert(ctx, org.ID, []domain.RepoSettingWrite{{Setting: setting, ForgeSource: src}}); err != nil {
-		if s.forgeProvider != nil {
+		if !bridge && s.forgeProvider != nil {
 			_ = s.forgeProvider.DeleteWebhook(ctx, src, token, "")
 		}
 		return err
@@ -973,12 +1082,17 @@ func (s *GitHubIntegrationService) findRepoSetting(ctx context.Context, orgID, r
 }
 
 // deleteRemoteWebhook best-effort deletes the remote hook for a forge source.
+// Bridge-managed sources (org-level hook) have no per-repo hook to remove, and
+// deleting the org hook would silently break every other repo of the org.
 func (s *GitHubIntegrationService) deleteRemoteWebhook(ctx context.Context, orgID, forgeSourceID string) {
 	if s.forgeProvider == nil || forgeSourceID == "" {
 		return
 	}
 	src, err := s.forgeSources.Get(ctx, forgeSourceID)
 	if err != nil {
+		return
+	}
+	if s.bridgeManagedSource(ctx, src) {
 		return
 	}
 	token, err := s.sealer.OpenRaw(domain.SecretScopeOrg, orgID, src.TokenCiphertext)
@@ -989,6 +1103,19 @@ func (s *GitHubIntegrationService) deleteRemoteWebhook(ctx context.Context, orgI
 	if err := s.forgeProvider.DeleteWebhook(ctx, src, token, ""); err != nil {
 		s.logger.WithError(err).WithField("source_id", forgeSourceID).Warn("github webhook cleanup failed")
 	}
+}
+
+// bridgeManagedSource reports whether src's deliveries arrive through the
+// org-level bridge hook, so it has no per-repo hook of its own.
+func (s *GitHubIntegrationService) bridgeManagedSource(ctx context.Context, src *domain.ForgeSource) bool {
+	if s.cfg.WebhookBridgeURL == "" || src.AccountSourceID == "" || s.accountSources == nil {
+		return false
+	}
+	acct, err := s.accountSources.Get(ctx, src.AccountSourceID)
+	if err != nil {
+		return false
+	}
+	return s.orgWebhookBridgeEnabled(acct)
 }
 
 // DeviceSessionInterval returns the current poll interval for the caller's
@@ -1701,22 +1828,27 @@ func sameRepo(a, b string) bool {
 	return strings.EqualFold(ao, bo) && strings.EqualFold(an, bn)
 }
 
-func applyTriggers(setting *domain.RepoSetting, in domain.RepoSettingMutation, materialize bool) {
+// applyTriggers copies an explicit mutation onto the setting; when a repository
+// is first materialized, an unset flag takes the deployment-global default
+// (forge.github.default_events) instead of a hard-coded true.
+func (s *GitHubIntegrationService) applyTriggers(setting *domain.RepoSetting, in domain.RepoSettingMutation, materialize bool) {
 	if in.IsPublic != nil {
 		setting.IsPublic = *in.IsPublic
 	}
 	if in.RunChecksOnDefaultBranch != nil {
 		setting.RunChecksOnDefaultBranch = *in.RunChecksOnDefaultBranch
 	} else if materialize {
-		setting.RunChecksOnDefaultBranch = true
+		setting.RunChecksOnDefaultBranch = s.cfg.DefaultEvents.DefaultBranch
 	}
 	if in.RunChecksOnPullRequest != nil {
 		setting.RunChecksOnPullRequest = *in.RunChecksOnPullRequest
 	} else if materialize {
-		setting.RunChecksOnPullRequest = true
+		setting.RunChecksOnPullRequest = s.cfg.DefaultEvents.PullRequest
 	}
 	if in.RunChecksOnBranchPush != nil {
 		setting.RunChecksOnBranchPush = *in.RunChecksOnBranchPush
+	} else if materialize {
+		setting.RunChecksOnBranchPush = s.cfg.DefaultEvents.BranchPush
 	}
 }
 

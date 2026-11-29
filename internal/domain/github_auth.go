@@ -365,6 +365,13 @@ type GitHubAPIClient interface {
 	ListUserOrgs(ctx context.Context, apiBaseURL, token string) ([]GitHubOwner, error)
 	ListAccessibleRepos(ctx context.Context, apiBaseURL, token string) ([]GitHubRemoteRepo, error)
 	GetRepository(ctx context.Context, apiBaseURL, token, owner, repo string) (*GitHubRemoteRepo, error)
+	// RegisterOrgWebhook creates (or replaces) the GitHub Organization's single
+	// org-level webhook pointing at callbackURL with secret (ADR-062). It
+	// returns the hook id. Registration is idempotent: an existing hook with
+	// the same config URL is deleted first so a rotated secret takes effect.
+	RegisterOrgWebhook(ctx context.Context, apiBaseURL, token, owner, callbackURL, secret string) (string, error)
+	// DeleteOrgWebhook removes one org-level webhook by id.
+	DeleteOrgWebhook(ctx context.Context, apiBaseURL, token, owner, webhookID string) error
 }
 
 // GitHubCloudIntegrator bridges CloudGraphQL (in repository) to GitHubIntegrationService

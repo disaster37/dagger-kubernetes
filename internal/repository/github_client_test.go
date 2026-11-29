@@ -490,3 +490,98 @@ func TestScrubGitHubBodyRedactsRefreshTokens(t *testing.T) {
 		t.Fatalf("scrubbed body = %s", got)
 	}
 }
+
+// TestGitHubRegisterOrgWebhook replaces any org hook pointing at the same URL
+// and creates the new one with the bridge payload (ADR-062).
+func TestGitHubRegisterOrgWebhook(t *testing.T) {
+	var (
+		deleted []string
+		posted  map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/orgs/acme/hooks":
+			if r.Header.Get("Authorization") != "Bearer tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `[{"id":7,"config":{"url":"https://other.example.com/hooks"}},{"id":9,"config":{"url":"https://bridge.example.com/hooks"}}]`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/orgs/acme/hooks/9":
+			deleted = append(deleted, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/orgs/acme/hooks":
+			if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			_, _ = io.WriteString(w, `{"id":42,"config":{"url":"https://bridge.example.com/hooks"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestGitHubClient(t, srv.URL)
+
+	id, err := c.RegisterOrgWebhook(context.Background(), srv.URL, "tok", "acme", "https://bridge.example.com/hooks", "s3cret")
+	if err != nil {
+		t.Fatalf("RegisterOrgWebhook: %v", err)
+	}
+	if id != "42" {
+		t.Fatalf("hook id = %q, want 42", id)
+	}
+	if len(deleted) != 1 || deleted[0] != "/orgs/acme/hooks/9" {
+		t.Fatalf("deleted = %v, want only the stale bridge hook", deleted)
+	}
+	if posted["name"] != "web" || posted["active"] != true {
+		t.Fatalf("payload = %+v", posted)
+	}
+	events, _ := posted["events"].([]any)
+	wantEvents := []string{"push", "pull_request", "release"}
+	if len(events) != len(wantEvents) {
+		t.Fatalf("events = %v, want %v", events, wantEvents)
+	}
+	for i, want := range wantEvents {
+		if events[i] != want {
+			t.Fatalf("events = %v, want %v", events, wantEvents)
+		}
+	}
+	config, _ := posted["config"].(map[string]any)
+	if config["url"] != "https://bridge.example.com/hooks" || config["content_type"] != "json" || config["secret"] != "s3cret" {
+		t.Fatalf("config = %+v", config)
+	}
+}
+
+func TestGitHubOrgWebhookErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_, _ = io.WriteString(w, `[]`)
+		case http.MethodDelete:
+			if strings.HasSuffix(r.URL.Path, "/9") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestGitHubClient(t, srv.URL)
+
+	if _, err := c.RegisterOrgWebhook(context.Background(), srv.URL, "bad", "acme", "https://bridge.example.com/hooks", "s3cret"); !errors.Is(err, domain.ErrGitHubTokenRevoked) {
+		t.Fatalf("401 err = %v, want ErrGitHubTokenRevoked", err)
+	}
+	if err := c.DeleteOrgWebhook(context.Background(), srv.URL, "tok", "acme", "9"); err == nil {
+		t.Fatal("deleting a missing hook must surface the API error")
+	}
+	if err := c.DeleteOrgWebhook(context.Background(), srv.URL, "tok", "acme", "10"); err != nil {
+		t.Fatalf("DeleteOrgWebhook: %v", err)
+	}
+	// Path segments are validated before being interpolated into the URL.
+	if err := c.DeleteOrgWebhook(context.Background(), srv.URL, "tok", "acme", "1/../../secrets"); err == nil {
+		t.Fatal("malformed hook id must be rejected")
+	}
+}

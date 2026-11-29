@@ -120,8 +120,15 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 	if err != nil {
 		return nil, fmt.Errorf("open webhook secret: %w", err)
 	}
-	// A non-empty per-source secret always wins; the configured fallback only
-	// covers sources stored without one. Both empty stays fail-closed.
+	// A non-empty per-source secret always wins; then the org-global bridge
+	// secret (ADR-062: bridge-mode sources store no per-source secret), then
+	// the configured deployment fallback. All empty stays fail-closed.
+	if secret == "" {
+		secret, err = s.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, src.OrgID, domain.GitHubOrgWebhookSecretName)
+		if err != nil && !errors.Is(err, domain.ErrNotFound) {
+			return nil, err
+		}
+	}
 	if secret == "" {
 		secret = s.webhookSecret
 	}

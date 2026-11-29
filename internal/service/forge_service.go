@@ -16,13 +16,14 @@ import (
 
 // ForgeService manages forge integrations and their encrypted credentials.
 type ForgeService struct {
-	sources      domain.ForgeSourceRepository
-	secrets      *SecretService
-	providers    map[domain.ForgeKind]domain.ForgeProvider
-	accounts     domain.GitHubAccountSourceRepository
-	repoSettings domain.RepoSettingRepository
-	publicURL    string
-	logger       *logrus.Logger
+	sources       domain.ForgeSourceRepository
+	secrets       *SecretService
+	providers     map[domain.ForgeKind]domain.ForgeProvider
+	accounts      domain.GitHubAccountSourceRepository
+	repoSettings  domain.RepoSettingRepository
+	publicURL     string
+	defaultEvents domain.RepoTriggerDefaults
+	logger        *logrus.Logger
 }
 
 // NewForgeService returns a ForgeService.
@@ -39,6 +40,13 @@ func NewForgeService(sources domain.ForgeSourceRepository, secrets *SecretServic
 func (s *ForgeService) WithGitHubSync(accounts domain.GitHubAccountSourceRepository, repoSettings domain.RepoSettingRepository) *ForgeService {
 	s.accounts = accounts
 	s.repoSettings = repoSettings
+	return s
+}
+
+// WithDefaultGitHubEvents sets the trigger defaults applied to the RepoSetting
+// materialized alongside a new GitHub source (forge.github.default_events).
+func (s *ForgeService) WithDefaultGitHubEvents(d domain.RepoTriggerDefaults) *ForgeService {
+	s.defaultEvents = d
 	return s
 }
 
@@ -123,8 +131,10 @@ func (s *ForgeService) CreateSource(ctx context.Context, in *ForgeSourceInput) (
 		setting := &domain.RepoSetting{
 			OrgID: in.OrgID, Repo: canonical, Provider: domain.ForgeGitHub,
 			SourceID: acct.ID, ForgeSourceID: id,
-			RunChecksOnDefaultBranch: true, RunChecksOnPullRequest: true, RunChecksOnBranchPush: true,
-			CreatedAt: now, UpdatedAt: now,
+			RunChecksOnDefaultBranch: s.defaultEvents.DefaultBranch,
+			RunChecksOnPullRequest:   s.defaultEvents.PullRequest,
+			RunChecksOnBranchPush:    s.defaultEvents.BranchPush,
+			CreatedAt:                now, UpdatedAt: now,
 		}
 		if existing, err := s.repoSettings.Get(ctx, in.OrgID, canonical); err == nil {
 			setting.CreatedAt = existing.CreatedAt

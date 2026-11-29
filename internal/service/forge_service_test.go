@@ -69,7 +69,8 @@ func TestForgeServiceGitHubSync(t *testing.T) {
 	repoSets := repository.NewRepoSettingRepo(store)
 	provider := &capturingForgeProvider{kind: domain.ForgeGitHub}
 	svc := NewForgeService(sources, secretSvc, []domain.ForgeProvider{provider}, "https://example.com", logger).
-		WithGitHubSync(accounts, repoSets)
+		WithGitHubSync(accounts, repoSets).
+		WithDefaultGitHubEvents(domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: true, BranchPush: true})
 	ctx := context.Background()
 	src, err := svc.CreateSource(ctx, &ForgeSourceInput{OrgID: "acme", Repo: "acme/api", Provider: domain.ForgeGitHub, Token: "ghp_token"})
 	if err != nil {
@@ -92,6 +93,31 @@ func TestForgeServiceGitHubSync(t *testing.T) {
 	}
 	if _, err := repoSets.Get(ctx, "acme", "github.com/acme/api"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("setting must be deleted with the source, err=%v", err)
+	}
+}
+
+// TestForgeServiceCreateSourceUsesDefaultEvents proves the RepoSetting created
+// alongside a new GitHub source takes forge.github.default_events.
+func TestForgeServiceCreateSourceUsesDefaultEvents(t *testing.T) {
+	store := newServiceStore(t)
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	secretSvc := NewSecretService(repository.NewSecretRepo(store), []byte("0123456789abcdef0123456789abcdef"), logger)
+	sources := repository.NewForgeSourceRepo(store)
+	accounts := repository.NewGitHubAccountSourceRepo(store)
+	repoSets := repository.NewRepoSettingRepo(store)
+	svc := NewForgeService(sources, secretSvc, []domain.ForgeProvider{&capturingForgeProvider{kind: domain.ForgeGitHub}}, "https://example.com", logger).
+		WithGitHubSync(accounts, repoSets).
+		WithDefaultGitHubEvents(domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: false, BranchPush: false})
+	if _, err := svc.CreateSource(context.Background(), &ForgeSourceInput{OrgID: "acme", Repo: "acme/api", Provider: domain.ForgeGitHub, Token: "ghp_token"}); err != nil {
+		t.Fatal(err)
+	}
+	setting, err := repoSets.Get(context.Background(), "acme", "github.com/acme/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !setting.RunChecksOnDefaultBranch || setting.RunChecksOnPullRequest || setting.RunChecksOnBranchPush {
+		t.Fatalf("setting triggers = %+v, want the configured defaults", setting)
 	}
 }
 

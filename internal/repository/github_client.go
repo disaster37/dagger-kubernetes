@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -354,6 +355,120 @@ func (p *githubRepoPayload) toDomain() domain.GitHubRemoteRepo {
 		ID: p.ID, Name: p.Name, FullName: p.FullName, Owner: p.Owner.Login,
 		Private: p.Private, Archived: p.Archived, DefaultBranch: p.DefaultBranch, AdminPerm: p.Permissions.Admin,
 	}
+}
+
+// githubOrgHookPayload is one organization webhook as returned by
+// GET/POST /orgs/{owner}/hooks.
+type githubOrgHookPayload struct {
+	ID     int64 `json:"id"`
+	Config struct {
+		URL string `json:"url"`
+	} `json:"config"`
+}
+
+// RegisterOrgWebhook installs the single org-level bridge webhook (ADR-062).
+// Any org hook already pointing at callbackURL is removed first so the call is
+// idempotent and a rotated secret takes effect on the live hook.
+func (c *GitHubClient) RegisterOrgWebhook(ctx context.Context, apiBaseURL, token, owner, callbackURL, secret string) (string, error) {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return "", err
+	}
+	base := c.apiBaseURL(apiBaseURL)
+	if err := c.deleteOrgHooksByURL(ctx, base, token, owner, callbackURL); err != nil {
+		return "", err
+	}
+	body, err := jsonBody(map[string]any{
+		"name":   "web",
+		"active": true,
+		"events": []string{"push", "pull_request", "release"},
+		"config": map[string]string{"url": callbackURL, "content_type": "json", "secret": secret},
+	})
+	if err != nil {
+		return "", err
+	}
+	var out githubOrgHookPayload
+	if err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/orgs/%s/hooks", base, owner), token, body, &out); err != nil {
+		return "", err
+	}
+	return strconv.FormatInt(out.ID, 10), nil
+}
+
+// DeleteOrgWebhook removes one org-level webhook by id.
+func (c *GitHubClient) DeleteOrgWebhook(ctx context.Context, apiBaseURL, token, owner, webhookID string) error {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return err
+	}
+	hookID, err := pathSegment(webhookID)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("%s/orgs/%s/hooks/%s", c.apiBaseURL(apiBaseURL), owner, hookID), token, nil, nil)
+}
+
+// deleteOrgHooksByURL removes every org hook whose config URL is callbackURL.
+func (c *GitHubClient) deleteOrgHooksByURL(ctx context.Context, base, token, owner, callbackURL string) error {
+	var hooks []githubOrgHookPayload
+	if _, err := c.getJSON(ctx, base, token, fmt.Sprintf("/orgs/%s/hooks?per_page=%d", owner, githubPerPage), &hooks); err != nil {
+		return err
+	}
+	for _, hook := range hooks {
+		if hook.Config.URL != callbackURL {
+			continue
+		}
+		if err := c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("%s/orgs/%s/hooks/%d", base, owner, hook.ID), token, nil, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// apiBaseURL resolves apiBaseURL against the configured default API host.
+func (c *GitHubClient) apiBaseURL(apiBaseURL string) string {
+	if apiBaseURL == "" {
+		return c.apiURL
+	}
+	return strings.TrimRight(apiBaseURL, "/")
+}
+
+// doJSON performs one authenticated GitHub API mutation with the client's
+// hardened transport (custom CA, TLS >= 1.2) and decodes the JSON response into
+// out when out is non-nil. Mutations are not retried: a create/delete is not
+// idempotent at the HTTP level here, and callers re-run the whole operation.
+func (c *GitHubClient) doJSON(ctx context.Context, method, endpoint, token string, body []byte, out any) error {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("build github request: %w", err)
+	}
+	c.standardHeaders(req)
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("github request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := readGitHubBody(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("%w: github api rejected the token", domain.ErrGitHubTokenRevoked)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("github api %s %s: status %d: %s", method, sanitizeGitHubURL(endpoint), resp.StatusCode, scrubGitHubBody(data))
+	}
+	if out != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("decode github response: %w", err)
+		}
+	}
+	return nil
 }
 
 func (c *GitHubClient) getJSONPage(ctx context.Context, apiBaseURL, token, path string, out any) error {
