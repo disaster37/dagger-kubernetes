@@ -1431,6 +1431,29 @@ func TestParseCheckList(t *testing.T) {
 		), want: []string{"go/pkg:Test=a"}},
 		{name: "tab separated", out: "NAME\tDESCRIPTION\nbuild\tBuild it\ntest\tRun it\n", want: []string{"build", "test"}},
 		{name: "headerless rows use first column", out: "build  Build it\ntest   Run it\n", want: []string{"build", "test"}},
+		{
+			// The live beta.28 failure: lipgloss styled the whole row, so the
+			// ESC[1m prefix landed inside the persisted check name.
+			name: "styled header and cell",
+			out: "\x1b[1mNAME\x1b[0m    DESCRIPTION\n" +
+				"------    -----------\n" +
+				"\x1b[1mName\x1b[0m    \x1b[2mstyled row\x1b[0m\n",
+			want: []string{"Name"},
+		},
+		{
+			name: "styled check column",
+			out: "MODULE    CHECK\n" +
+				"------    -----\n" +
+				"go        \x1b[32mget-item\x1b[0m\n",
+			want: []string{"get-item"},
+		},
+		{
+			name: "osc hyperlink in cell",
+			out: "NAME    DESCRIPTION\n" +
+				"------  -----------\n" +
+				"\x1b]8;;https://example.test\x07build\x1b]8;;\x07    build it\n",
+			want: []string{"build"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1474,6 +1497,19 @@ func TestCheckDescriptors(t *testing.T) {
 	legacy := parseCheckTable(renderCheckTable([]string{"NAME", "DESCRIPTION"}, [][]string{{"build", "Build it"}})).descriptors()
 	if len(legacy) != 1 || legacy[0].Name != "build" || len(legacy[0].Filters) != 0 {
 		t.Fatalf("legacy descriptors = %+v", legacy)
+	}
+
+	// Styled cells must not leak ANSI into a descriptor name or filter value.
+	styled := parseCheckTable(strings.Join([]string{
+		"MODULE    CHECK        GO-TEST",
+		"------    -----        -------",
+		"\x1b[36mgo\x1b[0m        \x1b[1mget-item\x1b[0m     \x1b[33mTestGet\x1b[0m",
+	}, "\n")).descriptors()
+	if len(styled) != 1 || styled[0].Name != "get-item" {
+		t.Fatalf("styled descriptors = %+v", styled)
+	}
+	if styled[0].Filters["MODULE"] != "go" || styled[0].Filters["GO-TEST"] != "TestGet" {
+		t.Fatalf("styled filters = %+v", styled[0].Filters)
 	}
 }
 

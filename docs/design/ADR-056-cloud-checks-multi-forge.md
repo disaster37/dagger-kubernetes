@@ -91,3 +91,31 @@ push → check-run → `dagger call` flow. This update closes them.
   the terminal Job and its env Secret so the fresh run token takes effect.
 - **DELETE endpoint.** `DELETE /api/v1/checks/runs/:id` (org admin or global
   admin) removes a run and is idempotent (`204`).
+
+## Update — ANSI/control characters and GraphQL ID safety (2026-11-29)
+
+Live validation of `dagger cloud checks list` exposed a name persisted as
+`"\u001b[1mName\u001b[0m"` (lipgloss styling captured by `dagger check -l`).
+`graphql.ID` marshals through `strconv.AppendQuote`, whose `\x1b` escape is not
+valid JSON; graph-gophers caught the marshal error as a panic, the partially
+written `Data` buffer no longer parsed, and the client saw
+`GetModuleChecks: encode response` while the server logged
+`graphql: panic occurred: could not marshal ...`.
+
+- **Normalize at the source.** `domain.StripANSI` removes CSI/OSC/charset
+  escapes and `domain.StripControl` also removes every C0/C1 control rune and
+  DEL. The `dagger check -l` parser strips ANSI per line before header/offset
+  detection (a styled `CHECK` header used to defeat header detection) and
+  control-strips every name/filter value. `RecordLoad`/`RecordComplete`
+  normalize again before persistence (deduping names that collapse onto the
+  same sanitized spelling), and the REST/GraphQL read paths normalize legacy
+  rows. The child CLI also gets `NO_COLOR=1`/`CLICOLOR=0` as a belt-and-braces
+  measure only.
+- **Never panic on an ID.** `checkGraphQLID` leaves the historical
+  `<runID>/<name>` form when it is JSON-safe and otherwise base64url-encodes it
+  behind `ck1_`; `splitCheckID` reverses that, so rerun round-trips keep
+  working. `CloudGraphQL.Exec` wraps execution in a recover, drops an invalid
+  partial `Data` buffer while keeping the errors, and always returns a
+  well-formed GraphQL body; the Hertz `/query` handler has a second recover
+  that logs the panic (control-stripped) and answers
+  `{"data":null,"errors":[{"message":"internal error"}]}`.

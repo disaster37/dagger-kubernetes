@@ -381,7 +381,12 @@ func parseCheckTable(out string) checkTable {
 	var t checkTable
 	tabular := false
 	for _, raw := range strings.Split(out, "\n") {
-		line := strings.TrimRight(raw, "\r")
+		// Normalize once, before any layout decision: a styled header (e.g.
+		// "\x1b[1mCHECK\x1b[0m") would otherwise fail header detection and
+		// shift every column offset. Tabs are preserved here because the
+		// tab-separated layout splits on them; each field is control-stripped
+		// when it is read.
+		line := domain.StripANSI(strings.TrimRight(raw, "\r"))
 		if strings.TrimSpace(line) == "" || checkSeparatorRow.MatchString(line) {
 			continue
 		}
@@ -393,7 +398,7 @@ func parseCheckTable(out string) checkTable {
 			}
 			t.header = make([]string, len(fields))
 			for i, f := range fields {
-				t.header[i] = strings.ToUpper(strings.TrimSpace(f))
+				t.header[i] = strings.ToUpper(domain.StripControl(strings.TrimSpace(f)))
 			}
 			if !strings.Contains(line, "\t") {
 				t.offsets = columnOffsets(line, fields)
@@ -480,7 +485,7 @@ func (t checkTable) names() []string {
 		if idx >= len(fields) {
 			continue
 		}
-		if name := strings.TrimSpace(fields[idx]); name != "" {
+		if name := domain.StripControl(strings.TrimSpace(fields[idx])); name != "" {
 			checks = append(checks, name)
 		}
 	}
@@ -496,7 +501,7 @@ func (t checkTable) descriptors() []checkDescriptor {
 		if nameIdx >= len(fields) {
 			continue
 		}
-		name := strings.TrimSpace(fields[nameIdx])
+		name := domain.StripControl(strings.TrimSpace(fields[nameIdx]))
 		if name == "" {
 			continue
 		}
@@ -505,7 +510,7 @@ func (t checkTable) descriptors() []checkDescriptor {
 			if i == nameIdx || column == "DESCRIPTION" || i >= len(fields) {
 				continue
 			}
-			value := strings.TrimSpace(fields[i])
+			value := domain.StripControl(strings.TrimSpace(fields[i]))
 			if value == "" {
 				continue
 			}

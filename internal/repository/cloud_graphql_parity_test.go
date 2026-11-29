@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/graph-gophers/graphql-go"
+
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
 
@@ -739,6 +741,85 @@ func TestParityCheckHelpers(t *testing.T) {
 	}
 	if runID, name := splitCheckID("run-1/load"); runID != "run-1" || name != "load" {
 		t.Fatalf("splitCheckID = %q/%q", runID, name)
+	}
+}
+
+// TestParityModuleChecksANSIInName is the regression for the live beta.28
+// failure: a check row whose name was "\x1b[1mName\x1b[0m" made graph-gophers
+// panic while marshaling graphql.ID (strconv quoting is not valid JSON), the
+// partial Data buffer failed json.Marshal, and the CLI saw
+// "GetModuleChecks: encode response". The read path must sanitize the name and
+// keep every ID JSON-encodable.
+func TestParityModuleChecksANSIInName(t *testing.T) {
+	e := newParityEnv(t, false)
+	const styled = "\x1b[1mName\x1b[0m"
+	seedCheckRun(t, e.checks, &domain.CheckRunRecord{
+		ID: "check-ansi", OrgID: "acme", Provider: domain.ForgeGitHub, Repo: "acme/mod",
+		SHA: "abc123", Ref: "refs/heads/main", Status: "success", CreatedAt: time.Now().UTC(),
+		// Bypasses ChecksService on purpose: simulates a row persisted before
+		// ingestion stripped ANSI (the live cluster has one).
+		Checks: []domain.CheckItem{{Name: styled, State: domain.CheckSuccess}},
+	})
+
+	raw := e.g.Exec(e.ctx(), `{ org(name: "acme") { moduleChecks(moduleRef: "github.com/acme/mod", moduleVersion: "abc123") { checks { id name status } } } }`, "", nil)
+	if !json.Valid(raw) {
+		t.Fatalf("response is not valid JSON: %s", raw)
+	}
+	if strings.Contains(string(raw), "panic occurred") || strings.Contains(string(raw), "encode response") {
+		t.Fatalf("response carries a marshaling failure: %s", raw)
+	}
+	res := execJSON(t, e.g, e.ctx(), `{ org(name: "acme") { moduleChecks(moduleRef: "github.com/acme/mod", moduleVersion: "abc123") { checks { id name status } } } }`, nil)
+	if hasErrors(res) {
+		t.Fatalf("errors: %v", errorMessages(t, res))
+	}
+	commits := res["data"].(map[string]any)["org"].(map[string]any)["moduleChecks"].([]any)
+	if len(commits) != 1 {
+		t.Fatalf("moduleChecks = %v", commits)
+	}
+	checks := commits[0].(map[string]any)["checks"].([]any)
+	if len(checks) != 1 {
+		t.Fatalf("checks = %v", checks)
+	}
+	check := checks[0].(map[string]any)
+	if check["name"] != "Name" {
+		t.Fatalf("name = %q, want clean %q", check["name"], "Name")
+	}
+	// Check.id must round-trip: splitCheckID is what rerunChecks/rerunLoad use.
+	id, _ := check["id"].(string)
+	runID, name := splitCheckID(id)
+	if runID != "check-ansi" || name != "Name" {
+		t.Fatalf("id %q does not round-trip: runID=%q name=%q", id, runID, name)
+	}
+}
+
+// TestCheckGraphQLIDEncoding covers the defense-in-depth encoder used when a
+// raw check ID is not JSON-safe even after name sanitization.
+func TestCheckGraphQLIDEncoding(t *testing.T) {
+	const styled = "\x1b[1mName\x1b[0m"
+	id := checkGraphQLID("check-1", styled)
+	if !domain.IsJSONSafeText(id) {
+		t.Fatalf("encoded id %q is not JSON-safe", id)
+	}
+	if !strings.HasPrefix(id, encodedCheckIDPrefix) {
+		t.Fatalf("unsafe raw id must be encoded, got %q", id)
+	}
+	if _, err := json.Marshal(graphql.ID(id)); err != nil {
+		t.Fatalf("graphql.ID marshal of encoded id: %v", err)
+	}
+	runID, name := splitCheckID(id)
+	if runID != "check-1" || name != styled {
+		t.Fatalf("round-trip = %q/%q, want check-1/%q", runID, name, styled)
+	}
+
+	// Ordinary identifiers keep their historical form (no encoding churn).
+	if got := checkGraphQLID("check-1", "build"); got != "check-1/build" {
+		t.Fatalf("safe id = %q, want check-1/build", got)
+	}
+	if got := decodeCheckID("check-1/build"); got != "check-1/build" {
+		t.Fatalf("legacy id changed: %q", got)
+	}
+	if got := decodeCheckID(encodedCheckIDPrefix + "!!!"); got != encodedCheckIDPrefix+"!!!" {
+		t.Fatalf("undecodable value must pass through, got %q", got)
 	}
 }
 

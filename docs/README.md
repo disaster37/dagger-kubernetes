@@ -1266,6 +1266,17 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
   telemetry database, which is the memory win for concurrent runs. Older CLIs
   still accept `--silent`; the default stays `false` because silent mode
   suppresses progress output.
+  Check names discovered by `dagger check -l` are normalized before they are
+  persisted: ANSI escape sequences and C0/C1 control characters are stripped
+  in the CLI parser, again in `RecordLoad`/`RecordComplete`, and on the REST and
+  GraphQL read paths (so rows written before the fix read clean too). The child
+  CLI also runs with `NO_COLOR=1`/`CLICOLOR=0`, but ingestion never depends on
+  it. This matters beyond cosmetics: a control character in a check name used
+  to reach a `graphql.ID!`, which graph-gophers marshals with Go quoting
+  (`\x1b`), producing invalid JSON and panicking the whole `checks` query.
+  Check IDs stay `<runID>/<name>` for ordinary names; an ID that would still
+  be unsafe is base64url-encoded behind `ck1_` and decoded by the rerun
+  resolvers.
 - **Workflows.** `.dagger/workflows/*.y{a,}ml` supports `call:` jobs,
   cross-repo `trigger:` jobs (`wait` + `timeout`), typed `workflow_dispatch`
   inputs, `robfig/cron` schedules, `on: artifact` listeners, artifacts, and

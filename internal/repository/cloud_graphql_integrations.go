@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"path"
 	"strings"
@@ -139,9 +140,10 @@ func isTerminalCheckState(state domain.CheckState) bool {
 }
 
 func checkFromItem(rec *domain.CheckRunRecord, item *domain.CheckItem) *graphqlCheck {
+	name := domain.StripControl(item.Name)
 	c := &graphqlCheck{
-		id:            fmt.Sprintf("%s/%s", rec.ID, item.Name),
-		name:          item.Name,
+		id:            checkGraphQLID(rec.ID, name),
+		name:          name,
 		status:        string(item.State),
 		traceID:       item.TraceID,
 		moduleRef:     canonicalCheckModuleRef(rec),
@@ -176,7 +178,7 @@ func synthesizedLoadCheck(rec *domain.CheckRunRecord) *graphqlCheck {
 		status = "error"
 	}
 	c := &graphqlCheck{
-		id:            fmt.Sprintf("%s/load", rec.ID),
+		id:            checkGraphQLID(rec.ID, "load"),
 		name:          "load",
 		status:        status,
 		moduleRef:     canonicalCheckModuleRef(rec),
@@ -338,9 +340,10 @@ func (r *graphqlRoot) RerunChecks(ctx context.Context, args struct {
 			effectiveFilters = updated.Filters
 		}
 		seen[runID] = true
+		name := domain.StripControl(checkName)
 		out = append(out, &graphqlCheck{
-			id:            string(raw),
-			name:          checkName,
+			id:            checkGraphQLID(runID, name),
+			name:          name,
 			status:        "pending",
 			traceID:       "",
 			moduleRef:     canonicalCheckModuleRef(rec),
@@ -381,7 +384,7 @@ func (r *graphqlRoot) RerunLoad(ctx context.Context, args struct {
 		return nil, err
 	}
 	return &graphqlCheck{
-		id:            string(args.CheckId),
+		id:            checkGraphQLID(runID, "load"),
 		name:          "load",
 		status:        "pending",
 		moduleRef:     canonicalCheckModuleRef(rec),
@@ -393,7 +396,42 @@ func (r *graphqlRoot) RerunLoad(ctx context.Context, args struct {
 	}, nil
 }
 
+// encodedCheckIDPrefix marks a check ID whose raw run-id/name pair is not safe
+// to embed in JSON (see checkGraphQLID).
+const encodedCheckIDPrefix = "ck1_"
+
+// checkGraphQLID renders the externally visible ID of one check. graphql.ID
+// marshals through strconv.AppendQuote, whose \xNN escapes are not valid JSON:
+// a control character (or invalid UTF-8) in the ID makes graph-gophers panic
+// while writing the response, which our json.Marshal then rejects ("encode
+// response"). Names are sanitized before they reach here, but rows persisted
+// before that normalization can still carry escapes, so an unsafe raw ID is
+// base64url encoded behind a prefix. splitCheckID reverses it and leaves
+// ordinary IDs in their historical form.
+func checkGraphQLID(runID, name string) string {
+	raw := fmt.Sprintf("%s/%s", runID, name)
+	if domain.IsJSONSafeText(raw) {
+		return raw
+	}
+	return encodedCheckIDPrefix + base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// decodeCheckID reverses checkGraphQLID. Unprefixed values pass through so IDs
+// minted before the encoding existed keep working.
+func decodeCheckID(raw string) string {
+	encoded, ok := strings.CutPrefix(raw, encodedCheckIDPrefix)
+	if !ok {
+		return raw
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return raw
+	}
+	return string(decoded)
+}
+
 func splitCheckID(raw string) (runID, checkName string) {
+	raw = decodeCheckID(raw)
 	if idx := strings.LastIndex(raw, "/"); idx >= 0 {
 		return raw[:idx], raw[idx+1:]
 	}

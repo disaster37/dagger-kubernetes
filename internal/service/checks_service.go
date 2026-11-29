@@ -282,14 +282,25 @@ func (s *ChecksService) RecordLoad(ctx context.Context, callerOrgID, runID strin
 	now := time.Now().UTC()
 	descriptors := make(map[string]map[string]string, len(in.CheckDescriptors))
 	for _, d := range in.CheckDescriptors {
-		if d.Name == "" || len(d.Filters) == 0 {
+		name := domain.StripControl(d.Name)
+		if name == "" || len(d.Filters) == 0 {
 			continue
 		}
-		descriptors[d.Name] = d.Filters
+		descriptors[name] = sanitizeCheckFilters(d.Filters)
 	}
 	record.Checks = make([]domain.CheckItem, 0, len(in.Checks))
 	record.Artifacts = make([]domain.ArtifactRef, 0, len(in.Checks))
-	for _, name := range in.Checks {
+	seen := make(map[string]struct{}, len(in.Checks))
+	for _, raw := range in.Checks {
+		name := domain.StripControl(raw)
+		if name == "" {
+			continue
+		}
+		// Sanitization can merge two styled spellings of one name; keep one row.
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
 		filters := descriptors[name]
 		record.Checks = append(record.Checks, domain.CheckItem{Name: name, State: domain.CheckPending, UpdatedAt: now, Filters: filters})
 		if len(filters) > 0 {
@@ -317,6 +328,28 @@ func (s *ChecksService) RecordLoad(ctx context.Context, callerOrgID, runID strin
 		}
 	}
 	return record, nil
+}
+
+// sanitizeCheckFilters normalizes CLI-derived typed-artifact filters: header
+// names and cell values come from `dagger check -l`, whose styled cells can
+// carry ANSI escapes.
+func sanitizeCheckFilters(filters map[string]string) map[string]string {
+	if len(filters) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(filters))
+	for key, value := range filters {
+		key = domain.StripControl(key)
+		value = domain.StripControl(value)
+		if key == "" || value == "" {
+			continue
+		}
+		out[key] = value
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // artifactFromFilters names the typed artifact one check covers: the module
@@ -347,10 +380,21 @@ func (s *ChecksService) RecordComplete(ctx context.Context, callerOrgID, runID s
 		return nil, fmt.Errorf("%w: check run belongs to another org", domain.ErrForbidden)
 	}
 	now := time.Now().UTC()
-	record.Checks = in.Checks
-	record.Error = in.Error
-	record.Status = "success"
+	record.Checks = make([]domain.CheckItem, 0, len(in.Checks))
 	for _, item := range in.Checks {
+		// Names reach the GraphQL ID scalar; summary/description is displayed.
+		// Both originate in CLI output, which can carry ANSI styling.
+		item.Name = domain.StripControl(item.Name)
+		item.Summary = domain.StripControl(item.Summary)
+		if item.Name == "" {
+			continue
+		}
+		item.Filters = sanitizeCheckFilters(item.Filters)
+		record.Checks = append(record.Checks, item)
+	}
+	record.Error = domain.StripANSI(in.Error)
+	record.Status = "success"
+	for _, item := range record.Checks {
 		if item.State != domain.CheckSuccess {
 			record.Status = "failed"
 			break

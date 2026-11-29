@@ -301,6 +301,66 @@ func TestChecksServiceLoadCompleteAndReconcile(t *testing.T) {
 	}
 }
 
+func TestChecksServiceStripsANSIFromCLIReport(t *testing.T) {
+	svc, _, _, store := newChecksServiceForTest(t)
+	secretSvc := NewSecretService(repository.NewSecretRepo(store), []byte("0123456789abcdef0123456789abcdef"), logrus.New())
+	seedForgeSource(t, store, secretSvc)
+	body := []byte(`{"ref":"refs/heads/main","after":"abc123","repository":{"full_name":"acme/repo"}}`)
+	if _, err := svc.HandleWebhook(context.Background(), domain.ForgeGitHub, "src-1", map[string]string{"X-GitHub-Event": "push"}, body); err != nil {
+		t.Fatal(err)
+	}
+	records, _ := svc.List(context.Background(), &domain.CheckRunFilter{OrgID: "acme"})
+
+	const styled = "\x1b[1mName\x1b[0m"
+	loaded, err := svc.RecordLoad(context.Background(), "acme", records[0].ID, LoadReportInput{
+		Checks: []string{styled},
+		CheckDescriptors: []CheckDescriptorInput{{
+			Name:    styled,
+			Filters: map[string]string{"MODULE": "\x1b[32mgo\x1b[0m"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Checks) != 1 {
+		t.Fatalf("checks = %+v, want one sanitized row", loaded.Checks)
+	}
+	if loaded.Checks[0].Name != "Name" {
+		t.Fatalf("persisted name = %q, want %q", loaded.Checks[0].Name, "Name")
+	}
+	if got := loaded.Checks[0].Filters["MODULE"]; got != "go" {
+		t.Fatalf("persisted MODULE filter = %q, want go", got)
+	}
+	if len(loaded.Artifacts) != 1 || loaded.Artifacts[0].Name != "Name" || loaded.Artifacts[0].Kind != "go" {
+		t.Fatalf("artifacts = %+v, want clean Name/go", loaded.Artifacts)
+	}
+
+	completed, err := svc.RecordComplete(context.Background(), "acme", records[0].ID, CompleteReportInput{
+		Checks: []domain.CheckItem{{
+			Name:    "\x1b[1mName\x1b[0m",
+			State:   domain.CheckSuccess,
+			Summary: "\x1b[32mpassed\x1b[0m",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.Checks[0].Name != "Name" || completed.Checks[0].Summary != "passed" {
+		t.Fatalf("completed check = %+v, want clean name/summary", completed.Checks[0])
+	}
+
+	// A duplicate styled spelling of the same name is reported once.
+	deduped, err := svc.RecordLoad(context.Background(), "acme", records[0].ID, LoadReportInput{
+		Checks: []string{"build", "\x1b[1mbuild\x1b[0m"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deduped.Checks) != 1 || deduped.Checks[0].Name != "build" {
+		t.Fatalf("deduped checks = %+v, want one build", deduped.Checks)
+	}
+}
+
 func TestChecksServiceRejectsCrossOrgLoad(t *testing.T) {
 	svc, _, _, store := newChecksServiceForTest(t)
 	secretSvc := NewSecretService(repository.NewSecretRepo(store), []byte("0123456789abcdef0123456789abcdef"), logrus.New())
