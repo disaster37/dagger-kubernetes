@@ -823,6 +823,7 @@ func (s *Server) registerRoutes(h *server.Hertz) {
 	h.POST("/api/v1/history/purge-all", s.adminOnly(s.handleHistoryPurgeAll))
 	h.GET("/api/v1/status", s.handlePlatformStatus)
 	h.GET("/api/v1/image-cache", s.adminOnly(s.handleImageCacheInfo))
+	h.GET("/api/v1/image-cache/mirrors/:mirrorID/repositories/*repo", s.adminOnly(s.handleImageCacheRepository))
 	h.POST("/api/v1/image-cache/prune", s.adminOnly(s.handleImageCachePrune))
 	h.POST("/api/v1/image-cache/prune-all", s.adminOnly(s.handleImageCachePruneAll))
 	h.GET("/api/v1/remote-cache", s.handleRemoteCacheStats)

@@ -56,20 +56,13 @@ func TestImageCacheSentinels(t *testing.T) {
 func TestImageCachePayloadJSON(t *testing.T) {
 	info := ImageCacheInfo{
 		Mirrors: []ImageCacheMirrorInfo{{
-			ID:        "docker-io",
-			Host:      "docker.io",
-			Upstream:  "https://registry-1.docker.io",
-			Backend:   "s3",
-			Reachable: true,
-			Repositories: []ImageCacheRepository{{
-				Repository: "library/alpine",
-				Tags: []ImageCacheTag{{
-					Tag:        "3.20",
-					Digest:     "sha256:" + strings.Repeat("b", 64),
-					SizeBytes:  1234,
-					LayerCount: 2,
-				}},
-			}},
+			ID:              "docker-io",
+			Host:            "docker.io",
+			Upstream:        "https://registry-1.docker.io",
+			Backend:         "s3",
+			Reachable:       true,
+			RepositoryCount: 1,
+			Repositories:    []string{"library/alpine"},
 		}},
 		CollectedAt: "2026-01-02T03:04:05Z",
 	}
@@ -80,8 +73,8 @@ func TestImageCachePayloadJSON(t *testing.T) {
 	}
 	// Exact JSON tags are part of the API contract.
 	for _, want := range []string{
-		`"size_bytes":1234`,
-		`"layer_count":2`,
+		`"repository_count":1`,
+		`"repositories":["library/alpine"]`,
 		`"collected_at":"2026-01-02T03:04:05Z"`,
 		`"reachable":true`,
 	} {
@@ -100,8 +93,23 @@ func TestImageCachePayloadJSON(t *testing.T) {
 	if err := json.Unmarshal(raw, &back); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(back.Mirrors) != 1 || len(back.Mirrors[0].Repositories[0].Tags) != 1 {
+	if len(back.Mirrors) != 1 || len(back.Mirrors[0].Repositories) != 1 || back.Mirrors[0].Repositories[0] != "library/alpine" {
 		t.Fatalf("round-trip lost data: %+v", back)
+	}
+
+	// The per-repository detail payload carries the resolved tags.
+	detail, err := json.Marshal(ImageCacheRepositoryDetail{
+		MirrorID:   "docker-io",
+		Repository: "library/alpine",
+		Tags:       []ImageCacheTag{{Tag: "3.20", Digest: "sha256:" + strings.Repeat("b", 64), SizeBytes: 1234, LayerCount: 2}},
+	})
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	for _, want := range []string{`"mirror_id":"docker-io"`, `"size_bytes":1234`, `"layer_count":2`} {
+		if !strings.Contains(string(detail), want) {
+			t.Fatalf("marshalled detail %s missing %s", detail, want)
+		}
 	}
 
 	// Prune-all carries per-mirror failures inside the body as JSON arrays.

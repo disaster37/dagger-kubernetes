@@ -24,8 +24,10 @@ type fakeImageCacheClient struct {
 	manifestErr map[string]error
 	deleteErr   map[string]error
 
-	mu      sync.Mutex
-	deleted []string
+	mu            sync.Mutex
+	deleted       []string
+	tagCalls      int
+	manifestCalls int
 }
 
 type fakeImageCacheManifest struct {
@@ -43,13 +45,27 @@ func (c *fakeImageCacheClient) Catalog(context.Context) ([]string, error) {
 }
 
 func (c *fakeImageCacheClient) Tags(_ context.Context, repo string) ([]string, error) {
+	c.mu.Lock()
+	c.tagCalls++
+	c.mu.Unlock()
 	if err := c.tagsErr[repo]; err != nil {
 		return nil, err
 	}
 	return c.tags[repo], nil
 }
 
+// walkCalls reports how often the expensive per-repository calls ran, so tests
+// can prove the list endpoint never walks tags/manifests.
+func (c *fakeImageCacheClient) walkCalls() (tags, manifests int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tagCalls, c.manifestCalls
+}
+
 func (c *fakeImageCacheClient) ManifestSize(_ context.Context, repo, tag string) (dg string, sizeBytes, layers int64, err error) {
+	c.mu.Lock()
+	c.manifestCalls++
+	c.mu.Unlock()
 	if err := c.manifestErr[repo+"@"+tag]; err != nil {
 		return "", 0, 0, err
 	}
@@ -99,7 +115,7 @@ var imageCacheTestMirrors = []domain.ImageCacheMirror{
 	{ID: "ghcr-io", Host: "ghcr.io", Upstream: "https://ghcr.io", InternalAddr: "mirror-ghcr:5000", Backend: "pvc"},
 }
 
-func TestImageCacheServiceList(t *testing.T) {
+func TestImageCacheServiceListCatalogOnly(t *testing.T) {
 	clients := map[string]*fakeImageCacheClient{
 		"mirror-docker:5000": {
 			catalog: []string{"library/alpine", "library/busybox"},
@@ -117,7 +133,7 @@ func TestImageCacheServiceList(t *testing.T) {
 	}
 	svc := newFakeImageCacheService(imageCacheTestMirrors, clients)
 
-	info, err := svc.List(context.Background())
+	info, err := svc.List(context.Background(), "")
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -132,11 +148,15 @@ func TestImageCacheServiceList(t *testing.T) {
 	if !docker.Reachable || docker.Error != "" {
 		t.Fatalf("docker mirror = %+v, want reachable without error", docker)
 	}
-	if len(docker.Repositories) != 2 {
-		t.Fatalf("docker repos = %d, want 2", len(docker.Repositories))
+	if docker.RepositoryCount != 2 || len(docker.Repositories) != 2 {
+		t.Fatalf("docker repos = %+v, want 2 names", docker.Repositories)
 	}
-	if got := docker.Repositories[1].Tags; len(got) != 2 || got[0].Digest != digest('b') || got[1].SizeBytes != -1 || got[1].LayerCount != 3 {
-		t.Fatalf("busybox tags = %+v, want digests/sizes propagated", got)
+	if docker.Repositories[0] != "library/alpine" || docker.Repositories[1] != "library/busybox" {
+		t.Fatalf("docker repos = %v, want the catalog names in order", docker.Repositories)
+	}
+	// The list must stay catalog-only: tags/sizes are resolved per repository.
+	if tags, manifests := clients["mirror-docker:5000"].walkCalls(); tags != 0 || manifests != 0 {
+		t.Fatalf("list walked tags=%d manifests=%d, want 0 registry walks", tags, manifests)
 	}
 
 	ghcr := info.Mirrors[1]
@@ -151,31 +171,113 @@ func TestImageCacheServiceList(t *testing.T) {
 	}
 }
 
-func TestImageCacheServiceListEmptyAndPartialFailure(t *testing.T) {
-	// An empty (reachable) mirror is a successful empty listing; a repo whose
-	// tag listing fails surfaces as a listing note, not a hard failure.
+func TestImageCacheServiceListFilter(t *testing.T) {
 	clients := map[string]*fakeImageCacheClient{
-		"mirror-docker:5000": {
-			catalog: []string{"library/alpine", "library/broken"},
-			tags:    map[string][]string{"library/alpine": {"3.20"}},
-			tagsErr: map[string]error{"library/broken": errors.New("tags unavailable")},
-			manifests: map[string]fakeImageCacheManifest{
-				"library/alpine@3.20": {digest: digest('a'), size: 10, layers: 1},
-			},
-		},
-		"mirror-ghcr:5000": {},
+		"mirror-docker:5000": {catalog: []string{"library/alpine", "library/busybox", "owner/Web"}},
+		"mirror-ghcr:5000":   {},
 	}
 	svc := newFakeImageCacheService(imageCacheTestMirrors, clients)
 
-	info, err := svc.List(context.Background())
+	info, err := svc.List(context.Background(), "BU")
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if info.Mirrors[0].Error == "" {
-		t.Fatal("partial tag failure must be noted in error")
+	if got := info.Mirrors[0].Repositories; len(got) != 1 || got[0] != "library/busybox" {
+		t.Fatalf("filtered repos = %v, want only library/busybox (case-insensitive)", got)
 	}
-	if len(info.Mirrors[0].Repositories) != 1 {
-		t.Fatalf("repos = %d, want the healthy repo only", len(info.Mirrors[0].Repositories))
+	if info.Mirrors[0].RepositoryCount != 1 {
+		t.Fatalf("repository_count = %d, want 1", info.Mirrors[0].RepositoryCount)
+	}
+}
+
+func TestImageCacheServiceRepository(t *testing.T) {
+	client := &fakeImageCacheClient{
+		tags: map[string][]string{"library/busybox": {"1.36", "latest"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/busybox@1.36":   {digest: digest('b'), size: 2000, layers: 2},
+			"library/busybox@latest": {digest: digest('c'), size: -1, layers: 3},
+		},
+	}
+	svc := newFakeImageCacheService(imageCacheTestMirrors, map[string]*fakeImageCacheClient{"mirror-docker:5000": client})
+
+	detail, err := svc.Repository(context.Background(), "docker-io", "library/busybox")
+	if err != nil {
+		t.Fatalf("Repository: %v", err)
+	}
+	if detail.MirrorID != "docker-io" || detail.Repository != "library/busybox" {
+		t.Fatalf("detail = %+v, want the requested mirror/repo", detail)
+	}
+	if len(detail.Tags) != 2 {
+		t.Fatalf("tags = %+v, want 2", detail.Tags)
+	}
+	if detail.Tags[0].Digest != digest('b') || detail.Tags[0].SizeBytes != 2000 || detail.Tags[0].LayerCount != 2 {
+		t.Fatalf("tag = %+v, want resolved digest/size/layers", detail.Tags[0])
+	}
+	if detail.Tags[1].SizeBytes != -1 || detail.Error != "" {
+		t.Fatalf("detail = %+v, want unknown-size passthrough without error", detail)
+	}
+}
+
+func TestImageCacheServiceRepositoryErrors(t *testing.T) {
+	clients := map[string]*fakeImageCacheClient{
+		"mirror-docker:5000": {
+			tagsErr:     map[string]error{"library/broken": errors.New("tags unavailable")},
+			manifestErr: map[string]error{"library/alpine@3.20": errors.New("manifest boom")},
+			tags:        map[string][]string{"library/alpine": {"3.20", "3.21"}},
+			manifests:   map[string]fakeImageCacheManifest{"library/alpine@3.21": {digest: digest('a'), size: 10, layers: 1}},
+		},
+		"mirror-ghcr:5000": {pingErr: errors.New("down")},
+	}
+	svc := newFakeImageCacheService(imageCacheTestMirrors, clients)
+	ctx := context.Background()
+
+	if _, err := svc.Repository(ctx, "nope", "library/alpine"); !errors.Is(err, domain.ErrImageCacheMirrorNotFound) {
+		t.Fatalf("unknown mirror err = %v, want ErrImageCacheMirrorNotFound", err)
+	}
+	if _, err := svc.Repository(ctx, "ghcr-io", "library/alpine"); !errors.Is(err, domain.ErrImageCacheUnreachable) {
+		t.Fatalf("unreachable err = %v, want ErrImageCacheUnreachable", err)
+	}
+	if _, err := svc.Repository(ctx, "docker-io", ""); !errors.Is(err, domain.ErrImageCacheInvalidRef) {
+		t.Fatalf("empty repo err = %v, want ErrImageCacheInvalidRef", err)
+	}
+
+	// A tags failure is carried per repository, not as a request error.
+	detail, err := svc.Repository(ctx, "docker-io", "library/broken")
+	if err != nil {
+		t.Fatalf("tags failure must not fail the request: %v", err)
+	}
+	if detail.Error == "" || len(detail.Tags) != 0 {
+		t.Fatalf("detail = %+v, want an error note and no tags", detail)
+	}
+
+	// A per-tag manifest failure keeps the resolvable tags and notes the rest.
+	detail, err = svc.Repository(ctx, "docker-io", "library/alpine")
+	if err != nil {
+		t.Fatalf("per-tag failure must not fail the request: %v", err)
+	}
+	if len(detail.Tags) != 1 || detail.Tags[0].Tag != "3.21" {
+		t.Fatalf("tags = %+v, want only the resolvable tag", detail.Tags)
+	}
+	if detail.Error == "" {
+		t.Fatal("detail error should note the unresolved manifest")
+	}
+}
+
+func TestImageCacheServiceListEmptyAndPartialFailure(t *testing.T) {
+	// An empty (reachable) mirror is a successful empty listing; an unreachable
+	// one is a per-mirror note, never a hard failure.
+	clients := map[string]*fakeImageCacheClient{
+		"mirror-docker:5000": {catalog: []string{"library/alpine"}},
+		"mirror-ghcr:5000":   {},
+	}
+	svc := newFakeImageCacheService(imageCacheTestMirrors, clients)
+
+	info, err := svc.List(context.Background(), "")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got := info.Mirrors[0].Repositories; len(got) != 1 || got[0] != "library/alpine" {
+		t.Fatalf("repos = %v, want library/alpine", got)
 	}
 	empty := info.Mirrors[1]
 	if !empty.Reachable || empty.Error != "" || len(empty.Repositories) != 0 {
@@ -190,7 +292,7 @@ func TestImageCacheServiceListCatalogDisabled(t *testing.T) {
 	}
 	svc := newFakeImageCacheService(imageCacheTestMirrors, clients)
 
-	info, err := svc.List(context.Background())
+	info, err := svc.List(context.Background(), "")
 	if err != nil {
 		t.Fatalf("List must not hard-fail on a catalog-disabled mirror: %v", err)
 	}
@@ -408,7 +510,7 @@ func TestImageCacheServicePruneAllUnreachableAndEmpty(t *testing.T) {
 
 func TestImageCacheServiceNoMirrors(t *testing.T) {
 	svc := NewImageCacheService(nil, nil, testLogger())
-	info, err := svc.List(context.Background())
+	info, err := svc.List(context.Background(), "")
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}

@@ -57,11 +57,15 @@ func NewImageCacheService(
 	return &ImageCacheService{mirrors: mirrors, byID: byID, newClient: newClient, logger: logger}
 }
 
-// List probes every mirror and enumerates its repositories/tags/manifests.
-// Errors are per-mirror (never a hard failure): an unreachable or
-// catalog-disabled mirror yields reachable:false + an Error string in the 200
-// body, and an empty mirror yields reachable:true with no repositories.
-func (s *ImageCacheService) List(ctx context.Context) (*domain.ImageCacheInfo, error) {
+// List probes every mirror and enumerates its repository names. Tags and
+// sizes are deliberately NOT resolved here: that walk is O(repositories×tags)
+// registry calls, so it runs per repository on demand (Repository) while the
+// list stays a single catalog call per mirror. repoFilter keeps only repository
+// names containing it (case-insensitive). Errors are per-mirror (never a hard
+// failure): an unreachable or catalog-disabled mirror yields reachable:false +
+// an Error string in the 200 body, and an empty mirror yields reachable:true
+// with no repositories.
+func (s *ImageCacheService) List(ctx context.Context, repoFilter string) (*domain.ImageCacheInfo, error) {
 	info := &domain.ImageCacheInfo{
 		Mirrors:     make([]domain.ImageCacheMirrorInfo, len(s.mirrors)),
 		CollectedAt: rfc3339(time.Now()),
@@ -75,20 +79,20 @@ func (s *ImageCacheService) List(ctx context.Context) (*domain.ImageCacheInfo, e
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			info.Mirrors[i] = s.listMirror(ctx, &s.mirrors[i])
+			info.Mirrors[i] = s.listMirror(ctx, &s.mirrors[i], repoFilter)
 		}(i)
 	}
 	wg.Wait()
 	return info, nil
 }
 
-func (s *ImageCacheService) listMirror(ctx context.Context, m *domain.ImageCacheMirror) domain.ImageCacheMirrorInfo {
+func (s *ImageCacheService) listMirror(ctx context.Context, m *domain.ImageCacheMirror, repoFilter string) domain.ImageCacheMirrorInfo {
 	out := domain.ImageCacheMirrorInfo{
 		ID:           m.ID,
 		Host:         m.Host,
 		Upstream:     m.Upstream,
 		Backend:      m.Backend,
-		Repositories: []domain.ImageCacheRepository{},
+		Repositories: []string{},
 	}
 	c, opCtx, cancel, err := s.dialMirror(ctx, m, imageCacheListTimeout)
 	if err != nil {
@@ -104,47 +108,83 @@ func (s *ImageCacheService) listMirror(ctx context.Context, m *domain.ImageCache
 		s.logger.WithError(err).WithField("mirror", m.ID).Warn("image cache catalog failed")
 		return out
 	}
-	if len(repos) > imageCacheRepoCap {
-		repos = repos[:imageCacheRepoCap]
-		out.Error = mergeNote(out.Error, truncationNote("repository", imageCacheRepoCap))
+	filtered, truncated := filterImageCacheRepos(repos, repoFilter, imageCacheRepoCap)
+	out.Repositories = filtered
+	if truncated {
+		out.Error = truncationNote("repository", imageCacheRepoCap)
 	}
+	out.RepositoryCount = len(out.Repositories)
+	return out
+}
 
+// filterImageCacheRepos applies the optional case-insensitive name filter and
+// the enumeration cap, reporting whether the cap cut the result.
+func filterImageCacheRepos(repos []string, repoFilter string, limit int) (out []string, truncated bool) {
+	out = make([]string, 0, len(repos))
+	needle := strings.ToLower(strings.TrimSpace(repoFilter))
 	for _, repo := range repos {
-		if opCtx.Err() != nil {
-			out.Error = mergeNote(out.Error, "listing cancelled before completion")
-			break
-		}
-		tags, err := c.Tags(opCtx, repo)
-		if err != nil {
-			out.Error = mergeNote(out.Error, fmt.Sprintf("tags %s: %v", repo, err))
+		if needle != "" && !strings.Contains(strings.ToLower(repo), needle) {
 			continue
 		}
-		if len(tags) > imageCacheTagCap {
-			tags = tags[:imageCacheTagCap]
-			out.Error = mergeNote(out.Error, truncationNote("tag", imageCacheTagCap))
-		}
-		repoOut := domain.ImageCacheRepository{
-			Repository: repo,
-			Tags:       make([]domain.ImageCacheTag, 0, len(tags)),
-		}
-		for _, tag := range tags {
-			digest, size, layers, err := c.ManifestSize(opCtx, repo, tag)
-			if err != nil {
-				out.Error = mergeNote(out.Error, fmt.Sprintf("manifest %s:%s: %v", repo, tag, err))
-				continue
-			}
-			repoOut.Tags = append(repoOut.Tags, domain.ImageCacheTag{
-				Tag:        tag,
-				Digest:     digest,
-				SizeBytes:  size,
-				LayerCount: layers,
-			})
-		}
-		if len(repoOut.Tags) > 0 {
-			out.Repositories = append(out.Repositories, repoOut)
-		}
+		out = append(out, repo)
 	}
-	return out
+	if len(out) > limit {
+		return out[:limit], true
+	}
+	return out, false
+}
+
+// Repository resolves one repository's tags and manifest sizes. It is the
+// on-demand half of List: the registry walk costs one Tags call plus one
+// ManifestSize call per tag, so it runs only for the repository being
+// expanded. Per-item failures are merged into detail.Error; only a request
+// level failure (unknown mirror, unreachable mirror) returns an error.
+func (s *ImageCacheService) Repository(ctx context.Context, mirrorID, repo string) (*domain.ImageCacheRepositoryDetail, error) {
+	m, ok := s.byID[mirrorID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", domain.ErrImageCacheMirrorNotFound, mirrorID)
+	}
+	if strings.TrimSpace(repo) == "" {
+		return nil, fmt.Errorf("%w: repository is required", domain.ErrImageCacheInvalidRef)
+	}
+	c, opCtx, cancel, err := s.dialMirror(ctx, &m, imageCacheListTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrImageCacheUnreachable, err)
+	}
+	defer cancel()
+
+	detail := &domain.ImageCacheRepositoryDetail{
+		MirrorID:   mirrorID,
+		Repository: repo,
+		Tags:       []domain.ImageCacheTag{},
+	}
+	tags, err := c.Tags(opCtx, repo)
+	if err != nil {
+		detail.Error = err.Error()
+		return detail, nil
+	}
+	if len(tags) > imageCacheTagCap {
+		tags = tags[:imageCacheTagCap]
+		detail.Error = mergeNote(detail.Error, truncationNote("tag", imageCacheTagCap))
+	}
+	for _, tag := range tags {
+		if opCtx.Err() != nil {
+			detail.Error = mergeNote(detail.Error, "listing cancelled before completion")
+			break
+		}
+		digest, size, layers, err := c.ManifestSize(opCtx, repo, tag)
+		if err != nil {
+			detail.Error = mergeNote(detail.Error, fmt.Sprintf("manifest %s:%s: %v", repo, tag, err))
+			continue
+		}
+		detail.Tags = append(detail.Tags, domain.ImageCacheTag{
+			Tag:        tag,
+			Digest:     digest,
+			SizeBytes:  size,
+			LayerCount: layers,
+		})
+	}
+	return detail, nil
 }
 
 // Prune deletes the requested refs from one mirror. The tag→digest step uses

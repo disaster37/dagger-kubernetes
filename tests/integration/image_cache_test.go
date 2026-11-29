@@ -344,8 +344,22 @@ func TestImageCacheListPrunePruneAllIntegration(t *testing.T) {
 	if !info.Mirrors[0].Reachable || info.Mirrors[0].Error != "" {
 		t.Fatalf("reachable mirror = %+v", info.Mirrors[0])
 	}
-	if len(info.Mirrors[0].Repositories) != 2 {
-		t.Fatalf("repos = %d, want 2", len(info.Mirrors[0].Repositories))
+	if len(info.Mirrors[0].Repositories) != 2 || info.Mirrors[0].RepositoryCount != 2 {
+		t.Fatalf("repos = %+v, want 2 names", info.Mirrors[0].Repositories)
+	}
+	if !hasRepo(info.Mirrors[0].Repositories, "library/alpine") || !hasRepo(info.Mirrors[0].Repositories, "library/busybox") {
+		t.Fatalf("repos = %v, want library/alpine and library/busybox", info.Mirrors[0].Repositories)
+	}
+	// The list is catalog-only; tags/sizes come from the per-repo detail call.
+	busybox := env.repoDetail(t, "library/busybox")
+	if len(busybox.Tags) != 1 || busybox.Tags[0].Tag != "latest" || busybox.Tags[0].SizeBytes != 200 || busybox.Tags[0].LayerCount != 1 {
+		t.Fatalf("busybox detail = %+v, want one resolved tag", busybox)
+	}
+	if busybox.Tags[0].Digest != fakeDigest("library/busybox", "latest") {
+		t.Fatalf("busybox digest = %q, want the tag's manifest digest", busybox.Tags[0].Digest)
+	}
+	if status, _ := env.do(t, "GET", "/api/v1/image-cache/mirrors/missing/repositories/library/alpine", ""); status != http.StatusNotFound {
+		t.Fatalf("unknown mirror detail status = %d, want 404", status)
 	}
 	if info.Mirrors[1].Reachable || info.Mirrors[1].Error == "" {
 		t.Fatalf("down mirror = %+v, want reachable:false + error in the 200 body", info.Mirrors[1])
@@ -373,9 +387,9 @@ func TestImageCacheListPrunePruneAllIntegration(t *testing.T) {
 	if err := json.Unmarshal(body, &info); err != nil {
 		t.Fatalf("decode re-list: %v", err)
 	}
-	alpine := findRepo(info.Mirrors[0].Repositories, "library/alpine")
-	if alpine == nil || len(alpine.Tags) != 1 || alpine.Tags[0].Tag != "3.21" {
-		t.Fatalf("alpine after prune = %+v, want only 3.21", alpine)
+	alpine := env.repoDetail(t, "library/alpine")
+	if len(alpine.Tags) != 1 || alpine.Tags[0].Tag != "3.21" {
+		t.Fatalf("alpine after prune = %+v, want only 3.21", alpine.Tags)
 	}
 
 	// --- Prune invalid digest -> 400 ---
@@ -405,7 +419,9 @@ func TestImageCacheListPrunePruneAllIntegration(t *testing.T) {
 		t.Fatalf("prune-all = %+v, want 2 manifests across 2 repos", all.Mirrors)
 	}
 
-	// Everything is gone.
+	// Everything is pruned. The registry may still list the (now empty)
+	// repositories in its catalog, so assert on the per-repo detail: no tag
+	// must remain resolvable.
 	status, body = env.do(t, "GET", "/api/v1/image-cache", "")
 	if status != http.StatusOK {
 		t.Fatalf("final list status = %d", status)
@@ -413,8 +429,10 @@ func TestImageCacheListPrunePruneAllIntegration(t *testing.T) {
 	if err := json.Unmarshal(body, &info); err != nil {
 		t.Fatalf("decode final list: %v", err)
 	}
-	if len(info.Mirrors[0].Repositories) != 0 {
-		t.Fatalf("final repos = %+v, want empty", info.Mirrors[0].Repositories)
+	for _, repo := range info.Mirrors[0].Repositories {
+		if detail := env.repoDetail(t, repo); len(detail.Tags) != 0 {
+			t.Fatalf("%s tags after prune-all = %+v, want none", repo, detail.Tags)
+		}
 	}
 }
 
@@ -467,9 +485,12 @@ func TestImageCacheListIndexManifestIntegration(t *testing.T) {
 	if len(info.Mirrors) != 2 || !info.Mirrors[0].Reachable {
 		t.Fatalf("mirrors = %+v", info.Mirrors)
 	}
-	alpine := findRepo(info.Mirrors[0].Repositories, "library/alpine")
-	if alpine == nil || len(alpine.Tags) != 1 {
-		t.Fatalf("alpine = %+v, want one tag", alpine)
+	if !hasRepo(info.Mirrors[0].Repositories, "library/alpine") {
+		t.Fatalf("repos = %v, want library/alpine", info.Mirrors[0].Repositories)
+	}
+	alpine := env.repoDetail(t, "library/alpine")
+	if len(alpine.Tags) != 1 {
+		t.Fatalf("alpine = %+v, want one tag", alpine.Tags)
 	}
 	tag := alpine.Tags[0]
 	if tag.Digest != indexDig {
@@ -504,16 +525,35 @@ func TestImageCacheListIndexManifestIntegration(t *testing.T) {
 	if err := json.Unmarshal(body, &info); err != nil {
 		t.Fatalf("decode re-list: %v", err)
 	}
-	if repo := findRepo(info.Mirrors[0].Repositories, "library/alpine"); repo != nil {
-		t.Fatalf("alpine after prune = %+v, want gone", repo)
+	if hasRepo(info.Mirrors[0].Repositories, "library/alpine") {
+		alpine := env.repoDetail(t, "library/alpine")
+		if len(alpine.Tags) != 0 {
+			t.Fatalf("alpine after prune = %+v, want no tags", alpine.Tags)
+		}
 	}
 }
 
-func findRepo(repos []domain.ImageCacheRepository, name string) *domain.ImageCacheRepository {
-	for i := range repos {
-		if repos[i].Repository == name {
-			return &repos[i]
+// repoDetail resolves a docker-io repository's tags/sizes through the lazy
+// detail endpoint the UI calls when a repository is expanded.
+func (e *imageCacheTestEnv) repoDetail(t *testing.T, repo string) *domain.ImageCacheRepositoryDetail {
+	t.Helper()
+	status, body := e.do(t, "GET", fmt.Sprintf("/api/v1/image-cache/mirrors/docker-io/repositories/%s", repo), "")
+	if status != http.StatusOK {
+		t.Fatalf("repo detail docker-io/%s status = %d, body=%s", repo, status, body)
+	}
+	var detail domain.ImageCacheRepositoryDetail
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatalf("decode repo detail: %v", err)
+	}
+	return &detail
+}
+
+// hasRepo reports whether the catalog listing contains name.
+func hasRepo(repos []string, name string) bool {
+	for _, repo := range repos {
+		if repo == name {
+			return true
 		}
 	}
-	return nil
+	return false
 }
