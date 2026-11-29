@@ -1,15 +1,72 @@
 package repository
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
 
-// engineConfigKey is the projected ConfigMap key and the file name the Dagger
-// engine reads from its config directory (/etc/dagger/engine.json).
-const engineConfigKey = "engine.json"
+// engineConfigFileName is the file name the Dagger engine reads from its config
+// directory (/etc/dagger/engine.json). Every StatefulSet projects exactly one
+// per-version ConfigMap key onto this path.
+const engineConfigFileName = "engine.json"
+
+const (
+	// Per-version ConfigMap data key shape: engine-<sanitized-version>.json.
+	// One key per version, never a shared engine.json, because the engine's
+	// decode is fatal on unknown fields: mounting a beta.28 render (which has
+	// remoteCache) into a 0.21.x pod crashes it.
+	engineConfigKeyPrefix = "engine-"
+	engineConfigKeySuffix = ".json"
+	// engineConfigKeyMaxVersionLen bounds the readable part of the key.
+	// ConfigMap keys are capped at 253 bytes and image tags can carry long
+	// build metadata, so the overflow is replaced by a digest below.
+	engineConfigKeyMaxVersionLen = 160
+)
+
+// engineConfigKeyForVersion returns the ConfigMap data key that holds the
+// engine.json render for version. Characters outside the ConfigMap key
+// alphabet ([-._a-zA-Z0-9]) are replaced; when that rewrite (or the length
+// bound) is lossy, a short digest of the raw version is appended so two
+// distinct versions can never collide on one key. Collisions would mount the
+// wrong render and crash an engine, so they are made impossible rather than
+// merely unlikely.
+func engineConfigKeyForVersion(version string) string {
+	sanitized := sanitizeEngineConfigVersion(version)
+	if sanitized != "" && sanitized == version && len(sanitized) <= engineConfigKeyMaxVersionLen {
+		return engineConfigKeyPrefix + sanitized + engineConfigKeySuffix
+	}
+	if sanitized == "" {
+		sanitized = "unnamed"
+	}
+	if len(sanitized) > engineConfigKeyMaxVersionLen {
+		sanitized = sanitized[:engineConfigKeyMaxVersionLen]
+	}
+	sum := sha256.Sum256([]byte(version))
+	return engineConfigKeyPrefix + sanitized + "-" + hex.EncodeToString(sum[:6]) + engineConfigKeySuffix
+}
+
+// sanitizeEngineConfigVersion maps version onto the ConfigMap key alphabet.
+func sanitizeEngineConfigVersion(version string) string {
+	var b strings.Builder
+	b.Grow(len(version))
+	for _, r := range version {
+		switch {
+		case r >= 'a' && r <= 'z',
+			r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9',
+			r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
+}
 
 // engineRemoteCacheMinVersion is the first engine release that has both a
 // RemoteCache field in engine/config.Config and the engine/remotecache package

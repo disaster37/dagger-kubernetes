@@ -32,13 +32,15 @@ const (
 	engineConfigMapName = "dagger-engine-config"
 	// engineConfigDir is the engine container's config directory and the mount
 	// target of the projected volume carrying the image-pull auth secret plus
-	// (when configured) the engine.json ConfigMap. Projecting the ConfigMap
-	// key engineConfigKey here lands it at /etc/dagger/engine.json, the path
-	// the engine's config.LoadDefault() reads; the file is fatal to parse, so
-	// it is rendered per engine version. The image already ships a placeholder
-	// /etc/dagger/engine.json; the projected volume replaces the whole
-	// directory instead of bind-mounting a file under the secret mount (the
-	// latter is rejected by runc on this cluster with "not a directory").
+	// (when configured) the engine.json ConfigMap. Each StatefulSet projects
+	// only its own per-version key (engine-<version>.json) onto the file name
+	// engineConfigFileName there, so /etc/dagger/engine.json always comes from
+	// a render for that exact engine version. The engine is fatal to parse, so
+	// a shared key would let the last provisioned version crash another.
+	// The image already ships a placeholder /etc/dagger/engine.json; the
+	// projected volume replaces the whole directory instead of bind-mounting a
+	// file under the secret mount (the latter is rejected by runc on this
+	// cluster with "not a directory").
 	engineConfigDir           = "/etc/dagger"
 	engineCAMountPath         = "/usr/local/share/ca-certificates" // Dagger auto-detects CAs here on startup
 	engineImageAuthSecretName = "engine-image-auth"                // holds engine image-pull auth (.dockerconfigjson); projected into engineConfigDir
@@ -182,12 +184,15 @@ func (p *K8sProvider) EnsureStatefulSet(version, image string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Rendered once so the ConfigMap content and the pod spec always agree.
+	// Rendered once per version so the ConfigMap key content and the pod spec
+	// always agree. Each version owns one key; writing it never touches the
+	// keys other versions' StatefulSets still project.
+	engineConfigKey := engineConfigKeyForVersion(version)
 	engineConfig, err := p.renderEngineConfig(version)
 	if err != nil {
 		return fmt.Errorf("render engine config: %w", err)
 	}
-	if err := p.ensureEngineConfigMap(ctx, engineConfig); err != nil {
+	if err := p.ensureEngineConfigMap(ctx, engineConfigKey, engineConfig); err != nil {
 		return fmt.Errorf("ensure engine config map: %w", err)
 	}
 
@@ -198,7 +203,7 @@ func (p *K8sProvider) EnsureStatefulSet(version, image string) error {
 	name := p.stsName(version)
 	labelMap := p.engineLabels(version)
 
-	sts := p.buildStatefulSet(name, version, image, labelMap, engineConfig)
+	sts := p.buildStatefulSet(name, version, image, labelMap, engineConfigKey, engineConfig)
 
 	_, err = p.clientset.AppsV1().StatefulSets(p.cfg.Namespace).Create(ctx, sts, metav1.CreateOptions{})
 	if err != nil && apierrors.IsAlreadyExists(err) {
@@ -222,9 +227,9 @@ func (p *K8sProvider) EnsureStatefulSet(version, image string) error {
 
 // buildStatefulSet renders the engine StatefulSet for a version. It always
 // starts at zero replicas; scaling is handled separately by setReplicas.
-// engineConfig is the rendered engine.json content (empty omits the ConfigMap
-// volume and mount).
-func (p *K8sProvider) buildStatefulSet(name, version, image string, labelMap map[string]string, engineConfig []byte) *appsv1.StatefulSet {
+// engineConfigKey is this version's ConfigMap data key; engineConfig is its
+// rendered engine.json content (empty omits the ConfigMap volume and mount).
+func (p *K8sProvider) buildStatefulSet(name, version, image string, labelMap map[string]string, engineConfigKey string, engineConfig []byte) *appsv1.StatefulSet {
 	graceSec := p.cfg.TerminationGraceSec
 	privileged := p.cfg.Privileged
 	replicas := int32(0)
@@ -267,7 +272,7 @@ func (p *K8sProvider) buildStatefulSet(name, version, image string, labelMap map
 	}
 
 	containers := []corev1.Container{container}
-	volumes := p.podVolumes(engineConfig)
+	volumes := p.podVolumes(engineConfigKey, engineConfig)
 	initContainers := p.initContainers(image)
 
 	vctSpec := corev1.PersistentVolumeClaimSpec{
@@ -414,10 +419,14 @@ func (p *K8sProvider) engineVolumeMounts() []corev1.VolumeMount {
 }
 
 // podVolumes returns the pod volumes: the engine image-pull auth secret,
-// projected together with the engine.json ConfigMap in one volume when a
-// config is rendered (empty engineConfig keeps the secret-only volume), plus
-// the CA bundle volumes when a CA secret is configured.
-func (p *K8sProvider) podVolumes(engineConfig []byte) []corev1.Volume {
+// projected together with the version's own engine.json ConfigMap key in one
+// volume when a config is rendered (empty engineConfig keeps the secret-only
+// volume), plus the CA bundle volumes when a CA secret is configured.
+// engineConfigKey is the only ConfigMap key projected: there is deliberately no
+// fallback to a shared key, so a missing key keeps the pod in
+// ContainerCreating with a "couldn't find key" event (the projection is
+// not Optional) instead of starting the engine on another version's render.
+func (p *K8sProvider) podVolumes(engineConfigKey string, engineConfig []byte) []corev1.Volume {
 	engineConfigVolume := corev1.Volume{
 		Name: volumeEngineConfig,
 		VolumeSource: corev1.VolumeSource{
@@ -437,7 +446,7 @@ func (p *K8sProvider) podVolumes(engineConfig []byte) []corev1.Volume {
 						ConfigMap: &corev1.ConfigMapProjection{
 							LocalObjectReference: corev1.LocalObjectReference{Name: engineConfigMapName},
 							Items: []corev1.KeyToPath{
-								{Key: engineConfigKey, Path: engineConfigKey},
+								{Key: engineConfigKey, Path: engineConfigFileName},
 							},
 						},
 					},
@@ -602,39 +611,94 @@ func (p *K8sProvider) DeleteOrgFleets(ctx context.Context, orgID string) error {
 	return errors.Join(errs...)
 }
 
-// ensureEngineConfigMap creates or updates the fleet-wide ConfigMap holding
-// engine.json. When the rendered config is empty, a stale ConfigMap is deleted
-// best-effort so pods are not pinned to a removed volume source.
-func (p *K8sProvider) ensureEngineConfigMap(ctx context.Context, engineConfig []byte) error {
+// ensureEngineConfigMap writes the engine.json render for one engine version
+// under its own key in the fleet-wide ConfigMap. Only that key is touched:
+// every other key belongs to another version's StatefulSet, which may still be
+// running, and a wrong render is fatal to the engine.
+//
+// An empty render writes nothing. The version's StatefulSet drops the ConfigMap
+// projection in that case, so the old key is left behind rather than deleted:
+// pruning while a pod of that version could still be scheduled is worse than
+// leaking a few hundred bytes. Keys are only pruned by DeleteStatefulSet, after
+// no StatefulSet carrying the version label is left (see
+// pruneEngineConfigKey). Growth is therefore bounded by the number of engine
+// versions that still have a StatefulSet, and releases that are swept away give
+// their key back.
+func (p *K8sProvider) ensureEngineConfigMap(ctx context.Context, engineConfigKey string, engineConfig []byte) error {
 	if len(engineConfig) == 0 {
-		err := p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Delete(ctx, engineConfigMapName, metav1.DeleteOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("delete configmap %s: %w", engineConfigMapName, err)
+		return nil
+	}
+	return p.mutateEngineConfigMap(ctx, true, func(cm *corev1.ConfigMap) {
+		if cm.Data == nil {
+			cm.Data = map[string]string{}
+		}
+		cm.Data[engineConfigKey] = string(engineConfig)
+	})
+}
+
+// pruneEngineConfigKey removes the ConfigMap key for version once no
+// StatefulSet for it remains in the namespace. The same key is shared by every
+// org's StatefulSet for that version, so the label check (not the deleting
+// provider's scope) decides.
+func (p *K8sProvider) pruneEngineConfigKey(ctx context.Context, version string) error {
+	list, err := p.clientset.AppsV1().StatefulSets(p.cfg.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labels.SelectorFromSet(labels.Set{engineLabelVersion: version}).String(),
+	})
+	if err != nil {
+		return fmt.Errorf("list statefulsets for version %s: %w", version, err)
+	}
+	if len(list.Items) > 0 {
+		return nil
+	}
+	return p.mutateEngineConfigMap(ctx, false, func(cm *corev1.ConfigMap) {
+		delete(cm.Data, engineConfigKeyForVersion(version))
+	})
+}
+
+// mutateEngineConfigMap applies mutate to the fleet-wide engine ConfigMap.
+// Concurrent acquires for different versions read-modify-write the same object,
+// so conflicts are retried. create=false skips a missing ConfigMap (nothing to
+// prune) and create=true creates it on demand.
+func (p *K8sProvider) mutateEngineConfigMap(ctx context.Context, create bool, mutate func(*corev1.ConfigMap)) error {
+	const attempts = 5
+	var err error
+	for i := 0; i < attempts; i++ {
+		cm, getErr := p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Get(ctx, engineConfigMapName, metav1.GetOptions{})
+		if apierrors.IsNotFound(getErr) {
+			if !create {
+				return nil
+			}
+			cm = &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      engineConfigMapName,
+					Namespace: p.cfg.Namespace,
+					Labels:    map[string]string{engineLabelApp: engineLabelValue},
+				},
+			}
+			mutate(cm)
+			_, err = p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Create(ctx, cm, metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(err) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("create configmap %s: %w", engineConfigMapName, err)
+			}
+			return nil
+		}
+		if getErr != nil {
+			return fmt.Errorf("get configmap %s: %w", engineConfigMapName, getErr)
+		}
+		mutate(cm)
+		_, err = p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Update(ctx, cm, metav1.UpdateOptions{})
+		if apierrors.IsConflict(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("update configmap %s: %w", engineConfigMapName, err)
 		}
 		return nil
 	}
-
-	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      engineConfigMapName,
-			Namespace: p.cfg.Namespace,
-			Labels:    map[string]string{engineLabelApp: engineLabelValue},
-		},
-		Data: map[string]string{engineConfigKey: string(engineConfig)},
-	}
-	_, err := p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Create(ctx, cm, metav1.CreateOptions{})
-	if err != nil && apierrors.IsAlreadyExists(err) {
-		existing, getErr := p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Get(ctx, engineConfigMapName, metav1.GetOptions{})
-		if getErr != nil {
-			return fmt.Errorf("get existing configmap %s: %w", engineConfigMapName, getErr)
-		}
-		cm.ResourceVersion = existing.ResourceVersion
-		_, err = p.clientset.CoreV1().ConfigMaps(p.cfg.Namespace).Update(ctx, cm, metav1.UpdateOptions{})
-	}
-	if err != nil {
-		return fmt.Errorf("create/update configmap %s: %w", engineConfigMapName, err)
-	}
-	return nil
+	return fmt.Errorf("update configmap %s: %w", engineConfigMapName, err)
 }
 
 func (p *K8sProvider) DeleteStatefulSet(version string) error {
@@ -645,6 +709,11 @@ func (p *K8sProvider) DeleteStatefulSet(version string) error {
 	err := p.clientset.AppsV1().StatefulSets(p.cfg.Namespace).Delete(ctx, name, metav1.DeleteOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete statefulset %s: %w", name, err)
+	}
+	// The StatefulSet is gone; give its engine.json key back unless another
+	// org's StatefulSet for the same version still exists.
+	if err := p.pruneEngineConfigKey(ctx, version); err != nil {
+		return fmt.Errorf("prune engine config key for %s: %w", version, err)
 	}
 	return nil
 }

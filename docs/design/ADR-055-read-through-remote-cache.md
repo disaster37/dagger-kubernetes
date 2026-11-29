@@ -39,9 +39,31 @@ one-directional `{"type":…,"data":…}` snake_case protocol and a
 
 The supervisor renders the subset of `engine/config.Config` it manages:
 `logLevel` (`"debug"` for `fleet.engine_debug`), `registries`
-(`mirrors` + `http: true`), and `remoteCache.url`. It is stored in the
-fleet-wide ConfigMap `dagger-engine-config` (key `engine.json`) and projected
-into `/etc/dagger/engine.json` next to the image-pull auth secret.
+(`mirrors` + `http: true`), and `remoteCache.url`. Each render is stored in the
+fleet-wide ConfigMap `dagger-engine-config` under **one key per engine
+version** (`engine-<sanitized-version>.json`, e.g. `engine-v0.21.12.json`), and
+each StatefulSet projects **only its own key** onto `/etc/dagger/engine.json`
+via `KeyToPath{Key: <that key>, Path: "engine.json"}`, next to the image-pull
+auth secret.
+
+A single shared `engine.json` key was the original design and is a bug: the
+ConfigMap is re-rendered on every `EnsureStatefulSet(version)`, so the last
+provisioned version wins. A 0.21.x pod restarting after a beta.28 provision
+then mounted a render carrying `remoteCache` and exited fatally
+(`DisallowUnknownFields`). Per-version keys make every StatefulSet's mount
+independent of provision order.
+
+Key naming: characters outside the ConfigMap key alphabet
+(`[-._a-zA-Z0-9]`) are replaced, and when that rewrite is lossy a short digest
+of the raw version is appended, so two distinct tags can never collide on one
+key. Keys are never pruned while a StatefulSet carrying the version label
+exists, in this or any other org (the key is shared across orgs for the same
+version); `DeleteStatefulSet` prunes the key only after that check. An empty
+render writes no key. Leaking a small key is preferable to an unmountable pod,
+and growth is naturally bounded because swept versions give their key back.
+The ConfigMap projection is **not** `Optional`: a missing key leaves the pod in
+`ContainerCreating` with a `couldn't find key` event instead of silently
+falling back to another version's render.
 
 Because the engine's decode is fatal on unknown fields, `remoteCache` is
 rendered **only** when `domain.Parse(version).Compare(Parse("v1.0.0-beta.28")) >= 0`.

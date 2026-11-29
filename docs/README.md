@@ -684,17 +684,34 @@ Dagger `engine.json` into every engine pod, driven by `fleet.*` config:
 - **Generated `engine.json`** (`fleet.engine_debug`,
   `fleet.engine_registry_mirrors`, `fleet.engine_registry_mirrors_http`) — the
   supervisor renders the engine's own JSON config (`engine/config.Config`) and
-  stores it in a fleet-wide ConfigMap `dagger-engine-config` (key
-  `engine.json`), ensured on every `EnsureStatefulSet` (i.e. on every acquire).
-  The ConfigMap key is **projected**, together with the `engine-image-auth`
-  Secret, into one engine-config volume mounted at `/etc/dagger`, so the file
-  lands at `/etc/dagger/engine.json` and the Secret entry at
-  `/etc/dagger/.dockerconfigjson`. The Dagger engine reads
+  stores each render in the fleet-wide ConfigMap `dagger-engine-config` under
+  **one key per engine version** (`engine-<sanitized-version>.json`, e.g.
+  `engine-v0.21.12.json`), ensured on every `EnsureStatefulSet` (i.e. on every
+  acquire). Each StatefulSet projects **only its own key** onto
+  `engine.json` (`KeyToPath{Key: <version key>, Path: "engine.json"}`), together
+  with the `engine-image-auth` Secret, into one engine-config volume mounted at
+  `/etc/dagger`, so the file lands at `/etc/dagger/engine.json` and the Secret
+  entry at `/etc/dagger/.dockerconfigjson`. The Dagger engine reads
   `/etc/dagger/engine.json` through `config.LoadDefault()`: it is the only
   config channel that carries `logLevel`, `registries` and `remoteCache`
   (`engine.toml` is BuildKit-only and was never read for these). (A file
   `subPath` mount nested under the Secret's directory mount is rejected by runc
   with `... not a directory`; the projected volume avoids that.)
+
+  **Per-version keys, never a shared `engine.json`.** The ConfigMap is
+  re-rendered on every `EnsureStatefulSet(version)`; with a single shared key
+  the last provisioned version wins, so a restarted 0.21.x pod could mount the
+  beta.28 render and exit on its `remoteCache` key. Version characters outside
+  the ConfigMap key alphabet are sanitized and, when that rewrite is lossy, a
+  short digest of the raw tag is appended so distinct versions never collide.
+  Keys are **not pruned** while any StatefulSet carrying that version label
+  still exists (the key is shared by every org's StatefulSet for the version);
+  `DeleteStatefulSet` removes the key only after that check, and an empty
+  render writes no key. Leaking a small key is preferable to an unmountable
+  pod; growth is bounded because swept versions give their key back. The
+  projection is **not** `Optional`: a missing key keeps the pod in
+  `ContainerCreating` with a `couldn't find key` event rather than falling back
+  to another version's render.
 
   **The file is version-gated and fatal on unknown keys.** The engine decodes
   `engine.json` with `DisallowUnknownFields` and exits on a config error, so
@@ -714,10 +731,10 @@ Dagger `engine.json` into every engine pod, driven by `fleet.*` config:
   text log formatter (`logrus.TextFormatter` + slog text handler), so the value
   is not rendered into `engine.json` and changing it has no effect on engine
   logs. Config edits propagate to new pods on the next acquire; already-running
-  pods keep the old config until restarted or scaled. When the rendered config
-  is empty (debug=false, no mirrors, no gated remote cache), the volume falls
-  back to the Secret-only source and any stale ConfigMap is deleted best-effort.
-  `engine.json` never carries a token: engine tokens stay in
+  pods keep the old config until restarted or scaled. When a version's rendered
+  config is empty (debug=false, no mirrors, no gated remote cache), its
+  StatefulSet falls back to the Secret-only volume and no key is written for
+  it. `engine.json` never carries a token: engine tokens stay in
   `Secret/dagger-engine-token-<orgID>` and are injected via `SecretKeyRef`.
 
 See [ADR-011](design/ADR-011-engine-env-ca-config-injection.md) for the
