@@ -1321,6 +1321,18 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
   Check IDs stay `<runID>/<name>` for ordinary names; an ID that would still
   be unsafe is base64url-encoded behind `ck1_` and decoded by the rerun
   resolvers.
+  Per-check trace correlation is server-side (ADR-064): the supervisor reads
+  `dagger.io/check.name` and, when the engine emits it,
+  `dagger.io/module.commit` from the check's OTLP trace and stores the trace id
+  on the matching `CheckItem.TraceID`. That field is what enables the Checks
+  view's "Logs" button and the forge `DetailsURL`; the runner's own trace-id
+  field is ignored because the upstream CLI never produces one. Matching is
+  org-scoped and never guessed: exactly one `(run, check)` must match the
+  organization + commit + check name. If the trace carries no commit at all, a
+  narrow fallback requires exactly one *running* run of that check name; a trace
+  with a commit that matches nothing does not fall back. Anything ambiguous
+  leaves `trace_id` empty and the link disabled rather than pointing at the
+  wrong pipeline.
 - **Checks vs Workflows (ADR-063).** The two run histories stay separate on
   purpose. `/checks` lists `dagger check` runs created by forge webhooks with
   per-repository trigger flags and a commit-centric payload (sha, ref, PR, fork,

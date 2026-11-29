@@ -71,3 +71,4 @@ the decision.
 | 061  | [Dagger changelog support matrix (v0.21.8 → v1.0.0-beta.20)](ADR-061-dagger-changelog-support-matrix.md) |
 | 062  | [GitHub org-level webhook bridge](ADR-062-github-org-webhook-bridge.md) |
 | 063  | [Cloud Checks and Workflows stay separate views](ADR-063-checks-workflows-view-separation.md) |
+| 064  | [Server-side check → trace correlation](ADR-064-check-trace-correlation.md) |
