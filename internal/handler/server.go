@@ -1517,30 +1517,35 @@ func (s *Server) handleFleetInfo(ctx context.Context, c *app.RequestContext) {
 		writeError(c, consts.StatusInternalServerError, "fleet unavailable")
 		return
 	}
-	for _, info := range infos {
-		info.OrgSlug = org.Name
+	for i := range infos {
+		infos[i].OrgSlug = org.Name
+		infos[i].OrgDisplayName = org.DisplayName
 	}
 	writeJSON(c, infos)
 }
 
-// enrichFleetOrgs fills OrgSlug on cross-org fleet entries.
+// enrichFleetOrgs fills OrgSlug/OrgDisplayName on cross-org fleet entries.
 func (s *Server) enrichFleetOrgs(ctx context.Context, infos []domain.FleetInfo) []domain.FleetInfo {
 	if s.orgs == nil {
 		return infos
 	}
-	cache := make(map[string]string)
+	cache := make(map[string]*domain.Org)
 	for i := range infos {
 		if infos[i].Org == "" {
 			continue
 		}
-		name, ok := cache[infos[i].Org]
+		org, ok := cache[infos[i].Org]
 		if !ok {
-			if o, err := s.orgs.Get(ctx, infos[i].Org); err == nil {
-				name = o.Name
+			if found, err := s.orgs.Get(ctx, infos[i].Org); err == nil {
+				org = found
 			}
-			cache[infos[i].Org] = name
+			cache[infos[i].Org] = org
 		}
-		infos[i].OrgSlug = name
+		if org == nil {
+			continue
+		}
+		infos[i].OrgSlug = org.Name
+		infos[i].OrgDisplayName = org.DisplayName
 	}
 	return infos
 }
