@@ -260,7 +260,10 @@ func (c *RemoteCacheConn) readThrough(ctx context.Context) {
 			batch = batch[:exportRootsPerRequest]
 		}
 		if err := c.exportBatch(ctx, batch); err != nil {
-			c.logger.WithError(err).WithField("namespace", c.namespace).Debug("remote cache: export failed")
+			// A failed export leaves its roots unexported; surface it at warn
+			// (not debug) so a silent chain-hold timeout is diagnosable from
+			// production logs. Export batches are infrequent.
+			c.logger.WithError(err).WithField("namespace", c.namespace).Warn("remote cache: export failed")
 			return
 		}
 		numbers := make([]uint64, len(batch))
