@@ -2,9 +2,11 @@ package service
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"math"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -425,7 +427,18 @@ const (
 	telemetryEngineCacheAttr = "dagger.io/engine.cache"
 	telemetryCacheResultAttr = "dagger.io/cache.result.id"
 	telemetryDagDigestAttr   = "dagger.io/dag.digest"
+	// telemetryCachePartsAttr lists the entry's complete parts as part-address
+	// JSON ({"part":"fs"}), and telemetryCachePartsSizesAttr their raw sizes,
+	// index-aligned. Without them an export can name roots but not the parts
+	// whose bytes the cache needs (see exportOutputs).
+	telemetryCachePartsAttr      = "dagger.io/cache.parts"
+	telemetryCachePartsSizesAttr = "dagger.io/cache.parts.sizes"
 )
+
+// maxPartAddressBytes bounds one telemetry part address. Part addresses are
+// attacker-influenceable span attributes; the service re-encodes only the part
+// key and output path, so a huge or malformed value is dropped.
+const maxPartAddressBytes = 1024
 
 // cacheRootsFromSpans extracts the engine cache entries a batch of spans
 // reports, so the service can export them after the engine settles.
@@ -447,7 +460,12 @@ func cacheRootsFromSpans(spans []spanWithResource) []CacheRootRef {
 		if recipe == "" {
 			continue
 		}
-		out = append(out, CacheRootRef{CacheID: cacheID, Number: number, Recipe: recipe})
+		out = append(out, CacheRootRef{
+			CacheID: cacheID,
+			Number:  number,
+			Recipe:  recipe,
+			Parts:   cachePartsFromSpan(spans[i].span),
+		})
 	}
 	return out
 }
@@ -463,6 +481,107 @@ func spanStringAttr(sp *tracepb.Span, key string) string {
 		}
 	}
 	return ""
+}
+
+// spanStringSliceAttr returns one string-array attribute of a span (nil when
+// absent or not a well-formed string array).
+func spanStringSliceAttr(sp *tracepb.Span, key string) []string {
+	for _, kv := range sp.GetAttributes() {
+		if kv.GetKey() != key {
+			continue
+		}
+		array := kv.GetValue().GetArrayValue()
+		if array == nil {
+			return nil
+		}
+		out := make([]string, 0, len(array.GetValues()))
+		for _, value := range array.GetValues() {
+			sv, ok := value.GetValue().(*commonpb.AnyValue_StringValue)
+			if !ok {
+				return nil
+			}
+			out = append(out, sv.StringValue)
+		}
+		return out
+	}
+	return nil
+}
+
+// partTextSafe reports whether s is valid UTF-8 with no C0/C1 control runes.
+// A span is attacker-influenceable and the part address is echoed to the
+// engine, so control characters are rejected rather than sanitized.
+func partTextSafe(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return false
+		}
+	}
+	return true
+}
+
+// cachePartsFromSpan reads the complete part addresses and their sizes an
+// entry's span reports. Malformed entries are dropped, never guessed.
+func cachePartsFromSpan(sp *tracepb.Span) []CachePartRef {
+	addresses := spanStringSliceAttr(sp, telemetryCachePartsAttr)
+	if len(addresses) == 0 {
+		return nil
+	}
+	sizes := spanStringSliceAttr(sp, telemetryCachePartsSizesAttr)
+	out := make([]CachePartRef, 0, len(addresses))
+	for i, raw := range addresses {
+		address, part, ok := normalizePartAddress(raw)
+		if !ok {
+			continue
+		}
+		var size int64
+		if i < len(sizes) {
+			size, _ = strconv.ParseInt(sizes[i], 10, 64)
+		}
+		out = append(out, CachePartRef{Address: address, Part: part, Size: size})
+	}
+	return out
+}
+
+// partAddressWire is the subset of dagql.PersistedPartAddress the service
+// re-emits in an export request: the part key and an optional output path.
+type partAddressWire struct {
+	OutputPath []string `json:"outputPath,omitempty"`
+	Part       string   `json:"part"`
+}
+
+// normalizePartAddress validates and re-encodes one telemetry part address.
+// Only the part key and output path are kept, so a span cannot smuggle fields
+// into the export request; control characters and oversized values are
+// rejected because the address is echoed back to the engine.
+func normalizePartAddress(raw string) (address, part string, ok bool) {
+	if raw == "" || len(raw) > maxPartAddressBytes {
+		return "", "", false
+	}
+	var wire partAddressWire
+	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
+		return "", "", false
+	}
+	if wire.Part == "" || len(wire.Part) > 128 || !partTextSafe(wire.Part) {
+		return "", "", false
+	}
+	pathBytes := 0
+	for _, segment := range wire.OutputPath {
+		if segment == "" || !partTextSafe(segment) {
+			return "", "", false
+		}
+		pathBytes += len(segment)
+	}
+	if pathBytes > 512 {
+		return "", "", false
+	}
+	encoded, err := json.Marshal(partAddressWire{OutputPath: wire.OutputPath, Part: wire.Part})
+	if err != nil {
+		return "", "", false
+	}
+	return string(encoded), wire.Part, true
 }
 
 // extractLogBatch decodes an ExportLogsServiceRequest once, returning trace IDs

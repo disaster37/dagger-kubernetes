@@ -1170,6 +1170,15 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
   it. Enable with `cache.remote.enabled` (default `false`); stats/purge live at
   `/api/v1/remote-cache`. `cache.remote.workers` bounds concurrent exports and
   `cache.remote.gc_interval` controls GC + S3 index checkpointing.
+  Exports select the entry's **complete parts** reported by telemetry
+  (`dagger.io/cache.parts`): the engine captures records plus only the outputs
+  it is asked for, so omitting them caches container metadata but not the
+  filesystem/exec parts and the next engine re-executes the pipeline. The
+  container part `metadata` is skipped (it travels in the record); zero-byte
+  parts are still selected. Engine-image-shipped entries (e.g.
+  `Query.container`, a dependency of the pre-warmed Go SDK bundle) are refused
+  by the engine by design (`dagql.ErrFromImage`) and are never centralized; a
+  lookup for them still hits the metadata the service already holds.
   **Operational caveats:** the presigned URLs are signed for
   `cache.remote.s3_engine_endpoint`, which must equal the S3 host engines dial
   in-cluster (a mismatch makes engine PUT/GET fail even though the service

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -57,6 +58,153 @@ func TestRecipesForStoredDropsSkippedRoots(t *testing.T) {
 	}
 	if got := recipesForStored(roots, []domain.SkippedRoot{{Number: 1}, {Number: 2}, {Number: 3}}); len(got) != 0 {
 		t.Fatalf("recipesForStored(all skipped) = %v, want empty", got)
+	}
+}
+
+// TestCacheRootsPartRefresh covers the parts lifecycle: a later span completes
+// a root's part list, a parts-less report leaves it intact, and a number that
+// now names another recipe drops the old parts.
+func TestCacheRootsPartRefresh(t *testing.T) {
+	index, err := repository.OpenBboltCacheIndex(t.TempDir() + "/index.db")
+	if err != nil {
+		t.Fatalf("open index: %v", err)
+	}
+	t.Cleanup(func() { _ = index.Close() })
+	svc := NewRemoteCacheService(index, nil, time.Hour, 0, 1, 0, time.Hour, nil, testLogger())
+
+	metadata := CachePartRef{Address: `{"part":"metadata"}`, Part: "metadata"}
+	fs := CachePartRef{Address: `{"part":"fs"}`, Part: "fs", Size: 8470528}
+	svc.RecordCacheRoots("org-a", []CacheRootRef{
+		{CacheID: "cache-abc/1", Number: 7, Recipe: "sha256:r7", Parts: []CachePartRef{metadata}},
+	})
+	svc.RecordCacheRoots("org-a", []CacheRootRef{
+		{CacheID: "cache-abc/1", Number: 7, Recipe: "sha256:r7", Parts: []CachePartRef{fs, metadata}},
+	})
+	roots := svc.cacheRoots("org-a", "cache-abc")
+	if len(roots) != 1 || len(roots[0].Parts) != 2 || roots[0].Parts[0] != fs {
+		t.Fatalf("after completing parts = %+v", roots)
+	}
+
+	// A span without parts must not erase the list an earlier one completed.
+	svc.RecordCacheRoots("org-a", []CacheRootRef{{CacheID: "cache-abc/1", Number: 7, Recipe: "sha256:r7"}})
+	if roots = svc.cacheRoots("org-a", "cache-abc"); len(roots[0].Parts) != 2 {
+		t.Fatalf("parts-less report erased parts: %+v", roots[0].Parts)
+	}
+
+	// The number now names a new value: its old parts no longer apply.
+	svc.RecordCacheRoots("org-a", []CacheRootRef{{CacheID: "cache-abc/1", Number: 7, Recipe: "sha256:r7b"}})
+	roots = svc.cacheRoots("org-a", "cache-abc")
+	if roots[0].Recipe != "sha256:r7b" || len(roots[0].Parts) != 0 {
+		t.Fatalf("after recipe change = %+v", roots[0])
+	}
+
+	// Returned roots are copies: mutating them must not corrupt the store.
+	svc.RecordCacheRoots("org-a", []CacheRootRef{{CacheID: "cache-abc/1", Number: 7, Recipe: "sha256:r7b", Parts: []CachePartRef{fs}}})
+	got := svc.cacheRoots("org-a", "cache-abc")
+	got[0].Parts[0].Part = "mutated"
+	if again := svc.cacheRoots("org-a", "cache-abc"); again[0].Parts[0].Part != "fs" {
+		t.Fatalf("cacheRoots leaked its backing parts: %+v", again[0].Parts)
+	}
+}
+
+// TestExportOutputs proves an export selects every telemetry part except the
+// metadata part, which the bundle's record already carries.
+func TestExportOutputs(t *testing.T) {
+	roots := []CacheRootRef{
+		{Number: 7, Parts: []CachePartRef{
+			{Address: `{"part":"execMeta"}`, Part: "execMeta", Size: 16384},
+			{Address: `{"part":"fs"}`, Part: "fs", Size: 8740864},
+			{Address: `{"part":"metadata"}`, Part: "metadata"},
+		}},
+		{Number: 8, Parts: []CachePartRef{{Address: `{"part":"fs"}`, Part: "fs"}}},
+	}
+	got := exportOutputs(roots)
+	if len(got) != 3 {
+		t.Fatalf("outputs = %+v, want execMeta, fs, fs", got)
+	}
+	if got[0].Number != 7 || string(got[0].Address) != `{"part":"execMeta"}` {
+		t.Fatalf("output[0] = %+v", got[0])
+	}
+	if got[1].Number != 7 || string(got[1].Address) != `{"part":"fs"}` {
+		t.Fatalf("output[1] = %+v", got[1])
+	}
+	// A zero-byte part is still selected: an empty directory/file is a value.
+	if got[2].Number != 8 || string(got[2].Address) != `{"part":"fs"}` {
+		t.Fatalf("output[2] = %+v", got[2])
+	}
+	if got := exportOutputs([]CacheRootRef{{Number: 9, Parts: []CachePartRef{{Part: "metadata", Address: `{"part":"metadata"}`}}}}); len(got) != 0 {
+		t.Fatalf("metadata-only roots must select no outputs: %+v", got)
+	}
+
+	// The per-request cap bounds a root with many mounts.
+	many := CacheRootRef{Number: 10}
+	for i := 0; i < maxExportOutputs+10; i++ {
+		many.Parts = append(many.Parts, CachePartRef{Address: `{"part":"mount:/m"}`, Part: "mount:/m"})
+	}
+	if got := exportOutputs([]CacheRootRef{many}); len(got) != maxExportOutputs {
+		t.Fatalf("outputs = %d, want capped at %d", len(got), maxExportOutputs)
+	}
+}
+
+// TestExportBatchSendsOutputs asserts the wire request carries the part
+// selections: the engine captures only the outputs it is asked for, so an
+// empty Outputs list is the container-cache regression.
+func TestExportBatchSendsOutputs(t *testing.T) {
+	svc := NewRemoteCacheService(nil, nil, time.Hour, 0, 1, 0, time.Hour, nil, testLogger())
+	frames := make(chan domain.RCEnvelope, 1)
+	var conn *RemoteCacheConn
+	conn = newRemoteCacheConn(svc, "org-a", false, func(raw []byte) error {
+		env, err := domain.DecodeRCEnvelope(raw)
+		if err != nil {
+			return err
+		}
+		frames <- env
+		go func() {
+			reply, err := domain.NewRCEnvelope(env.ID+1000, env.ID, domain.RCTypeExported, domain.Exported{})
+			if err != nil {
+				return
+			}
+			rawReply, err := reply.Marshal()
+			if err != nil {
+				return
+			}
+			conn.HandleFrame(context.Background(), rawReply)
+		}()
+		return nil
+	})
+	t.Cleanup(conn.Close)
+
+	roots := []CacheRootRef{
+		{Number: 7, Recipe: "sha256:r7", Parts: []CachePartRef{
+			{Address: `{"part":"fs"}`, Part: "fs", Size: 8470528},
+			{Address: `{"part":"metadata"}`, Part: "metadata"},
+		}},
+		{Number: 8, Recipe: "sha256:r8", Parts: []CachePartRef{
+			{Address: `{"outputPath":["out"],"part":"mount:/src"}`, Part: "mount:/src", Size: 12},
+		}},
+	}
+	if err := conn.exportBatch(context.Background(), roots); err != nil {
+		t.Fatalf("exportBatch: %v", err)
+	}
+	env := <-frames
+	if env.Type != domain.RCTypeExport {
+		t.Fatalf("frame type = %s, want export", env.Type)
+	}
+	var sent domain.Export
+	if err := env.DecodeBody(&sent); err != nil {
+		t.Fatalf("decode export: %v", err)
+	}
+	if len(sent.Roots) != 2 || sent.Roots[0] != 7 || sent.Roots[1] != 8 {
+		t.Fatalf("roots = %v", sent.Roots)
+	}
+	if len(sent.Outputs) != 2 {
+		t.Fatalf("outputs = %+v, want fs and the mount", sent.Outputs)
+	}
+	if sent.Outputs[0].Number != 7 || string(sent.Outputs[0].Address) != `{"part":"fs"}` {
+		t.Fatalf("output[0] = %+v", sent.Outputs[0])
+	}
+	if sent.Outputs[1].Number != 8 || string(sent.Outputs[1].Address) != `{"outputPath":["out"],"part":"mount:/src"}` {
+		t.Fatalf("output[1] = %+v", sent.Outputs[1])
 	}
 }
 

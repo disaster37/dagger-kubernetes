@@ -20,6 +20,17 @@ func strAttr(key, value string) *commonpb.KeyValue {
 	}
 }
 
+func strSliceAttr(key string, values ...string) *commonpb.KeyValue {
+	items := make([]*commonpb.AnyValue, len(values))
+	for i, value := range values {
+		items[i] = &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: value}}
+	}
+	return &commonpb.KeyValue{
+		Key:   key,
+		Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_ArrayValue{ArrayValue: &commonpb.ArrayValue{Values: items}}},
+	}
+}
+
 func tid(t *testing.T, s string) []byte {
 	t.Helper()
 	b, err := hex.DecodeString(s)
@@ -592,7 +603,8 @@ func TestExtractTraceSummariesFinishRecordWithoutStart(t *testing.T) {
 }
 
 // TestCacheRootsFromSpans proves the remote cache learns a result number, its
-// recipe digest and the engine cache identity from one span.
+// recipe digest, the engine cache identity and the entry's complete parts from
+// one span.
 func TestCacheRootsFromSpans(t *testing.T) {
 	rs := &tracepb.ResourceSpans{
 		Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{
@@ -603,6 +615,8 @@ func TestCacheRootsFromSpans(t *testing.T) {
 			Attributes: []*commonpb.KeyValue{
 				strAttr(telemetryCacheResultAttr, "42"),
 				strAttr(telemetryDagDigestAttr, "sha256:recipe"),
+				strSliceAttr(telemetryCachePartsAttr, `{"part":"fs"}`, `{"part":"metadata"}`, `{"part":"mount:/src","outputPath":["src"]}`),
+				strSliceAttr(telemetryCachePartsSizesAttr, "8470528", "0", "12"),
 			},
 		}}}},
 	}
@@ -614,11 +628,52 @@ func TestCacheRootsFromSpans(t *testing.T) {
 	if got.CacheID != "cache-abc/2" || got.Number != 42 || got.Recipe != "sha256:recipe" {
 		t.Fatalf("root = %+v", got)
 	}
+	wantParts := []CachePartRef{
+		{Address: `{"part":"fs"}`, Part: "fs", Size: 8470528},
+		{Address: `{"part":"metadata"}`, Part: "metadata"},
+		{Address: `{"outputPath":["src"],"part":"mount:/src"}`, Part: "mount:/src", Size: 12},
+	}
+	if len(got.Parts) != len(wantParts) {
+		t.Fatalf("parts = %+v, want %+v", got.Parts, wantParts)
+	}
+	for i := range wantParts {
+		if got.Parts[i] != wantParts[i] {
+			t.Errorf("part[%d] = %+v, want %+v", i, got.Parts[i], wantParts[i])
+		}
+	}
 
 	// A number without a recipe, or malformed, is ignored: the service cannot
 	// index a value it cannot later be asked for.
 	rs.ScopeSpans[0].Spans[0].Attributes = []*commonpb.KeyValue{strAttr(telemetryCacheResultAttr, "7")}
 	if roots := ExtractOTLPBatch("traces", mustMarshalRequest(t, rs)).Roots; len(roots) != 0 {
 		t.Fatalf("roots without a recipe = %+v, want none", roots)
+	}
+}
+
+// TestCachePartsFromSpanRejectsMalformed covers the validation around a
+// client-controlled span: an address that cannot be safely re-emitted is
+// dropped rather than echoed to the engine.
+func TestCachePartsFromSpanRejectsMalformed(t *testing.T) {
+	sp := &tracepb.Span{Attributes: []*commonpb.KeyValue{
+		strSliceAttr(telemetryCachePartsAttr,
+			`{"part":"fs"}`,
+			`{"part":""}`,
+			`{"part":"bad\npart"}`,
+			`not-json`,
+			`{"part":"execMeta","outputPath":["a",""]}`,
+			`{"part":"metadata","extra":"smuggled"}`,
+		),
+		strSliceAttr(telemetryCachePartsSizesAttr, "10", "0", "0", "0", "0", "0"),
+	}}
+	parts := cachePartsFromSpan(sp)
+	if len(parts) != 2 {
+		t.Fatalf("parts = %+v, want fs and the canonicalized metadata", parts)
+	}
+	if parts[0].Part != "fs" || parts[0].Size != 10 {
+		t.Fatalf("part[0] = %+v", parts[0])
+	}
+	// Unknown fields are dropped, not forwarded.
+	if parts[1].Address != `{"part":"metadata"}` || parts[1].Part != "metadata" {
+		t.Fatalf("part[1] = %+v", parts[1])
 	}
 }

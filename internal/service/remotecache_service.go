@@ -20,13 +20,36 @@ import (
 )
 
 // CacheRootRef is one engine cache entry the service learned from telemetry: a
-// result number, the recipe digest a later lookup names, and the engine cache
-// identity that owns the number.
+// result number, the recipe digest a later lookup names, the engine cache
+// identity that owns the number, and the entry's complete parts.
 type CacheRootRef struct {
 	CacheID string
 	Number  uint64
 	Recipe  string
+	// Parts are the entry's complete parts as telemetry reports them
+	// (dagger.io/cache.parts). They are what an export must select as outputs:
+	// a root alone exports its records (metadata) and no filesystem bytes, so
+	// a container's fs/execMeta would never reach the cache.
+	Parts []CachePartRef
 }
+
+// CachePartRef is one complete part of a cache entry: its wire address (a JSON
+// dagql.PersistedPartAddress such as {"part":"fs"}), the part key (fs,
+// execMeta, mount:/dir, …) and the raw bytes the part owns.
+type CachePartRef struct {
+	Address string
+	Part    string
+	Size    int64
+}
+
+// maxCachePartsPerRoot bounds the parts kept for one entry, so a client cannot
+// grow the root map with a span that lists thousands of addresses (CWE-400).
+const maxCachePartsPerRoot = 64
+
+// maxExportOutputs bounds the part selections asked for in one export. Roots
+// per request are already bounded; this keeps the request frame small even
+// when every container carries many mounts.
+const maxExportOutputs = 256
 
 // maxCacheRootsPerEngine bounds the telemetry-derived root list kept per engine
 // cache identity, so a long-lived engine cannot grow it without limit.
@@ -62,10 +85,12 @@ type RemoteCacheService struct {
 }
 
 // cacheRootSet is the root list learned for one engine cache identity, in
-// arrival order, deduplicated by result number.
+// arrival order, deduplicated by result number. parts holds the latest complete
+// part list per result number (a later span for the same value refreshes it).
 type cacheRootSet struct {
 	order []CacheRootRef
 	seen  map[uint64]string
+	parts map[uint64][]CachePartRef
 }
 
 // NewRemoteCacheService returns a RemoteCacheService.
@@ -137,33 +162,59 @@ func (s *RemoteCacheService) RecordCacheRoots(namespace string, refs []CacheRoot
 			if len(ns) >= maxTrackedCacheIDsPerNamespace {
 				continue
 			}
-			set = &cacheRootSet{seen: make(map[uint64]string)}
+			set = &cacheRootSet{seen: make(map[uint64]string), parts: make(map[uint64][]CachePartRef)}
 			ns[cacheID] = set
 		}
 		if recipe, ok := set.seen[ref.Number]; ok {
-			if recipe == ref.Recipe {
+			if recipe != ref.Recipe {
+				// The number now names another recipe: replace the stale entry
+				// and drop its parts, which described the old value.
+				set.seen[ref.Number] = ref.Recipe
+				for i := range set.order {
+					if set.order[i].Number == ref.Number {
+						set.order[i].Recipe = ref.Recipe
+						set.order[i].Parts = nil
+						break
+					}
+				}
+				// The old parts described the old value; a report without parts
+				// leaves the entry with none until a later span completes them.
+				delete(set.parts, ref.Number)
+				set.storeParts(ref)
 				continue
 			}
-			// The number now names another recipe: replace the stale entry.
-			set.seen[ref.Number] = ref.Recipe
-			for i := range set.order {
-				if set.order[i].Number == ref.Number {
-					set.order[i].Recipe = ref.Recipe
-					break
-				}
-			}
+			// Same value: a later span can complete more parts.
+			set.storeParts(ref)
 			continue
 		}
 		if len(set.order) >= maxCacheRootsPerEngine {
 			continue
 		}
 		set.seen[ref.Number] = ref.Recipe
-		set.order = append(set.order, ref)
+		// Parts live in the side map so a later span can refresh them without
+		// rewriting the order slice.
+		set.order = append(set.order, CacheRootRef{CacheID: ref.CacheID, Number: ref.Number, Recipe: ref.Recipe})
+		set.storeParts(ref)
 	}
 	s.logger.WithField("count", len(refs)).Info("remote cache: recorded engine cache roots")
 }
 
+// storeParts records ref's parts for its result number: the latest complete
+// list wins, and a report without parts leaves an earlier list in place (a
+// lazy span can omit them).
+func (s *cacheRootSet) storeParts(ref CacheRootRef) {
+	if len(ref.Parts) == 0 {
+		return
+	}
+	parts := ref.Parts
+	if len(parts) > maxCachePartsPerRoot {
+		parts = parts[:maxCachePartsPerRoot]
+	}
+	s.parts[ref.Number] = parts
+}
+
 // cacheRoots returns the roots learned for namespace/cacheID, in arrival order.
+// Each root carries the latest complete part list reported for its number.
 func (s *RemoteCacheService) cacheRoots(namespace, cacheID string) []CacheRootRef {
 	cacheID = cacheIdentity(cacheID)
 	if namespace == "" || cacheID == "" {
@@ -181,8 +232,41 @@ func (s *RemoteCacheService) cacheRoots(namespace, cacheID string) []CacheRootRe
 	}
 	out := make([]CacheRootRef, len(set.order))
 	copy(out, set.order)
+	for i := range out {
+		if parts := set.parts[out[i].Number]; len(parts) > 0 {
+			out[i].Parts = append([]CachePartRef(nil), parts...)
+		}
+	}
 	return out
 }
+
+// exportOutputs returns the part selections an export must carry for roots.
+// The engine captures a root's records and only the outputs it is asked for:
+// with no outputs a container's fs/execMeta bytes are never captured, so the
+// stored bundle restores metadata only and the next engine re-executes the
+// pipeline. Addresses come from telemetry (dagger.io/cache.parts). The
+// metadata part is configuration, already carried in the record, and owns no
+// filesystem bytes, so it is not selected; zero-byte parts ARE selected
+// because an empty directory or file is still a value.
+func exportOutputs(roots []CacheRootRef) []domain.ExportOutput {
+	out := make([]domain.ExportOutput, 0, len(roots))
+	for _, root := range roots {
+		for _, part := range root.Parts {
+			if part.Address == "" || part.Part == "" || part.Part == containerMetadataPart {
+				continue
+			}
+			if len(out) >= maxExportOutputs {
+				return out
+			}
+			out = append(out, domain.ExportOutput{Number: root.Number, Address: json.RawMessage(part.Address)})
+		}
+	}
+	return out
+}
+
+// containerMetadataPart is the container part holding configuration rather
+// than filesystem bytes; it travels in the bundle's record.
+const containerMetadataPart = "metadata"
 
 // forgetCacheRoots drops the exported roots from the namespace/cacheID list.
 func (s *RemoteCacheService) forgetCacheRoots(namespace, cacheID string, numbers []uint64) {
@@ -208,6 +292,7 @@ func (s *RemoteCacheService) forgetCacheRoots(namespace, cacheID string, numbers
 	for _, ref := range set.order {
 		if drop[ref.Number] {
 			delete(set.seen, ref.Number)
+			delete(set.parts, ref.Number)
 			continue
 		}
 		kept = append(kept, ref)

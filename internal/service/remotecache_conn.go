@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -284,7 +285,13 @@ func (c *RemoteCacheConn) exportBatch(ctx context.Context, roots []CacheRootRef)
 	for i := range roots {
 		numbers[i] = roots[i].Number
 	}
-	reply, err := c.request(reqCtx, domain.RCTypeExport, domain.Export{Roots: numbers})
+	outputs := exportOutputs(roots)
+	c.logger.WithFields(logrus.Fields{
+		"namespace": c.namespace,
+		"roots":     len(numbers),
+		"outputs":   len(outputs),
+	}).Debug("remote cache: export requested")
+	reply, err := c.request(reqCtx, domain.RCTypeExport, domain.Export{Roots: numbers, Outputs: outputs})
 	if err != nil {
 		return fmt.Errorf("export: %w", err)
 	}
@@ -292,6 +299,11 @@ func (c *RemoteCacheConn) exportBatch(ctx context.Context, roots []CacheRootRef)
 	if err := reply.DecodeBody(&exported); err != nil {
 		return fmt.Errorf("exported: %w", err)
 	}
+	c.logger.WithFields(logrus.Fields{
+		"namespace":    c.namespace,
+		"bundle_bytes": len(exported.Bundle),
+		"skipped":      skippedRootsSummary(exported.Skipped),
+	}).Debug("remote cache: export replied")
 	if len(exported.Bundle) == 0 {
 		c.logger.WithField("namespace", c.namespace).Debug("remote cache: export returned no bundle")
 		return nil
@@ -329,6 +341,20 @@ func (c *RemoteCacheConn) exportBatch(ctx context.Context, roots []CacheRootRef)
 		"failed":    len(uploaded.Failed),
 	}).Debug("remote cache: export stored")
 	return nil
+}
+
+// skippedRootsSummary renders "number:reason" pairs for a log line, bounded so
+// a large export cannot flood the log.
+func skippedRootsSummary(skipped []domain.SkippedRoot) string {
+	const maxNamed = 8
+	parts := make([]string, 0, min(len(skipped), maxNamed))
+	for i, root := range skipped {
+		if i >= maxNamed {
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%d:%s", root.Number, root.Reason))
+	}
+	return strings.Join(parts, ",")
 }
 
 // recipesForStored returns the recipe aliases to index for a stored bundle.

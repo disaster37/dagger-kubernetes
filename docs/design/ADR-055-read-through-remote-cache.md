@@ -90,9 +90,21 @@ The connection is a per-connection state machine
 - `hello` must be welcomed before any service request; a duplicate `hello` is
   answered with `error`; a `settle` for an older period with
   `error{"stale settle"}`;
-- the service never selects outputs (`export.outputs` stays empty): it uploads
-  the bundle's layer blobs via presigned PUTs, grouping blobs ≤
-  `cache.remote.pack_max_member_bytes` (default 4 MiB) into one upstream
+- the service selects the **parts** an export must capture: telemetry's
+  `dagger.io/cache.parts` / `dagger.io/cache.parts.sizes`
+  (`engine/telemetryattrs/attrs.go:869-884`, stamped in `core/telemetry.go:436-448`)
+  name each entry's complete part addresses (e.g. `{"part":"fs"}`,
+  `{"part":"execMeta"}`, `{"part":"mount:/src"}`). `export.outputs` carries
+  those addresses, minus `metadata` (configuration that already travels in the
+  bundle's record). This is required, not optional: `Export.Outputs` is what
+  makes the engine capture a part's bytes
+  (`engine/remotecache/protocol/protocol.go`: "Export asks the engine for the
+  values of some of its entries, by number, and the selected parts' bytes").
+  Without it the bundle carries records and zero outputs
+  (`outputs=0 layers=0 blob_bytes=0`), so a container's filesystem never
+  reaches S3 and the next engine re-executes the pipeline;
+- it uploads the bundle's outputs' layer blobs via presigned PUTs, grouping
+  blobs ≤ `cache.remote.pack_max_member_bytes` (default 4 MiB) into one upstream
   `dagger-pack v1` object and presigning the larger blobs as standalone
   objects. Packs are produced on the wire; `offer` (placing parts on the
   engine's own entries) is the only request the service never sends.
@@ -162,6 +174,44 @@ already settled is idle, so it can be asked immediately.
   documented as an operator caveat.
 - **Log format is not configurable** on the engine; `engine_log_format` remains
   a supervisor-side value only.
+
+## Finding — container roots, image-shipped entries, and the `outputs` contract
+
+Live beta.28 (`856a3dac`) validation of a simple `container from alpine
+with-exec` pipeline logged, for every export:
+
+```
+remote cache export roots=4 skipped=2 skipped_gone=1 skipped_refused=1
+  skipped_roots="[1:refused 131474:gone]" records=3 held=0 outputs=0
+  layers=0 blob_bytes=0
+```
+
+Two independent causes:
+
+1. **Root 1 (`Query.container`, result id 1) is refused by design.** The
+   engine's pre-warmed Go SDK bundle includes the container constructor as a
+   dependency of its shipped `golang.Container.from` result, so the result
+   carries an image holding. `RemoteCacheAdapter.Export` skips it with
+   `SkipRefused` / `dagql.ErrFromImage`
+   (`engine/server/remote_cache_protocol.go:102-105`;
+   `dagql/cache_image_content.go:211-229`). Every engine built from the image
+   has that entry, so it must not be centralized. This is not a bug and needs no
+   service change; the service still learns and serves its recipe from earlier
+   runs (the live span showed `cache.hit.remote=true` for it).
+2. **The container's value parts were never requested.** The service sent
+   `outputs=[]`, and the engine captures only the selected outputs
+   (`engine/server/remote_cache_protocol.go:108-133`;
+   `dagql/cache_value_capture.go:827-896`). The bundle therefore carried three
+   records and no outputs/layers, so S3 held metadata only; after an engine
+   replacement every lookup for the pipeline's entries answered `not_stored`
+   and `withExec` re-executed. Telemetry for the same run reported the parts
+   to select — root 131472 `{"part":"fs"}` at 8,470,528 B, root 131473
+   `{"part":"execMeta"}` at 16,384 B and `{"part":"fs"}` at 8,740,864 B
+   (`dagger.io/cache.parts` / `dagger.io/cache.parts.sizes`).
+
+D2 now selects those parts on every export. The remaining root-1 refusal is an
+upstream design property of OSS beta.28, not a limitation the platform can or
+should work around.
 
 ## Alternatives considered
 
