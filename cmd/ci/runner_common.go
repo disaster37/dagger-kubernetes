@@ -112,7 +112,13 @@ func upsertEnv(env []string, key, value string) []string {
 // live-trace and org vars wire the pipeline view.
 func runnerEnv(server, token, org, runnerHost string) []string {
 	env := daggerEnv(os.Environ(), &daggerEnvOpts{Server: server, Token: token, Org: org, RunnerHost: runnerHost})
-	return upsertEnv(env, "DAGGER_ENGINE", "cloud")
+	env = upsertEnv(env, "DAGGER_ENGINE", "cloud")
+	// The CLI colours table cells even when stdout is a pipe on some
+	// terminals/builds. Ingest strips ANSI unconditionally, but a plain child
+	// keeps names clean at the source and costs nothing.
+	env = upsertEnv(env, "NO_COLOR", "1")
+	env = upsertEnv(env, "CLICOLOR", "0")
+	return env
 }
 
 // withSilentFlag prepends --silent (before the subcommand) unless the caller

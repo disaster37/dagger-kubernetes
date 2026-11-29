@@ -11,6 +11,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/sirupsen/logrus"
 
+	"github.com/disaster/dagger-kubernetes/internal/domain"
 	"github.com/disaster/dagger-kubernetes/internal/repository"
 )
 
@@ -35,7 +36,7 @@ func (s *Server) handleCloudGraphQL(ctx context.Context, c *app.RequestContext) 
 	}
 	execCtx := repository.WithGraphQLIdentity(ctx, repository.GraphQLIdentity{UserID: id.UserID, OrgID: id.OrgID})
 	started := time.Now()
-	out := s.cloudGraphQL.Exec(execCtx, req.Query, req.OperationName, req.Variables)
+	out := runCloudGraphQL(s, execCtx, req.Query, req.OperationName, req.Variables)
 	if s.cfg != nil && s.cfg.GraphQLLogQueries {
 		// Never log the query text: it can contain repository names and tokens.
 		// The hash plus the byte length identify a repeated query across a
@@ -51,6 +52,23 @@ func (s *Server) handleCloudGraphQL(ctx context.Context, c *app.RequestContext) 
 	c.Response.Header.SetContentTypeBytes([]byte("application/json"))
 	c.SetStatusCode(consts.StatusOK)
 	c.Response.SetBody(out)
+}
+
+// graphQLPanicResponse is returned when execution panics outside the library's
+// own recover: a well-formed GraphQL error, never a broken or partial body.
+var graphQLPanicResponse = []byte(`{"data":null,"errors":[{"message":"internal error"}]}`)
+
+// runCloudGraphQL executes the query behind a recover. A panic must not take
+// down the Hertz handler; it becomes a GraphQL error response and a log line
+// (control characters stripped so a crafted name cannot inject log lines).
+func runCloudGraphQL(s *Server, ctx context.Context, query, operationName string, variables map[string]any) (out []byte) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.WithField("panic", domain.StripControl(fmt.Sprint(r))).Error("cloud graphql request panicked")
+			out = graphQLPanicResponse
+		}
+	}()
+	return s.cloudGraphQL.Exec(ctx, query, operationName, variables)
 }
 
 // graphqlResponseHasErrors reports whether a GraphQL response body carries an

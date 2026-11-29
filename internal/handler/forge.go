@@ -290,6 +290,49 @@ func (s *Server) loadCheckRunForCaller(ctx context.Context, c *app.RequestContex
 	return record, true
 }
 
+// sanitizeCheckRunForAPI strips ANSI/control characters from CLI-derived check
+// names, summaries, filters and artifacts before they leave the REST API.
+// Ingestion normalizes new rows; this also covers records persisted before
+// that fix. The GraphQL surface applies the same normalization on read.
+func sanitizeCheckRunForAPI(record *domain.CheckRunRecord) {
+	if record == nil {
+		return
+	}
+	record.Error = domain.StripANSI(record.Error)
+	for i := range record.Checks {
+		item := &record.Checks[i]
+		item.Name = domain.StripControl(item.Name)
+		item.Summary = domain.StripControl(item.Summary)
+		item.Filters = sanitizeCheckFiltersForAPI(item.Filters)
+	}
+	for i := range record.Artifacts {
+		artifact := &record.Artifacts[i]
+		artifact.Name = domain.StripControl(artifact.Name)
+		artifact.Link = domain.StripControl(artifact.Link)
+		artifact.Filters = sanitizeCheckFiltersForAPI(artifact.Filters)
+	}
+}
+
+// sanitizeCheckFiltersForAPI normalizes a filter map and drops emptied entries.
+func sanitizeCheckFiltersForAPI(filters map[string]string) map[string]string {
+	if len(filters) == 0 {
+		return nil
+	}
+	clean := make(map[string]string, len(filters))
+	for key, value := range filters {
+		key = domain.StripControl(key)
+		value = domain.StripControl(value)
+		if key == "" || value == "" {
+			continue
+		}
+		clean[key] = value
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	return clean
+}
+
 // handleOrgChecksList lists Cloud Checks runs for an org (member/admin only).
 func (s *Server) handleOrgChecksList(ctx context.Context, c *app.RequestContext) {
 	id, ok := s.resolveIdentity(ctx, c)
@@ -313,6 +356,7 @@ func (s *Server) handleOrgChecksList(ctx context.Context, c *app.RequestContext)
 	}
 	for _, record := range records {
 		s.enrichCheckTests(record)
+		sanitizeCheckRunForAPI(record)
 	}
 	writeJSON(c, records)
 }
@@ -324,6 +368,7 @@ func (s *Server) handleCheckRunGet(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	s.enrichCheckTests(record)
+	sanitizeCheckRunForAPI(record)
 	writeJSON(c, record)
 }
 
@@ -378,6 +423,7 @@ func (s *Server) handleCheckRunApprove(ctx context.Context, c *app.RequestContex
 		s.writeServiceError(c, err)
 		return
 	}
+	sanitizeCheckRunForAPI(updated)
 	writeJSON(c, updated)
 }
 
@@ -400,6 +446,7 @@ func (s *Server) handleCheckRunRerun(ctx context.Context, c *app.RequestContext)
 		s.writeServiceError(c, err)
 		return
 	}
+	sanitizeCheckRunForAPI(updated)
 	writeJSON(c, updated)
 }
 
@@ -457,6 +504,7 @@ func (s *Server) handleCheckRunLoad(ctx context.Context, c *app.RequestContext) 
 		s.writeServiceError(c, err)
 		return
 	}
+	sanitizeCheckRunForAPI(updated)
 	writeJSON(c, updated)
 }
 
@@ -479,5 +527,6 @@ func (s *Server) handleCheckRunComplete(ctx context.Context, c *app.RequestConte
 		s.writeServiceError(c, err)
 		return
 	}
+	sanitizeCheckRunForAPI(updated)
 	writeJSON(c, updated)
 }

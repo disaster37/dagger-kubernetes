@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/graph-gophers/graphql-go"
+	gqlerrors "github.com/graph-gophers/graphql-go/errors"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
@@ -212,12 +213,29 @@ func NewCloudGraphQL(users domain.UserRepository, orgs domain.OrgRepository, gro
 	return &CloudGraphQL{schema: graphql.MustParseSchema(cloudGraphQLSchema, root, opts...), root: root}
 }
 
-// Exec executes a GraphQL query and returns the JSON response body.
-func (g *CloudGraphQL) Exec(ctx context.Context, query, operationName string, variables map[string]any) []byte {
+// Exec executes a GraphQL query and returns the JSON response body. It never
+// returns a malformed body: a resolver panic escaping the library, or a panic
+// caught inside it that leaves the partially written Data buffer invalid JSON,
+// degrades to a standard GraphQL errors response instead of a broken encode.
+func (g *CloudGraphQL) Exec(ctx context.Context, query, operationName string, variables map[string]any) (out []byte) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = []byte(`{"data":null,"errors":[{"message":"internal error"}]}`)
+		}
+	}()
 	resp := g.schema.Exec(ctx, query, operationName, variables)
+	if len(resp.Data) > 0 && !json.Valid(resp.Data) {
+		// graph-gophers writes Data incrementally; a panic mid-selection (for
+		// example a graphql.ID that cannot be marshaled) leaves it truncated.
+		// Drop it and keep the errors, which carry the cause.
+		resp.Data = nil
+	}
+	if len(resp.Errors) == 0 && len(resp.Data) == 0 {
+		resp.Errors = []*gqlerrors.QueryError{{Message: "encode response"}}
+	}
 	out, err := json.Marshal(resp)
 	if err != nil {
-		return []byte(`{"errors":[{"message":"encode response"}]}`)
+		return []byte(`{"data":null,"errors":[{"message":"encode response"}]}`)
 	}
 	return out
 }
