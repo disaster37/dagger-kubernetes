@@ -168,8 +168,10 @@ func NewGitHubIntegrationService(cfg GitHubIntegrationConfig, deps GitHubIntegra
 func (s *GitHubIntegrationService) OAuthEnabled() bool { return s.cfg.OAuthEnabled }
 
 // DeviceFlowEnabled reports whether the UI device-flow fallback is available.
+// Device flow only needs an OAuth App client ID (no secret and no callback
+// URL), so it is independent of the redirect flow's OAuthEnabled gate.
 func (s *GitHubIntegrationService) DeviceFlowEnabled() bool {
-	return s.cfg.OAuthEnabled && s.cfg.DeviceFlowEnabled
+	return s.cfg.ClientID != "" && s.cfg.DeviceFlowEnabled
 }
 
 // BuildOAuthURL creates a replicated single-use state and returns the GitHub
@@ -1046,7 +1048,10 @@ func (s *GitHubIntegrationService) accountToken(acct *domain.GitHubAccountSource
 func (s *GitHubIntegrationService) userToken(ctx context.Context, userID string) (*domain.UserGitHubConnection, string, error) {
 	conn, err := s.connections.GetByUser(ctx, userID)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: connect a GitHub account first", domain.ErrUnauthenticated)
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, "", fmt.Errorf("%w: link a GitHub account first", domain.ErrGitHubNotConnected)
+		}
+		return nil, "", fmt.Errorf("get github connection: %w", err)
 	}
 	if conn.Status != domain.GitHubConnectionActive {
 		return nil, "", fmt.Errorf("%w: github connection token is expired or revoked", domain.ErrGitHubTokenRevoked)
