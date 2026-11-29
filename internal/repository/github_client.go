@@ -424,12 +424,13 @@ func (c *GitHubClient) deleteOrgHooksByURL(ctx context.Context, base, token, own
 	return nil
 }
 
-// apiBaseURL resolves apiBaseURL against the configured default API host.
-func (c *GitHubClient) apiBaseURL(apiBaseURL string) string {
-	if apiBaseURL == "" {
+// apiBaseURL resolves an optional per-call API base against the configured
+// default API host.
+func (c *GitHubClient) apiBaseURL(base string) string {
+	if base == "" {
 		return c.apiURL
 	}
-	return strings.TrimRight(apiBaseURL, "/")
+	return strings.TrimRight(base, "/")
 }
 
 // doJSON performs one authenticated GitHub API mutation with the client's

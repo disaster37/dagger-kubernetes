@@ -53,7 +53,7 @@
           </div>
           <div class="flex gap-2">
             <UButton color="neutral" variant="outline" :loading="busy[mirror.id]" @click="askPruneSelected(mirror)">
-              {{ busy[mirror.id] ? 'Working…' : `Prune selected (${selectedCount(mirror.id)})` }}
+              {{ busy[mirror.id] ? 'Working…' : `Prune selected (${selectedCount(mirror)})` }}
             </UButton>
             <UButton color="error" variant="soft" :loading="busy[mirror.id]" @click="askPruneAll(mirror)">
               Prune all
@@ -339,8 +339,10 @@ function selectedRefs(mirror: ImageCacheMirrorInfo): ImageCachePruneRef[] {
   return refs
 }
 
-function selectedCount(mirrorId: string): number {
-  return Object.entries(selected.value).filter(([key, on]) => on && key.startsWith(`${mirrorId}\u0000`)).length
+// selectedCount matches what "Prune selected" will actually send: only tags of
+// currently listed (and expanded) repositories.
+function selectedCount(mirror: ImageCacheMirrorInfo): number {
+  return selectedRefs(mirror).length
 }
 
 function askPruneSelected(mirror: ImageCacheMirrorInfo): void {
