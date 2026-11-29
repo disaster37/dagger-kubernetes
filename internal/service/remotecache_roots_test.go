@@ -2,6 +2,11 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -205,6 +210,120 @@ func TestExportBatchSendsOutputs(t *testing.T) {
 	}
 	if sent.Outputs[1].Number != 8 || string(sent.Outputs[1].Address) != `{"outputPath":["out"],"part":"mount:/src"}` {
 		t.Fatalf("output[1] = %+v", sent.Outputs[1])
+	}
+}
+
+// TestBundleLayersParsesEngineExport covers the engine's marshaling: its
+// ExportLayer fields are untagged, so the layer descriptor is `Descriptor`
+// (capital). The previous parser read only `descriptor` and silently found no
+// layers, so no upload was requested and the engine's export timed out.
+func TestBundleLayersParsesEngineExport(t *testing.T) {
+	const digest = "sha256:25f1d6b1951ac8eb3740558fe94cb83d377bdadf95fd9f98b50d2e1b96130471"
+	inline := []byte(`{"version":7,"outputs":[{"ordinal":2,"address":{"part":"fs"},` +
+		`"state":"completed","chain":{"layers":[{"Descriptor":{"digest":"` + digest + `","size":3630321}}]}}]}`)
+	got := bundleLayers(inline)
+	if len(got) != 1 || got[0].Digest != digest || got[0].Size != 3630321 {
+		t.Fatalf("inline chain layers = %+v", got)
+	}
+
+	// ShareChainLayers form: the output names its layers by index.
+	shared := []byte(`{"version":7,"layers":[{"Descriptor":{"digest":"` + digest + `","size":3630321}},` +
+		`{"Descriptor":{"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":9}}],` +
+		`"outputs":[{"ordinal":2,"layers":[0,1]}]}`)
+	got = bundleLayers(shared)
+	if len(got) != 2 || got[0].Digest != digest || got[1].Size != 9 {
+		t.Fatalf("shared chain layers = %+v", got)
+	}
+
+	// Duplicates collapse, and an unreferenced shared layer is not uploaded.
+	dupes := []byte(`{"version":7,"layers":[{"Descriptor":{"digest":"` + digest + `","size":1}},` +
+		`{"Descriptor":{"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","size":2}}],` +
+		`"outputs":[{"ordinal":2,"layers":[0]},{"ordinal":3,"layers":[0]}]}`)
+	if got := bundleLayers(dupes); len(got) != 1 || got[0].Size != 1 {
+		t.Fatalf("deduped layers = %+v", got)
+	}
+
+	// No outputs (metadata-only export) and malformed input yield nothing.
+	if got := bundleLayers([]byte(`{"version":7,"values":[]}`)); len(got) != 0 {
+		t.Fatalf("metadata-only bundle layers = %+v", got)
+	}
+	if got := bundleLayers([]byte(`not-json`)); len(got) != 0 {
+		t.Fatalf("malformed bundle layers = %+v", got)
+	}
+}
+
+// TestExportBatchAnswersEmptyUpload proves the service still answers an export
+// whose bundle has no layer blobs: the engine holds the chains until Upload, so
+// silence fails the export after its pause window.
+func TestExportBatchAnswersEmptyUpload(t *testing.T) {
+	index, err := repository.OpenBboltCacheIndex(t.TempDir() + "/index.db")
+	if err != nil {
+		t.Fatalf("open index: %v", err)
+	}
+	t.Cleanup(func() { _ = index.Close() })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	store, err := repository.NewS3RemoteCacheStore(strings.TrimPrefix(srv.URL, "http://"), "us-east-1", "key", "secret", false, "", "bucket", "remote-cache", time.Hour)
+	if err != nil {
+		t.Fatalf("s3 store: %v", err)
+	}
+	svc := NewRemoteCacheService(index, store, time.Hour, 0, 1, 0, time.Hour, nil, testLogger())
+
+	frames := make(chan domain.RCEnvelope, 4)
+	var conn *RemoteCacheConn
+	conn = newRemoteCacheConn(svc, "org-a", false, func(raw []byte) error {
+		env, err := domain.DecodeRCEnvelope(raw)
+		if err != nil {
+			return err
+		}
+		frames <- env
+		go func() {
+			var reply domain.RCEnvelope
+			var err error
+			switch env.Type {
+			case domain.RCTypeExport:
+				reply, err = domain.NewRCEnvelope(env.ID+1000, env.ID, domain.RCTypeExported, domain.Exported{
+					ExportID: "export-1",
+					Bundle:   json.RawMessage(`{"version":7,"roots":[],"values":[]}`),
+				})
+			case domain.RCTypeUpload:
+				reply, err = domain.NewRCEnvelope(env.ID+1000, env.ID, domain.RCTypeUploaded, domain.Uploaded{})
+			default:
+				return
+			}
+			if err != nil {
+				return
+			}
+			rawReply, err := reply.Marshal()
+			if err != nil {
+				return
+			}
+			conn.HandleFrame(context.Background(), rawReply)
+		}()
+		return nil
+	})
+	t.Cleanup(conn.Close)
+
+	if err := conn.exportBatch(context.Background(), []CacheRootRef{{Number: 7, Recipe: "sha256:r7"}}); err != nil {
+		t.Fatalf("exportBatch: %v", err)
+	}
+	<-frames // export
+	upload := <-frames
+	if upload.Type != domain.RCTypeUpload {
+		t.Fatalf("second frame = %s, want upload", upload.Type)
+	}
+	var sent domain.Upload
+	if err := upload.DecodeBody(&sent); err != nil {
+		t.Fatalf("decode upload: %v", err)
+	}
+	if sent.ExportID != "export-1" || len(sent.URLs) != 0 || len(sent.Packs) != 0 {
+		t.Fatalf("empty upload = %+v", sent)
+	}
+	if !sent.Merged {
+		t.Fatal("upload must report the bundle as merged")
 	}
 }
 

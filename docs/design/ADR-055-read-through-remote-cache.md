@@ -106,8 +106,15 @@ The connection is a per-connection state machine
 - it uploads the bundle's outputs' layer blobs via presigned PUTs, grouping
   blobs ≤ `cache.remote.pack_max_member_bytes` (default 4 MiB) into one upstream
   `dagger-pack v1` object and presigning the larger blobs as standalone
-  objects. Packs are produced on the wire; `offer` (placing parts on the
-  engine's own entries) is the only request the service never sends.
+  objects. The engine marshals `snapshots.ExportLayer` with default Go field
+  names, so the descriptor is `Descriptor` (capital), not `descriptor`; the
+  parser accepts both and follows `output.layers` indices when the bundle
+  shares its layer list (`dagql.ShareChainLayers`). Packs are produced on the
+  wire; `offer` (placing parts on the engine's own entries) is the only request
+  the service never sends. **Every** export that produced a bundle is answered
+  with an `upload`, even when it carries no blobs: the engine holds the
+  bundle's chains until `Upload`, so staying silent fails the export after its
+  pause window.
 
 Read path: a `lookup` miss that the index knows is answered `lookedUp` with
 `status: "merging"`, a reserved `merge` id and `parts: "complete"`, then a
@@ -186,7 +193,7 @@ remote cache export roots=4 skipped=2 skipped_gone=1 skipped_refused=1
   layers=0 blob_bytes=0
 ```
 
-Two independent causes:
+Three independent causes:
 
 1. **Root 1 (`Query.container`, result id 1) is refused by design.** The
    engine's pre-warmed Go SDK bundle includes the container constructor as a
@@ -207,7 +214,17 @@ Two independent causes:
    and `withExec` re-executed. Telemetry for the same run reported the parts
    to select — root 131472 `{"part":"fs"}` at 8,470,528 B, root 131473
    `{"part":"execMeta"}` at 16,384 B and `{"part":"fs"}` at 8,740,864 B
-   (`dagger.io/cache.parts` / `dagger.io/cache.parts.sizes`).
+   (`dagger.io/cache.parts` / `dagger.io/cache.parts.sizes`). Selecting them
+   makes the engine report `outputs=2 layers=1`.
+3. **The layer descriptor was parsed with the wrong key.** The engine marshals
+   `snapshots.ExportLayer` (untagged) as `{"Descriptor":{"digest","size"}}`;
+   the service read `descriptor` and found zero blobs even after outputs were
+   selected, so it asked for no upload. It also returned without sending
+   `Upload` at all when it had no blobs, while the engine holds the bundle's
+   chains until `Upload` — the export then failed 20 s later with
+   `the engine gave up its remote-cache work after its last session ended`.
+   Both are fixed: the parser accepts the engine's casing (and shared-layer
+   indices), and every bundle-bearing export is answered with an `upload`.
 
 D2 now selects those parts on every export. The remaining root-1 refusal is an
 upstream design property of OSS beta.28, not a limitation the platform can or

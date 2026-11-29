@@ -323,9 +323,10 @@ func (c *RemoteCacheConn) exportBatch(ctx context.Context, roots []CacheRootRef)
 	if err != nil {
 		return fmt.Errorf("presign upload: %w", err)
 	}
-	if len(upload.URLs) == 0 && len(upload.Packs) == 0 {
-		return nil
-	}
+	// Answer every export that produced a bundle, even with nothing to upload:
+	// the engine holds the bundle's chains open until Upload, and an answer it
+	// never gets fails the export after its pause window
+	// ("the engine gave up its remote-cache work after its last session ended").
 	uploadCtx, uploadCancel := context.WithTimeout(ctx, remoteCacheRequestTimeout)
 	defer uploadCancel()
 	uploadReply, err := c.request(uploadCtx, domain.RCTypeUpload, *upload)

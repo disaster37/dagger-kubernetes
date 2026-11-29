@@ -440,9 +440,12 @@ func (s *RemoteCacheService) storePresignPack(ctx context.Context, namespace str
 	return &domain.UploadPack{Pack: id.Digest, URL: url, Members: wire}, nil
 }
 
-// bundleLayers returns the unique sha256 layer blobs a dagql bundle names,
-// whether it lists them once (ShareChainLayers) or carries each chain's own
-// copy.
+// bundleLayers returns the unique sha256 layer blobs a dagql bundle's outputs
+// name, whether each output carries its chain inline or references the bundle's
+// shared layer list (dagql.ShareChainLayers). The engine's export marshals
+// snapshots.ExportLayer with Go's default field names (capital `Descriptor`), so
+// both spellings are accepted. Only layers an output reaches are returned: a
+// top-level layer no output references is not uploaded.
 func bundleLayers(bundle json.RawMessage) []domain.PackMember {
 	if len(bundle) == 0 {
 		return nil
@@ -456,32 +459,54 @@ func bundleLayers(bundle json.RawMessage) []domain.PackMember {
 		return nil
 	}
 	seen := map[string]bool{}
-	var out []domain.PackMember
-	add := func(items []wireLayer) {
-		for _, item := range items {
-			digest := item.Descriptor.Digest
-			if !strings.HasPrefix(digest, "sha256:") || len(digest) != len("sha256:")+64 || seen[digest] {
-				continue
-			}
-			seen[digest] = true
-			out = append(out, domain.PackMember{Digest: digest, Size: item.Descriptor.Size})
+	out := make([]domain.PackMember, 0, len(parsed.Layers))
+	add := func(item wireLayer) {
+		desc := item.descriptor()
+		if desc == nil {
+			return
 		}
+		digest := desc.Digest
+		if !strings.HasPrefix(digest, "sha256:") || len(digest) != len("sha256:")+64 || seen[digest] {
+			return
+		}
+		seen[digest] = true
+		out = append(out, domain.PackMember{Digest: digest, Size: desc.Size})
 	}
-	add(parsed.Layers)
 	for _, output := range parsed.Outputs {
 		if output.Chain != nil {
-			add(output.Chain.Layers)
+			for _, layer := range output.Chain.Layers {
+				add(layer)
+			}
+			continue
+		}
+		// The chain was shared: the output names its layers by index.
+		for _, index := range output.Layers {
+			if index >= 0 && index < len(parsed.Layers) {
+				add(parsed.Layers[index])
+			}
 		}
 	}
 	return out
 }
 
-// wireLayer is one layer descriptor a dagql bundle names.
+// wireDescriptor is one layer descriptor a dagql bundle names.
+type wireDescriptor struct {
+	Digest string `json:"digest"`
+	Size   int64  `json:"size"`
+}
+
+// wireLayer accepts the engine's default-marshaled `Descriptor` and a
+// lower-cased `descriptor` (used by bundles that were re-marshaled).
 type wireLayer struct {
-	Descriptor struct {
-		Digest string `json:"digest"`
-		Size   int64  `json:"size"`
-	} `json:"descriptor"`
+	Upper *wireDescriptor `json:"Descriptor,omitempty"`
+	Lower *wireDescriptor `json:"descriptor,omitempty"`
+}
+
+func (l wireLayer) descriptor() *wireDescriptor {
+	if l.Upper != nil {
+		return l.Upper
+	}
+	return l.Lower
 }
 
 // wireOutput is the subset of a dagql bundle output the service reads.
@@ -489,6 +514,8 @@ type wireOutput struct {
 	Chain *struct {
 		Layers []wireLayer `json:"layers"`
 	} `json:"chain"`
+	// Layers indexes the bundle's shared layer list when Chain is absent.
+	Layers []int `json:"layers"`
 }
 
 // handleRenew returns a fresh presigned GET for the blob the engine needs. A
