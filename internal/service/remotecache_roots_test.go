@@ -221,34 +221,47 @@ func TestBundleLayersParsesEngineExport(t *testing.T) {
 	const digest = "sha256:25f1d6b1951ac8eb3740558fe94cb83d377bdadf95fd9f98b50d2e1b96130471"
 	inline := []byte(`{"version":7,"outputs":[{"ordinal":2,"address":{"part":"fs"},` +
 		`"state":"completed","chain":{"layers":[{"Descriptor":{"digest":"` + digest + `","size":3630321}}]}}]}`)
-	got := bundleLayers(inline)
+	got, unparsed := bundleLayers(inline)
 	if len(got) != 1 || got[0].Digest != digest || got[0].Size != 3630321 {
 		t.Fatalf("inline chain layers = %+v", got)
+	}
+	if unparsed {
+		t.Fatalf("valid engine export flagged unparsed")
 	}
 
 	// ShareChainLayers form: the output names its layers by index.
 	shared := []byte(`{"version":7,"layers":[{"Descriptor":{"digest":"` + digest + `","size":3630321}},` +
 		`{"Descriptor":{"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":9}}],` +
 		`"outputs":[{"ordinal":2,"layers":[0,1]}]}`)
-	got = bundleLayers(shared)
+	got, unparsed = bundleLayers(shared)
 	if len(got) != 2 || got[0].Digest != digest || got[1].Size != 9 {
 		t.Fatalf("shared chain layers = %+v", got)
+	}
+	if unparsed {
+		t.Fatalf("valid shared-layer export flagged unparsed")
 	}
 
 	// Duplicates collapse: two outputs naming the same layer upload it once.
 	dupes := []byte(`{"version":7,"layers":[{"Descriptor":{"digest":"` + digest + `","size":1}},` +
 		`{"Descriptor":{"digest":"` + digest + `","size":1}}],` +
 		`"outputs":[{"ordinal":2,"layers":[0]},{"ordinal":3,"layers":[0]}]}`)
-	if got := bundleLayers(dupes); len(got) != 1 || got[0].Size != 1 {
+	if got, _ := bundleLayers(dupes); len(got) != 1 || got[0].Size != 1 {
 		t.Fatalf("deduped layers = %+v", got)
 	}
 
-	// No outputs (metadata-only export) and malformed input yield nothing.
-	if got := bundleLayers([]byte(`{"version":7,"values":[]}`)); len(got) != 0 {
-		t.Fatalf("metadata-only bundle layers = %+v", got)
+	// No outputs (metadata-only export) yields nothing and is not flagged.
+	if got, unparsed := bundleLayers([]byte(`{"version":7,"values":[]}`)); len(got) != 0 || unparsed {
+		t.Fatalf("metadata-only bundle layers = %+v unparsed=%v", got, unparsed)
 	}
-	if got := bundleLayers([]byte(`not-json`)); len(got) != 0 {
-		t.Fatalf("malformed bundle layers = %+v", got)
+	// Malformed input yields nothing and IS flagged (shape/beta drift signal).
+	if got, unparsed := bundleLayers([]byte(`not-json`)); len(got) != 0 || !unparsed {
+		t.Fatalf("malformed bundle layers = %+v unparsed=%v", got, unparsed)
+	}
+	// A bundle that names layers in an unknown shape yields nothing and is
+	// flagged: the parser must not silently store a bundle with no blobs.
+	unknownShape := []byte(`{"version":7,"outputs":[{"chain":{"layers":[{"digest":"` + digest + `","size":1}]}}]}`)
+	if got, unparsed := bundleLayers(unknownShape); len(got) != 0 || !unparsed {
+		t.Fatalf("unknown-shape bundle layers = %+v unparsed=%v", got, unparsed)
 	}
 }
 

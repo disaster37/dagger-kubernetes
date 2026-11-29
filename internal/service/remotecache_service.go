@@ -375,7 +375,20 @@ func bundleDigest(bundle []byte) string {
 // rest are standalone blobs. Member offsets are recorded so a later renew can
 // hand out a range-addressable pack URL.
 func (s *RemoteCacheService) handleUpload(ctx context.Context, namespace, exportID string, bundle json.RawMessage) (*domain.Upload, error) {
-	layers := bundleLayers(bundle)
+	layers, unparsed := bundleLayers(bundle)
+	if unparsed {
+		// The bundle names layers or outputs but none yielded a sha256
+		// descriptor. That is the signature of the engine's bundle shape
+		// changing again (the parser reads the capital `Descriptor` the
+		// engine marshals by default): the export still completes, but the
+		// layer blobs are never uploaded and a later merge must re-execute.
+		// Warn (not debug) so a beta drift is diagnosable from production
+		// logs rather than surfacing as silent re-runs.
+		s.logger.WithFields(logrus.Fields{
+			"namespace":    namespace,
+			"bundle_bytes": len(bundle),
+		}).Warn("remote cache: bundle layers could not be parsed; the engine's bundle shape may have changed")
+	}
 	upload := &domain.Upload{ExportID: exportID, URLs: make(map[string]string, len(layers)), Merged: true}
 	var packMembers []domain.PackMember
 	var packBytes int64
@@ -444,10 +457,12 @@ func (s *RemoteCacheService) storePresignPack(ctx context.Context, namespace str
 // whether it lists them once at the top level (dagql.ShareChainLayers) or
 // carries each chain's own copy. The engine's export marshals
 // snapshots.ExportLayer with Go's default field names (capital `Descriptor`), so
-// both spellings are accepted.
-func bundleLayers(bundle json.RawMessage) []domain.PackMember {
+// both spellings are accepted. The second return is true when the bundle named
+// layers or outputs but none carried a parseable sha256 descriptor (a shape
+// change); an empty, metadata-only bundle is not flagged.
+func bundleLayers(bundle json.RawMessage) (layers []domain.PackMember, unparsed bool) {
 	if len(bundle) == 0 {
-		return nil
+		return nil, false
 	}
 	type wireBundle struct {
 		Layers  []wireLayer  `json:"layers"`
@@ -455,7 +470,7 @@ func bundleLayers(bundle json.RawMessage) []domain.PackMember {
 	}
 	var parsed wireBundle
 	if err := json.Unmarshal(bundle, &parsed); err != nil {
-		return nil
+		return nil, true
 	}
 	seen := map[string]bool{}
 	out := make([]domain.PackMember, 0, len(parsed.Layers))
@@ -484,7 +499,10 @@ func bundleLayers(bundle json.RawMessage) []domain.PackMember {
 			add(layer)
 		}
 	}
-	return out
+	if len(out) == 0 && (len(parsed.Layers) > 0 || len(parsed.Outputs) > 0) {
+		return nil, true
+	}
+	return out, false
 }
 
 // wireDescriptor is one layer descriptor a dagql bundle names.

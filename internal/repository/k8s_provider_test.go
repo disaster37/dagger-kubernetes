@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -1749,6 +1751,56 @@ func TestK8sEngineConfigMapIdempotent(t *testing.T) {
 	wantKey := engineConfigKeyForVersion(testEngineVersion)
 	if got := engineConfigMap(t, cs).Data[wantKey]; got != want {
 		t.Errorf("configmap %s = %q, want %q", wantKey, got, want)
+	}
+}
+
+// TestK8sEngineConfigMapConcurrentRetry is the regression proof for the
+// fleet-wide engine ConfigMap read-modify-write: two EnsureStatefulSet calls
+// for different versions race on one shared ConfigMap, and a stale
+// resourceVersion must not lose the other version's key. The fake clientset
+// does not simulate optimistic-concurrency conflicts, so a reactor injects one
+// conflict on the first update; mutateEngineConfigMap must re-Get (picking up
+// the other writer's key) and re-apply its own on the next attempt.
+func TestK8sEngineConfigMapConcurrentRetry(t *testing.T) {
+	p, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.Debug = true
+	})
+
+	// The "other writer": a second version's key already present in the shared
+	// ConfigMap. Its render must survive our version's read-modify-write.
+	otherKey := engineConfigKeyForVersion("v0.21.12")
+	if _, err := cs.CoreV1().ConfigMaps("dagger-kubernetes").Create(context.Background(), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: engineConfigMapName, Namespace: "dagger-kubernetes"},
+		Data:       map[string]string{otherKey: "other-version-config"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("pre-create configmap: %v", err)
+	}
+
+	// Simulate a concurrent writer bumping the resourceVersion between our Get
+	// and Update: the first update conflicts, later ones pass through. The CAS
+	// counts injected conflicts (one), not update attempts.
+	var conflicts int32
+	cs.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if atomic.CompareAndSwapInt32(&conflicts, 0, 1) {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, engineConfigMapName, errors.New("the object has been modified; please apply your changes to the latest version and try again"))
+		}
+		return false, nil, nil
+	})
+
+	if err := p.EnsureStatefulSet(testEngineVersion, testEngineImage); err != nil {
+		t.Fatalf("EnsureStatefulSet: %v", err)
+	}
+	if atomic.LoadInt32(&conflicts) != 1 {
+		t.Fatalf("conflicts = %d, want exactly one injected conflict", conflicts)
+	}
+
+	data := engineConfigMap(t, cs).Data
+	wantKey := engineConfigKeyForVersion(testEngineVersion)
+	if data[wantKey] != `{"logLevel":"debug"}` {
+		t.Errorf("own key %s = %q, want the rendered config", wantKey, data[wantKey])
+	}
+	if data[otherKey] != "other-version-config" {
+		t.Errorf("other version's key %s = %q, want it preserved across the conflict retry", otherKey, data[otherKey])
 	}
 }
 

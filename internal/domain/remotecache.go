@@ -167,8 +167,10 @@ type SessionClaim struct {
 // Claimed is the service's reply to Claims.
 type Claimed struct{}
 
-// Export asks the engine for the values of some of its entries, by number. The
-// service never selects outputs, so Outputs is left empty.
+// Export asks the engine for the values of some of its entries, by number.
+// Outputs selects the specific parts to capture (fs, execMeta, mounts) from
+// the telemetry-reported entry parts; a root with no outputs exports only its
+// records (metadata), not its filesystem bytes.
 type Export struct {
 	Roots   []uint64       `json:"roots"`
 	Outputs []ExportOutput `json:"outputs,omitempty"`
