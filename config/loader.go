@@ -401,6 +401,10 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("forge.github.oauth.allowed_redirect_uris", []string{})
 	v.SetDefault("forge.github.oauth.refresh_enabled", true)
 	v.SetDefault("forge.github.oauth.refresh_skew", 5*time.Minute)
+	v.SetDefault("forge.github.default_events.default_branch", true)
+	v.SetDefault("forge.github.default_events.pull_request", true)
+	v.SetDefault("forge.github.default_events.branch_push", true)
+	v.SetDefault("forge.github.webhook_bridge.url", "")
 
 	v.AutomaticEnv()
 
@@ -1111,6 +1115,11 @@ func validateForgeConfig(cfg *domain.Config) error {
 	for _, raw := range g.AllowedAPIURLs {
 		if err := validateForgeAPIURL(raw); err != nil {
 			return fmt.Errorf("forge.github.allowed_api_urls: %w", err)
+		}
+	}
+	if b := g.WebhookBridge.URL; b != "" {
+		if err := validateForgeAPIURL(b); err != nil {
+			return fmt.Errorf("forge.github.webhook_bridge.url: %w", err)
 		}
 	}
 	return validateForgeGitHubOAuth(&g.OAuth)

@@ -1019,6 +1019,58 @@ func TestLoadForgeGitHubDefaults(t *testing.T) {
 	if g.OAuth.Enabled {
 		t.Fatal("oauth.enabled default should be false")
 	}
+	wantDefaults := domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: true, BranchPush: true}
+	if g.DefaultEvents != wantDefaults {
+		t.Fatalf("default_events = %+v, want %+v", g.DefaultEvents, wantDefaults)
+	}
+	if g.WebhookBridge.URL != "" {
+		t.Fatalf("webhook_bridge.url default = %q, want empty (per-repo webhooks)", g.WebhookBridge.URL)
+	}
+}
+
+func TestLoadForgeGitHubTriggerDefaultsAndBridge(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.app.yaml")
+	content := []byte(`forge:
+  github:
+    default_events:
+      default_branch: false
+      pull_request: true
+      branch_push: false
+    webhook_bridge:
+      url: "https://bridge.example.com/hooks"
+`)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load = %v", err)
+	}
+	want := domain.RepoTriggerDefaults{DefaultBranch: false, PullRequest: true, BranchPush: false}
+	if cfg.Forge.GitHub.DefaultEvents != want {
+		t.Fatalf("default_events = %+v, want %+v", cfg.Forge.GitHub.DefaultEvents, want)
+	}
+	if cfg.Forge.GitHub.WebhookBridge.URL != "https://bridge.example.com/hooks" {
+		t.Fatalf("webhook_bridge.url = %q", cfg.Forge.GitHub.WebhookBridge.URL)
+	}
+}
+
+func TestLoadRejectsInvalidWebhookBridgeURL(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.app.yaml")
+	content := []byte(`forge:
+  github:
+    webhook_bridge:
+      url: "ftp://bridge.example.com/hooks"
+`)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "forge.github.webhook_bridge.url") {
+		t.Fatalf("err = %v, want a webhook_bridge.url validation error", err)
+	}
 }
 
 func TestLoadForgeGitHubEnvOverride(t *testing.T) {
