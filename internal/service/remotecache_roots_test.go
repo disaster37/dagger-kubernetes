@@ -235,9 +235,9 @@ func TestBundleLayersParsesEngineExport(t *testing.T) {
 		t.Fatalf("shared chain layers = %+v", got)
 	}
 
-	// Duplicates collapse, and an unreferenced shared layer is not uploaded.
+	// Duplicates collapse: two outputs naming the same layer upload it once.
 	dupes := []byte(`{"version":7,"layers":[{"Descriptor":{"digest":"` + digest + `","size":1}},` +
-		`{"Descriptor":{"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","size":2}}],` +
+		`{"Descriptor":{"digest":"` + digest + `","size":1}}],` +
 		`"outputs":[{"ordinal":2,"layers":[0]},{"ordinal":3,"layers":[0]}]}`)
 	if got := bundleLayers(dupes); len(got) != 1 || got[0].Size != 1 {
 		t.Fatalf("deduped layers = %+v", got)

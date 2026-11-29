@@ -440,12 +440,11 @@ func (s *RemoteCacheService) storePresignPack(ctx context.Context, namespace str
 	return &domain.UploadPack{Pack: id.Digest, URL: url, Members: wire}, nil
 }
 
-// bundleLayers returns the unique sha256 layer blobs a dagql bundle's outputs
-// name, whether each output carries its chain inline or references the bundle's
-// shared layer list (dagql.ShareChainLayers). The engine's export marshals
+// bundleLayers returns the unique sha256 layer blobs a dagql bundle names,
+// whether it lists them once at the top level (dagql.ShareChainLayers) or
+// carries each chain's own copy. The engine's export marshals
 // snapshots.ExportLayer with Go's default field names (capital `Descriptor`), so
-// both spellings are accepted. Only layers an output reaches are returned: a
-// top-level layer no output references is not uploaded.
+// both spellings are accepted.
 func bundleLayers(bundle json.RawMessage) []domain.PackMember {
 	if len(bundle) == 0 {
 		return nil
@@ -472,18 +471,17 @@ func bundleLayers(bundle json.RawMessage) []domain.PackMember {
 		seen[digest] = true
 		out = append(out, domain.PackMember{Digest: digest, Size: desc.Size})
 	}
+	// Top-level layers are the shared list; an output whose chain was shared
+	// names them by index, so they are already covered here.
+	for _, layer := range parsed.Layers {
+		add(layer)
+	}
 	for _, output := range parsed.Outputs {
-		if output.Chain != nil {
-			for _, layer := range output.Chain.Layers {
-				add(layer)
-			}
+		if output.Chain == nil {
 			continue
 		}
-		// The chain was shared: the output names its layers by index.
-		for _, index := range output.Layers {
-			if index >= 0 && index < len(parsed.Layers) {
-				add(parsed.Layers[index])
-			}
+		for _, layer := range output.Chain.Layers {
+			add(layer)
 		}
 	}
 	return out
@@ -514,8 +512,6 @@ type wireOutput struct {
 	Chain *struct {
 		Layers []wireLayer `json:"layers"`
 	} `json:"chain"`
-	// Layers indexes the bundle's shared layer list when Chain is absent.
-	Layers []int `json:"layers"`
 }
 
 // handleRenew returns a fresh presigned GET for the blob the engine needs. A

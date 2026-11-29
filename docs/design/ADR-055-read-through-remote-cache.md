@@ -108,8 +108,8 @@ The connection is a per-connection state machine
   `dagger-pack v1` object and presigning the larger blobs as standalone
   objects. The engine marshals `snapshots.ExportLayer` with default Go field
   names, so the descriptor is `Descriptor` (capital), not `descriptor`; the
-  parser accepts both and follows `output.layers` indices when the bundle
-  shares its layer list (`dagql.ShareChainLayers`). Packs are produced on the
+  parser accepts both and reads the shared top-level layer list as well as each
+  output's inline chain (`dagql.ShareChainLayers`). Packs are produced on the
   wire; `offer` (placing parts on the engine's own entries) is the only request
   the service never sends. **Every** export that produced a bundle is answered
   with an `upload`, even when it carries no blobs: the engine holds the
