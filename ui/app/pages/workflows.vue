@@ -1,6 +1,15 @@
 <template>
   <div>
-    <h1 class="mb-6 text-2xl font-semibold">Workflows</h1>
+    <div class="mb-6 flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <h1 class="text-2xl font-semibold">Workflows</h1>
+        <p class="mt-1 max-w-[760px] text-[13px] text-muted">
+          Post-check automation: runs dispatched after Cloud Checks succeed or on demand, with
+          approval gates, protected environments, and jobs.
+        </p>
+      </div>
+      <UButton to="/checks" variant="soft" icon="i-lucide-check-check">Checks (CI test runs)</UButton>
+    </div>
     <UAlert v-if="error" color="error" variant="soft" :description="error" class="mb-4" />
     <div class="mb-4 flex flex-wrap items-end gap-3">
       <UFormField label="Organization">

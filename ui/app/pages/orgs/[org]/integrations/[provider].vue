@@ -86,8 +86,9 @@
           <UFormField label="Filter owner" class="min-w-40"><UInput v-model="ownerFilter" class="w-full" /></UFormField>
           <UFormField label="Search" class="min-w-48"><UInput v-model="search" class="w-full" /></UFormField>
           <UButton variant="soft" :loading="reposLoading" @click="loadRepositories">Search</UButton>
+          <UCheckbox v-model="showEnabledOnly" label="Only show enabled checks" />
         </div>
-        <div v-for="repo in repositories" :key="repo.repository" class="mb-2 rounded border border-default p-2 text-[13px]">
+        <div v-for="repo in visibleRepositories" :key="repo.repository" class="mb-2 rounded border border-default p-2 text-[13px]">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p class="font-semibold">{{ repo.full_name }}</p>
@@ -124,7 +125,54 @@
             />
           </div>
         </div>
-        <UEmpty v-if="!reposLoading && !repositories.length" icon="i-lucide-git-branch" title="No repositories" description="Select an account and search." />
+        <UEmpty
+          v-if="!reposLoading && !visibleRepositories.length"
+          icon="i-lucide-git-branch"
+          title="No repositories"
+          :description="showEnabledOnly && repositories.length ? 'No repository currently has checks enabled.' : 'Select an account and search.'"
+        />
+      </UCard>
+
+      <UCard>
+        <template #header>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="font-semibold">Webhook bridge</h2>
+            <UBadge v-if="webhook?.secret_exists" color="success" variant="soft">secret configured (hidden)</UBadge>
+            <UBadge v-else color="warning" variant="soft">no secret</UBadge>
+          </div>
+        </template>
+        <div class="space-y-3 text-[13px]">
+          <p v-if="webhook?.bridge_url">
+            Organization webhooks are delivered through the bridge at
+            <code class="select-all">{{ webhook.bridge_url }}</code>. The same secret is shared by
+            every repository of this organization.
+          </p>
+          <p v-else class="text-muted">
+            Webhook bridge not configured (forge.github.webhook_bridge.url). Per-repository webhooks
+            are registered instead.
+          </p>
+          <div class="flex flex-wrap items-center gap-2">
+            <UButton
+              size="sm"
+              variant="soft"
+              :loading="webhookGenerating"
+              :disabled="!webhook?.bridge_url"
+              @click="rotateWebhookSecret"
+            >
+              {{ webhook?.secret_exists ? 'Rotate secret' : 'Generate secret' }}
+            </UButton>
+            <span class="text-muted">Paste the value into the bridge; it is shown once.</span>
+          </div>
+          <UAlert v-if="webhookSecret" color="warning" variant="soft" title="Copy this secret now">
+            <template #description>
+              <div class="flex flex-wrap items-center gap-2">
+                <code class="select-all break-all">{{ webhookSecret }}</code>
+                <UButton size="xs" variant="soft" icon="i-lucide-copy" @click="copyWebhookSecret">Copy</UButton>
+              </div>
+              <p v-if="webhookCopyState" class="mt-1">{{ webhookCopyState }}</p>
+            </template>
+          </UAlert>
+        </div>
       </UCard>
     </template>
 
@@ -202,8 +250,11 @@ import {
   deleteOrgGitHubRepoClaim,
   disconnectGitHub,
   enableOrgGitHubSources,
+  fetchGitHubDefaults,
   fetchOrgRepoSettings,
+  generateOrgGitHubWebhookSecret,
   getGitHubConnection,
+  getOrgGitHubWebhook,
   listForgeSources,
   listGitHubOwners,
   listOrgGitHubAccounts,
@@ -219,6 +270,8 @@ import type {
   GitHubConnectionState,
   GitHubDeviceFlowStart,
   GitHubOwner,
+  GitHubRepoDefaults,
+  GitHubWebhookState,
   SourceRepositoryItem,
 } from '~/api/types'
 
@@ -250,6 +303,20 @@ const ownerFilter = ref('')
 const search = ref('')
 const reposLoading = ref(false)
 const repoAction = ref('')
+const showEnabledOnly = ref(false)
+
+// Deployment-global trigger defaults (forge.github.default_events): what a
+// repository gets when it is first enabled. Optimistic fallback keeps the UI
+// usable if the defaults endpoint is unavailable.
+const defaults = ref<GitHubRepoDefaults>({
+  run_checks_on_default_branch: true,
+  run_checks_on_pull_request: true,
+  run_checks_on_branch_push: false,
+})
+const webhook = ref<GitHubWebhookState | null>(null)
+const webhookSecret = ref('')
+const webhookGenerating = ref(false)
+const webhookCopyState = ref('')
 
 const repo = ref('')
 const baseUrl = ref('')
@@ -264,6 +331,10 @@ const notice = ref('')
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let expiryTimer: ReturnType<typeof setInterval> | null = null
+
+const visibleRepositories = computed(() =>
+  showEnabledOnly.value ? repositories.value.filter(r => r.selected) : repositories.value,
+)
 
 const countdownLabel = computed(() => {
   const total = Math.max(0, deviceRemaining.value)
@@ -315,6 +386,16 @@ async function load() {
     sources.value = (await listForgeSources(org.value)).filter(s => s.provider === provider.value)
     if (provider.value !== 'github') return
     connection.value = await getGitHubConnection()
+    try {
+      defaults.value = await fetchGitHubDefaults()
+    } catch {
+      // Keep the optimistic defaults: enabling a repo still works.
+    }
+    try {
+      webhook.value = await getOrgGitHubWebhook(org.value)
+    } catch {
+      webhook.value = null
+    }
     accounts.value = await listOrgGitHubAccounts(org.value)
     owners.value = []
     try {
@@ -350,9 +431,9 @@ async function loadRepositories() {
       const match = settings.find(s => repoTail(s.repo) === item.full_name.toLowerCase())
       if (item.selected) {
         triggers[item.repository] = {
-          defaultBranch: match?.effectiveRunChecksOnDefaultBranch ?? true,
-          pullRequest: match?.effectiveRunChecksOnPullRequest ?? true,
-          branchPush: match?.effectiveRunChecksOnBranchPush ?? false,
+          defaultBranch: match?.effectiveRunChecksOnDefaultBranch ?? defaults.value.run_checks_on_default_branch,
+          pullRequest: match?.effectiveRunChecksOnPullRequest ?? defaults.value.run_checks_on_pull_request,
+          branchPush: match?.effectiveRunChecksOnBranchPush ?? defaults.value.run_checks_on_branch_push,
         }
       }
     }
@@ -550,12 +631,16 @@ async function enableRepo(item: SourceRepositoryItem) {
   try {
     await enableOrgGitHubSources(org.value, selectedAccountID.value, [{
       repo: item.repository,
-      run_checks_on_default_branch: true,
-      run_checks_on_pull_request: true,
-      run_checks_on_branch_push: false,
+      run_checks_on_default_branch: defaults.value.run_checks_on_default_branch,
+      run_checks_on_pull_request: defaults.value.run_checks_on_pull_request,
+      run_checks_on_branch_push: defaults.value.run_checks_on_branch_push,
       is_public: !item.private,
     }])
-    triggers[item.repository] = { defaultBranch: true, pullRequest: true, branchPush: false }
+    triggers[item.repository] = {
+      defaultBranch: defaults.value.run_checks_on_default_branch,
+      pullRequest: defaults.value.run_checks_on_pull_request,
+      branchPush: defaults.value.run_checks_on_branch_push,
+    }
     notice.value = `Checks enabled for ${item.full_name}.`
     await loadRepositories()
   } catch (e: any) {
@@ -594,6 +679,40 @@ async function toggleRepo(item: SourceRepositoryItem, key: 'defaultBranch' | 'pu
     })
   } catch (e: any) {
     error.value = e?.response?.data?.message ?? 'Failed to update check triggers'
+  }
+}
+
+async function rotateWebhookSecret() {
+  webhookGenerating.value = true
+  webhookCopyState.value = ''
+  webhookSecret.value = ''
+  error.value = ''
+  try {
+    const generated = await generateOrgGitHubWebhookSecret(org.value)
+    webhookSecret.value = generated.secret
+    webhook.value = {
+      bridge_url: webhook.value?.bridge_url ?? '',
+      secret_exists: true,
+    }
+  } catch (e: any) {
+    error.value = e?.response?.data?.message ?? 'Failed to rotate the webhook secret'
+  } finally {
+    webhookGenerating.value = false
+  }
+}
+
+async function copyWebhookSecret() {
+  if (!webhookSecret.value) return
+  webhookCopyState.value = ''
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(webhookSecret.value)
+    } else {
+      fallbackCopy(webhookSecret.value)
+    }
+    webhookCopyState.value = 'Copied.'
+  } catch {
+    webhookCopyState.value = 'Copy failed — select the secret and copy it manually.'
   }
 }
 

@@ -18,12 +18,15 @@ import type {
   ImageCachePruneAllResult,
   ImageCachePruneRef,
   ImageCachePruneResult,
+  ImageCacheRepositoryDetail,
   ForgeSource,
   GitHubAccountSource,
   GitHubConnectionState,
   GitHubDeviceFlowStart,
   GitHubOAuthCompleteResult,
   GitHubOwner,
+  GitHubRepoDefaults,
+  GitHubWebhookState,
   OrgRepoSettings,
   RepoSetting,
   SourceRepositoryItem,
@@ -307,11 +310,22 @@ export async function fetchPlatformStatus(): Promise<PlatformStatus> {
 }
 
 // --- Image cache (local Zot mirrors, admin) ---
-export async function fetchImageCacheInfo(): Promise<ImageCacheInfo> {
+export async function fetchImageCacheInfo(repoFilter?: string): Promise<ImageCacheInfo> {
+  // The listing is catalog-only (repository names); tags/sizes are resolved per
+  // repository by fetchImageCacheRepository when the user expands one.
+  const params: Record<string, string> = {}
+  if (repoFilter) params.q = repoFilter
   // Every mirror walk is capped by its own 30s budget; allow more than the
   // 30s instance default so a slow mirror does not abort the listing.
-  const { data } = await api.get('/api/v1/image-cache', { timeout: 60000 })
+  const { data } = await api.get('/api/v1/image-cache', { params, timeout: 60000 })
   return data as ImageCacheInfo
+}
+export async function fetchImageCacheRepository(mirrorId: string, repo: string): Promise<ImageCacheRepositoryDetail> {
+  // Repository names are slash-separated, so only the special characters of
+  // each segment are escaped and the slashes are kept as path separators.
+  const escaped = repo.split('/').map((segment) => encodeURIComponent(segment)).join('/')
+  const { data } = await api.get(`/api/v1/image-cache/mirrors/${encodeURIComponent(mirrorId)}/repositories/${escaped}`, { timeout: 60000 })
+  return data as ImageCacheRepositoryDetail
 }
 export async function pruneImageCache(mirrorId: string, refs: ImageCachePruneRef[]): Promise<ImageCachePruneResult> {
   // The server-side prune budget is 30s; 60s avoids racing it at the default.
@@ -486,6 +500,18 @@ export async function startGitHubDeviceFlow(org = ''): Promise<GitHubDeviceFlowS
 }
 export async function pollGitHubDeviceFlow(sessionId: string): Promise<{ status: 'pending' | 'slow_down' | 'complete'; interval?: number; result?: GitHubOAuthCompleteResult }> {
   const { data } = await api.post('/api/v1/github/device/poll', { session_id: sessionId }, { authRecovery: 'local' } as AuthRequestConfig)
+  return data
+}
+export async function fetchGitHubDefaults(): Promise<GitHubRepoDefaults> {
+  const { data } = await api.get('/api/v1/github/defaults', { authRecovery: 'local' } as AuthRequestConfig)
+  return data
+}
+export async function getOrgGitHubWebhook(org: string): Promise<GitHubWebhookState> {
+  const { data } = await api.get(`/api/v1/orgs/${org}/github/webhook`, { authRecovery: 'local' } as AuthRequestConfig)
+  return data
+}
+export async function generateOrgGitHubWebhookSecret(org: string): Promise<{ secret: string }> {
+  const { data } = await api.post(`/api/v1/orgs/${org}/github/webhook`, null, { authRecovery: 'local' } as AuthRequestConfig)
   return data
 }
 export async function listGitHubOwners(): Promise<GitHubOwner[]> {

@@ -2,10 +2,22 @@
   <div>
     <h1 class="mb-6 text-2xl font-semibold">Image cache</h1>
     <p class="mb-4 max-w-[760px] text-[13px] text-muted">
-      The local Zot mirrors cache upstream images on demand. Pruning unlinks a manifest
-      immediately; unreferenced blob bytes are reclaimed automatically by Zot's online GC
-      after <code>gcDelay</code> on the next <code>gcInterval</code> cycle.
+      The local Zot mirrors cache upstream images on demand. Repositories are listed from the
+      registry catalog; tags and sizes are resolved only when a repository is expanded.
+      Pruning unlinks a manifest immediately; unreferenced blob bytes are reclaimed
+      automatically by Zot's online GC after <code>gcDelay</code> on the next
+      <code>gcInterval</code> cycle.
     </p>
+
+    <div class="mb-4 max-w-[320px]">
+      <UInput
+        v-model="query"
+        icon="i-lucide-search"
+        placeholder="Filter repositories…"
+        :loading="loading"
+        @keyup.enter="load"
+      />
+    </div>
 
     <div v-if="loading" class="py-12 text-center text-muted">
       <UIcon name="i-lucide-loader-circle" class="mx-auto size-7 animate-spin text-primary" />
@@ -36,11 +48,12 @@
                 {{ mirror.reachable ? 'reachable' : 'unreachable' }}
               </UBadge>
               <UBadge color="neutral" variant="soft">backend: {{ mirror.backend }}</UBadge>
+              <UBadge color="neutral" variant="soft">{{ mirror.repository_count }} repositories</UBadge>
             </p>
           </div>
           <div class="flex gap-2">
             <UButton color="neutral" variant="outline" :loading="busy[mirror.id]" @click="askPruneSelected(mirror)">
-              {{ busy[mirror.id] ? 'Working…' : 'Prune selected' }}
+              {{ busy[mirror.id] ? 'Working…' : `Prune selected (${selectedCount(mirror.id)})` }}
             </UButton>
             <UButton color="error" variant="soft" :loading="busy[mirror.id]" @click="askPruneAll(mirror)">
               Prune all
@@ -56,32 +69,64 @@
           :description="mirror.error"
         />
 
-        <UTable
-          v-if="mirror.repositories.length"
-          class="mt-3"
-          :data="mirrorRows(mirror)"
-          :columns="tagColumns"
-        >
-          <template #select-cell="{ row }">
-            <UCheckbox
-              :model-value="isSelected(mirror.id, row.original.repository, row.original.tag)"
-              @update:model-value="toggle(mirror.id, row.original.repository, row.original.tag)"
-            />
-          </template>
-          <template #repository-cell="{ row }">
-            <code>{{ row.original.repository }}</code>
-          </template>
-          <template #digest-cell="{ row }">
-            <code>{{ row.original.digest }}</code>
-          </template>
-          <template #size_bytes-cell="{ row }">
-            {{ formatBytes(row.original.size_bytes) }}
-          </template>
-          <template #layer_count-cell="{ row }">
-            {{ formatLayers(row.original.layer_count) }}
-          </template>
-        </UTable>
-        <p v-else-if="mirror.reachable" class="mt-2 text-[13px] text-muted">No cached images.</p>
+        <div v-if="mirror.repositories.length" class="mt-3 divide-y divide-default">
+          <div v-for="repo in mirror.repositories" :key="repo" class="py-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <UButton
+                color="neutral"
+                variant="ghost"
+                :icon="isExpanded(mirror.id, repo) ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'"
+                :loading="loadingRepo[detailKey(mirror.id, repo)]"
+                @click="toggleRepo(mirror.id, repo)"
+              >
+                <code>{{ repo }}</code>
+              </UButton>
+              <span v-if="isExpanded(mirror.id, repo)" class="text-[13px] text-muted">
+                {{ tagCountLabel(mirror.id, repo) }}
+              </span>
+            </div>
+
+            <div v-if="isExpanded(mirror.id, repo)" class="mt-2">
+              <UAlert
+                v-if="details[detailKey(mirror.id, repo)]?.error"
+                class="mb-2"
+                color="warning"
+                variant="soft"
+                :description="details[detailKey(mirror.id, repo)]!.error"
+              />
+              <UTable
+                v-if="(details[detailKey(mirror.id, repo)]?.tags.length ?? 0) > 0"
+                :data="tagRows(mirror.id, repo)"
+                :columns="tagColumns"
+              >
+                <template #select-cell="{ row }">
+                  <UCheckbox
+                    :model-value="isSelected(mirror.id, repo, row.original.tag)"
+                    @update:model-value="toggle(mirror.id, repo, row.original.tag)"
+                  />
+                </template>
+                <template #tag-cell="{ row }">
+                  <code>{{ row.original.tag }}</code>
+                </template>
+                <template #digest-cell="{ row }">
+                  <code>{{ row.original.digest }}</code>
+                </template>
+                <template #size_bytes-cell="{ row }">
+                  {{ formatBytes(row.original.size_bytes) }}
+                </template>
+                <template #layer_count-cell="{ row }">
+                  {{ formatLayers(row.original.layer_count) }}
+                </template>
+              </UTable>
+              <p v-else-if="!loadingRepo[detailKey(mirror.id, repo)]" class="text-[13px] text-muted">
+                No cached tags in this repository.
+              </p>
+            </div>
+          </div>
+        </div>
+        <p v-else-if="mirror.reachable" class="mt-2 text-[13px] text-muted">
+          No cached images{{ query ? ' matching this filter' : '' }}.
+        </p>
 
         <UAlert
           v-if="pruneResults[mirror.id]"
@@ -143,32 +188,39 @@
 </template>
 
 <script setup lang="ts">
-import { fetchImageCacheInfo, pruneAllImageCache, pruneImageCache } from '~/api/client'
+import { fetchImageCacheInfo, fetchImageCacheRepository, pruneAllImageCache, pruneImageCache } from '~/api/client'
 import type {
   ImageCacheInfo,
   ImageCacheMirrorInfo,
   ImageCachePruneAllResult,
   ImageCachePruneRef,
   ImageCachePruneResult,
+  ImageCacheRepositoryDetail,
 } from '~/api/types'
 
 const info = ref<ImageCacheInfo | null>(null)
 const loading = ref(true)
 const error = ref<string | null>(null)
+const query = ref('')
 const selected = ref<Record<string, boolean>>({})
 const busy = ref<Record<string, boolean>>({})
 const pruneResults = ref<Record<string, ImageCachePruneResult>>({})
 const pruneAllResults = ref<Record<string, ImageCachePruneAllResult['mirrors'][number]>>({})
 const pruneErrors = ref<Record<string, string>>({})
 
+// Lazily loaded per-repository details, keyed by mirror + repository. Only
+// expanded repositories are fetched, so the page never walks every tag.
+const details = ref<Record<string, ImageCacheRepositoryDetail>>({})
+const loadingRepo = ref<Record<string, boolean>>({})
+
 const confirmOpen = ref(false)
 const confirmTitle = ref('')
 const confirmMessage = ref('')
 let confirmAction: (() => void) | null = null
+let queryTimer: ReturnType<typeof setTimeout> | null = null
 
 const tagColumns = [
   { id: 'select', header: '' },
-  { id: 'repository', accessorKey: 'repository', header: 'Repository' },
   { id: 'tag', accessorKey: 'tag', header: 'Tag' },
   { id: 'digest', accessorKey: 'digest', header: 'Digest' },
   { id: 'size_bytes', accessorKey: 'size_bytes', header: 'Size' },
@@ -176,39 +228,86 @@ const tagColumns = [
 ]
 
 interface TagRow {
-  repository: string
   tag: string
   digest: string
   size_bytes: number
   layer_count: number
 }
 
-function mirrorRows(mirror: ImageCacheMirrorInfo): TagRow[] {
-  const rows: TagRow[] = []
-  for (const repo of mirror.repositories) {
-    for (const tag of repo.tags) {
-      rows.push({
-        repository: repo.repository,
-        tag: tag.tag,
-        digest: tag.digest,
-        size_bytes: tag.size_bytes,
-        layer_count: tag.layer_count,
-      })
-    }
-  }
-  return rows
+function detailKey(mirrorId: string, repo: string): string {
+  return `${mirrorId}\u0000${repo}`
+}
+
+function tagRows(mirrorId: string, repo: string): TagRow[] {
+  const detail = details.value[detailKey(mirrorId, repo)]
+  if (!detail) return []
+  return detail.tags.map((tag) => ({
+    tag: tag.tag,
+    digest: tag.digest,
+    size_bytes: tag.size_bytes,
+    layer_count: tag.layer_count,
+  }))
+}
+
+function tagCountLabel(mirrorId: string, repo: string): string {
+  const detail = details.value[detailKey(mirrorId, repo)]
+  if (!detail) return ''
+  return `${detail.tags.length} tag(s)`
+}
+
+function isExpanded(mirrorId: string, repo: string): boolean {
+  return Boolean(details.value[detailKey(mirrorId, repo)])
 }
 
 onMounted(load)
 
+watch(query, () => {
+  if (queryTimer) clearTimeout(queryTimer)
+  queryTimer = setTimeout(() => load(), 300)
+})
+
 async function load(): Promise<void> {
   try {
-    info.value = await fetchImageCacheInfo()
+    info.value = await fetchImageCacheInfo(query.value.trim() || undefined)
     error.value = null
+    // Repository names may have changed (prune/filter): drop stale details.
+    const live = new Set<string>()
+    for (const mirror of info.value.mirrors) {
+      for (const repo of mirror.repositories) live.add(detailKey(mirror.id, repo))
+    }
+    const next: Record<string, ImageCacheRepositoryDetail> = {}
+    for (const [key, detail] of Object.entries(details.value)) {
+      if (live.has(key)) next[key] = detail
+    }
+    details.value = next
   } catch (e) {
     error.value = errorMessage(e, 'Failed to load image cache')
   } finally {
     loading.value = false
+  }
+}
+
+async function toggleRepo(mirrorId: string, repo: string): Promise<void> {
+  const key = detailKey(mirrorId, repo)
+  if (details.value[key]) {
+    const next = { ...details.value }
+    delete next[key]
+    details.value = next
+    return
+  }
+  await loadRepo(mirrorId, repo)
+}
+
+async function loadRepo(mirrorId: string, repo: string): Promise<void> {
+  const key = detailKey(mirrorId, repo)
+  loadingRepo.value = { ...loadingRepo.value, [key]: true }
+  try {
+    const detail = await fetchImageCacheRepository(mirrorId, repo)
+    details.value = { ...details.value, [key]: detail }
+  } catch (e) {
+    error.value = errorMessage(e, `Failed to load ${repo}`)
+  } finally {
+    loadingRepo.value = { ...loadingRepo.value, [key]: false }
   }
 }
 
@@ -224,23 +323,31 @@ function toggle(mirrorId: string, repo: string, tag: string): void {
   selected.value = { ...selected.value, [selKey(mirrorId, repo, tag)]: !isSelected(mirrorId, repo, tag) }
 }
 
+// Only loaded (expanded) repositories can contribute prune refs: the page never
+// holds tags it did not fetch.
 function selectedRefs(mirror: ImageCacheMirrorInfo): ImageCachePruneRef[] {
   const refs: ImageCachePruneRef[] = []
   for (const repo of mirror.repositories) {
-    for (const tag of repo.tags) {
-      if (isSelected(mirror.id, repo.repository, tag.tag)) {
-        refs.push({ repository: repo.repository, tag: tag.tag })
+    const detail = details.value[detailKey(mirror.id, repo)]
+    if (!detail) continue
+    for (const tag of detail.tags) {
+      if (isSelected(mirror.id, repo, tag.tag)) {
+        refs.push({ repository: repo, tag: tag.tag })
       }
     }
   }
   return refs
 }
 
+function selectedCount(mirrorId: string): number {
+  return Object.entries(selected.value).filter(([key, on]) => on && key.startsWith(`${mirrorId}\u0000`)).length
+}
+
 function askPruneSelected(mirror: ImageCacheMirrorInfo): void {
   const refs = selectedRefs(mirror)
   if (refs.length === 0) {
     confirmTitle.value = 'Prune selected'
-    confirmMessage.value = 'Select at least one image to prune.'
+    confirmMessage.value = 'Expand a repository and select at least one image to prune.'
     confirmAction = null
     confirmOpen.value = true
     return
@@ -290,12 +397,22 @@ async function run(mirrorId: string, action: () => Promise<unknown>): Promise<vo
   pruneErrors.value = { ...pruneErrors.value, [mirrorId]: '' }
   try {
     await action()
-    await load()
+    await refreshExpanded(mirrorId)
   } catch (e) {
     pruneErrors.value = { ...pruneErrors.value, [mirrorId]: errorMessage(e, 'Prune failed') }
   } finally {
     busy.value = { ...busy.value, [mirrorId]: false }
   }
+}
+
+// After a prune, re-list the catalog and re-resolve every repository the user
+// still has expanded so the tags table reflects the deletion.
+async function refreshExpanded(mirrorId: string): Promise<void> {
+  const expanded = Object.keys(details.value)
+    .filter((key) => key.startsWith(`${mirrorId}\u0000`))
+    .map((key) => key.slice(mirrorId.length + 1))
+  await load()
+  await Promise.all(expanded.map((repo) => loadRepo(mirrorId, repo)))
 }
 
 function pruneSummary(result: ImageCachePruneResult): string {

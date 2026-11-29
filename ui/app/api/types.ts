@@ -253,6 +253,7 @@ export interface FleetInfo {
   stsName: string
   org?: string
   org_slug?: string
+  org_display_name?: string
   replicas: number
   readyReplicas: number
   ordinals: FleetReplica[]
@@ -374,9 +375,13 @@ export interface ImageCacheTag {
   layer_count: number
 }
 
-export interface ImageCacheRepository {
+// ImageCacheRepositoryDetail is the lazy per-repository payload: tags and sizes
+// are only resolved when a repository is expanded in the UI.
+export interface ImageCacheRepositoryDetail {
+  mirror_id: string
   repository: string
   tags: ImageCacheTag[]
+  error?: string
 }
 
 export interface ImageCacheMirrorInfo {
@@ -385,7 +390,8 @@ export interface ImageCacheMirrorInfo {
   upstream: string
   backend: string
   reachable: boolean
-  repositories: ImageCacheRepository[]
+  repository_count: number
+  repositories: string[]
   error?: string
 }
 
@@ -579,6 +585,20 @@ export interface OrgRepoSettings {
 export interface GitHubAdminOrg {
   id: string
   name: string
+}
+
+// Deployment-global check-trigger defaults (forge.github.default_events) applied
+// to a repository when it is first enabled for Cloud Checks.
+export interface GitHubRepoDefaults {
+  run_checks_on_default_branch: boolean
+  run_checks_on_pull_request: boolean
+  run_checks_on_branch_push: boolean
+}
+
+// Org-level webhook bridge state (forge.github.webhook_bridge.url, ADR-062).
+export interface GitHubWebhookState {
+  bridge_url: string
+  secret_exists: boolean
 }
 
 export interface GitHubOAuthCompleteResult {

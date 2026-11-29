@@ -26,6 +26,7 @@ const items = computed(() => {
     { label: 'Groups', to: `${base}/groups` },
     { label: 'Projects', to: `${base}/projects` },
     { label: 'Members', to: `${base}/members` },
+    { label: 'Integrations', to: `${base}/integrations` },
   ]
 })
 
