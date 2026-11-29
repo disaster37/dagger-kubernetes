@@ -1182,7 +1182,9 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
   **Operational caveats:** the presigned URLs are signed for
   `cache.remote.s3_engine_endpoint`, which must equal the S3 host engines dial
   in-cluster (a mismatch makes engine PUT/GET fail even though the service
-  looks healthy); the cache key is the engine's telemetry-derived cache entry,
+  looks healthy) and their validity is `cache.remote.ttl` capped at the 7-day
+  SigV4 limit (MinIO rejects longer expiries); the cache key is the engine's
+  telemetry-derived cache entry,
   so the engine must export OTLP traces/logs to the supervisor; and the
   protocol is pinned to beta.28, so a future engine bump needs the beta-only
   gate re-verified against that tag's `engine/remotecache` and

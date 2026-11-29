@@ -274,7 +274,7 @@ cache:
     s3_engine_endpoint: ""                # endpoint used to sign presigned URLs handed to engine pods; MUST match the
                                           # S3 host engines dial in-cluster, otherwise engine PUT/GET fails while the service looks healthy.
     index_path: "/var/cache/dagger-kubernetes/remotecache.db"
-    ttl: "720h"
+    ttl: "720h"                           # cache entry retention. Presigned URL TTL is this value capped at 7d (SigV4 limit).
     max_bytes: 107374182400               # 100 GiB
     workers: 16                           # bounded concurrent export/upload work.
     pack_max_member_bytes: 4194304        # 4 MiB: largest blob packed into a dagger-pack.

@@ -162,8 +162,10 @@ already settled is idle, so it can be asked immediately.
   clients) welcomes, answers `lookedUp` with `notStored`, and never exports,
   uploads or merges.
 - Presigned URLs are signed for `cache.remote.s3_engine_endpoint` and never
-  against an engine-supplied host. Tokens and signed URLs are never logged;
-  logs carry digests and counts only.
+  against an engine-supplied host. Their expiry is `cache.remote.ttl` capped at
+  the 7-day SigV4 maximum (MinIO rejects longer expiries, which broke every
+  container upload once layers were actually selected). Tokens and signed URLs
+  are never logged; logs carry digests and counts only.
 
 ## Consequences
 

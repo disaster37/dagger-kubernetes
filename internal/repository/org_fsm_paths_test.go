@@ -579,6 +579,15 @@ func TestS3Constructors(t *testing.T) {
 	if err != nil || store.prefix != "prefix" || store.presignTTL != time.Hour {
 		t.Fatalf("store = %+v err=%v", store, err)
 	}
+	// A cache entry TTL longer than the SigV4 maximum must not produce
+	// presigned URLs the store rejects ("Expires cannot be greater than 7 days").
+	long, err := NewS3RemoteCacheStore("127.0.0.1:9000", "us-east-1", "key", "secret", false, "", "bucket", "", 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("long TTL store: %v", err)
+	}
+	if long.presignTTL != 7*24*time.Hour {
+		t.Fatalf("presign TTL = %v, want the 7-day SigV4 cap", long.presignTTL)
+	}
 	if _, err := NewS3RemoteCacheStore("127.0.0.1:9000", "us-east-1", "key", "secret", false, "other:9000", "bucket", "", time.Minute); err != nil {
 		t.Fatalf("engine endpoint store: %v", err)
 	}
