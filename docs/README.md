@@ -1178,7 +1178,12 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
   parts are still selected. Engine-image-shipped entries (e.g.
   `Query.container`, a dependency of the pre-warmed Go SDK bundle) are refused
   by the engine by design (`dagql.ErrFromImage`) and are never centralized; a
-  lookup for them still hits the metadata the service already holds.
+  lookup for them still hits the metadata the service already holds. A lookup
+  answered `merging` does not block the engine's call, so the first call after
+  an engine replacement can still execute before the merge commits (it then
+  commits and later calls hit); a bundle whose held rows are absent on a fresh
+  engine is refused as stale and needs an unmerged re-upload (not implemented
+  yet). Neither loses stored parts.
   **Operational caveats:** the presigned URLs are signed for
   `cache.remote.s3_engine_endpoint`, which must equal the S3 host engines dial
   in-cluster (a mismatch makes engine PUT/GET fail even though the service

@@ -232,6 +232,19 @@ D2 now selects those parts on every export. The remaining root-1 refusal is an
 upstream design property of OSS beta.28, not a limitation the platform can or
 should work around.
 
+**Residual (beta.28 protocol timing).** A `lookup` answered `merging` does not
+block the engine's call: it evaluates the call and receives the merge
+asynchronously (`engine/remotecache/lookup.go:44-99` only logs the answer). In a
+minimal single-shot CLI pipeline the merge can lose that race by ~100 ms, so
+the first `withExec` after an engine replacement still executes even though the
+merge then commits (`records=5 roots=4 committed=true stale=0`); a call
+evaluated later in the session hits the merged row. A bundle that carries held
+rows from the previous engine is refused as stale on a fresh one
+(`records=2 held=2 committed=false stale=2`); the protocol expects the service
+to answer that with an unmerged `upload` and re-ask the roots, which this
+service does not implement yet. Neither loses data: the parts are stored and
+merged; only the first post-replacement call's hit is timing-dependent.
+
 ## Alternatives considered
 
 - **Render `engine.toml` for mirrors only** — rejected: proven unread by the
