@@ -223,8 +223,40 @@ func (s *GitHubIntegrationService) GenerateOrgWebhookSecret(ctx context.Context,
 	if _, err := s.secrets.Put(ctx, domain.SecretScopeGitHubOrgWebhook, org.ID, domain.GitHubOrgWebhookSecretName, secret); err != nil {
 		return "", err
 	}
+	// A rotated secret must reach the live GitHub org hook, otherwise every
+	// delivery keeps the old signature and fails verification (fail-closed)
+	// until a later repository claim re-registers the hook. Re-registration is
+	// best-effort: the secret rotation has already committed, and the next claim
+	// will retry it, so a failure here must not fail the rotation itself.
+	s.reRegisterOrgHooks(ctx, org.ID)
 	s.logger.WithFields(logrus.Fields{"event": "github_org_webhook_secret_rotated", "org_id": org.ID, "actor_user_id": actorUserID}).Info("github org webhook secret rotated")
 	return secret, nil
+}
+
+// reRegisterOrgHooks pushes the current org-global webhook secret to every
+// organization account's live org-level hook. It is called after a secret
+// rotation so GitHub starts signing with the new secret; without it the hook
+// keeps the old secret and deliveries fail closed. Best-effort by design: any
+// per-account failure is logged, and the next repository claim re-registers.
+func (s *GitHubIntegrationService) reRegisterOrgHooks(ctx context.Context, orgID string) {
+	if s.accountSources == nil || s.cfg.WebhookBridgeURL == "" {
+		return
+	}
+	accts, err := s.accountSources.ListByOrg(ctx, orgID)
+	if err != nil {
+		s.logger.WithError(err).WithField("org_id", orgID).Warn("github org webhook re-registration skipped")
+		return
+	}
+	for _, acct := range accts {
+		if !s.orgWebhookBridgeEnabled(acct) {
+			continue
+		}
+		if err := s.callWithAccountToken(ctx, acct, func(token string) error {
+			return s.registerOrgWebhook(ctx, acct, token)
+		}); err != nil {
+			s.logger.WithError(err).WithField("org_id", orgID).WithField("account_id", acct.ID).Warn("github org webhook re-registration failed")
+		}
+	}
 }
 
 // orgWebhookBridgeEnabled reports whether ownerAcct's webhooks go through the
@@ -926,7 +958,7 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 	}
 	if bridge {
 		if err := s.registerOrgWebhook(ctx, acct, token); err != nil {
-			if strings.Contains(err.Error(), "status 401") {
+			if errors.Is(err, domain.ErrGitHubTokenRevoked) {
 				return fmt.Errorf("%w: github rejected the webhook credential; reconnect the account", domain.ErrGitHubTokenRevoked)
 			}
 			return fmt.Errorf("cannot register the organization webhook for %s (the GitHub credential needs the admin:org_hook scope): %w", owner, err)

@@ -1501,3 +1501,40 @@ func TestGitHubIntegrationBridgeOrgWebhook(t *testing.T) {
 		t.Fatalf("user-owned repo must not touch the org hook, calls = %d", env.gh.orgHookCalls)
 	}
 }
+
+// TestGitHubIntegrationRotateOrgSecretReRegistersHook proves that rotating the
+// org-global secret pushes the new value to the live org hook immediately,
+// instead of leaving the hook signed with the old secret (which would fail
+// every delivery closed) until a later claim.
+func TestGitHubIntegrationRotateOrgSecretReRegistersHook(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.WebhookBridgeURL = "https://bridge.example.com/hooks"
+	env.gh.repos = append(env.gh.repos,
+		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
+	)
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "acme", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/acme/api", SourceID: &acct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if env.gh.orgHookCalls != 1 {
+		t.Fatalf("org hook calls = %d, want 1 after claim", env.gh.orgHookCalls)
+	}
+	firstSecret := env.gh.orgHookSecret
+
+	rotated, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated == firstSecret {
+		t.Fatal("rotation must produce a new secret")
+	}
+	if env.gh.orgHookCalls != 2 || env.gh.orgHookSecret != rotated {
+		t.Fatalf("org hook after rotation: calls=%d secret=%q, want the rotated secret re-registered", env.gh.orgHookCalls, env.gh.orgHookSecret)
+	}
+}
