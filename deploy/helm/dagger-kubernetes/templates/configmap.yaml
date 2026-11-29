@@ -304,6 +304,12 @@ data:
         allowed_api_urls: {{ .Values.supervisor.config.forge.github.allowedApiUrls | toJson }}
         ca_cert_path: {{ .Values.supervisor.config.forge.github.caCertPath | quote }}
         http_timeout: {{ .Values.supervisor.config.forge.github.httpTimeout | quote }}
+        default_events:
+          default_branch: {{ .Values.supervisor.config.forge.github.defaultEvents.defaultBranch }}
+          pull_request: {{ .Values.supervisor.config.forge.github.defaultEvents.pullRequest }}
+          branch_push: {{ .Values.supervisor.config.forge.github.defaultEvents.branchPush }}
+        webhook_bridge:
+          url: {{ .Values.supervisor.config.forge.github.webhookBridge.url | quote }}
         oauth:
           enabled: {{ .Values.supervisor.config.forge.github.oauth.enabled }}
           client_id: {{ .Values.supervisor.config.forge.github.oauth.clientId | quote }}

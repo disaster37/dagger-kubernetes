@@ -998,11 +998,20 @@ endpoint list comes from the read-only, chart-rendered `image_cache.mirrors`
 config block (`{id, host, upstream, internal_addr, backend}`). See
 [ADR-034](design/ADR-034-admin-image-cache-management.md).
 
-- `GET /api/v1/image-cache` — lists each mirror's repositories/tags with digest,
-  size, and layer count. For multi-arch tags the size/layer count reflects a
-  representative platform (linux/amd64 when present); the digest is the
-  top-level index digest. Per-mirror failures are reported inline
-  (`reachable:false` + `error`), never as a failed request.
+- `GET /api/v1/image-cache` — lists each mirror's **repository names**
+  (`{repository_count, repositories}`) from a single catalog call, optionally
+  filtered with `?q=<substring>` (case-insensitive). The listing is deliberately
+  catalog-only: resolving tags and manifest sizes costs one registry call per
+  tag per repository, so it happens per repository on expand instead of turning
+  one page load into an O(repositories × tags) walk. Per-mirror failures are
+  reported inline (`reachable:false` + `error`), never as a failed request.
+- `GET /api/v1/image-cache/mirrors/:mirrorID/repositories/*repo` — resolves one
+  repository's tags with digest, size, and layer count (`*repo` is a wildcard
+  because OCI repository names are slash-separated, e.g. `library/alpine`). For
+  multi-arch tags the size/layer count reflects a representative platform
+  (linux/amd64 when present); the digest is the top-level index digest. A
+  registry 404 or a per-tag failure is carried in `error`, an unknown mirror is
+  a 404.
 - `POST /api/v1/image-cache/prune` — body
   `{mirror_id, refs: [{repository, tag?|digest?}]}`; prunes the selected
   manifests (a tag is resolved to its digest first; a missing manifest counts
@@ -1174,6 +1183,41 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
     webhooks/cloning/reporting statuses and appear in `sources`,
     `user.repositories`, and `org.repoSettings`; toggling them `on`/`off`
     lazily creates a linked `RepoSetting` without re-registering hooks.
+  - **Trigger defaults.** `forge.github.default_events.{default_branch,
+    pull_request, branch_push}` (all `true` by default) decide which webhook
+    events enable Cloud Checks when a repository is **first** materialized
+    without explicit flags. The UI reads them from
+    `GET /api/v1/github/defaults` so enabling a repository pre-selects exactly
+    what the supervisor will store; an explicit flag sent by a caller always
+    wins, and later updates never re-apply the defaults.
+- **GitHub webhook bridge (ADR-062).** Set
+  `forge.github.webhook_bridge.url` to a single org-level webhook bridge
+  (gohookbridge/ghroute-style) instead of one webhook per repository. When it is
+  set and the connected account is a GitHub **Organization**, enabling a
+  repository registers **one** org-level hook (`POST /orgs/{owner}/hooks`,
+  events `push`/`pull_request`/`release`) pointing at the bridge and stores no
+  per-repo webhook secret; user-owned accounts keep per-repository webhooks.
+  The org hook is left in place when a single repository is released, and
+  registration is idempotent (an existing hook with the same URL is replaced, so
+  a rotated secret reaches the live hook).
+  - **Org-global secret.** Stored once per organization as a sealed secret
+    (`github_org_webhook|<orgID>` / `webhook`) and shared by every repository of
+    that org. `GET /api/v1/orgs/:org/github/webhook` reports
+    `{bridge_url, secret_exists}` (never the value); `POST` on the same path
+    generates or rotates it and returns the plaintext **once** for the operator
+    to paste into the bridge. The UI surfaces this as the **Webhook bridge** card
+    on the GitHub integration page.
+  - **Bridge contract.** The bridge keeps the inbound body byte-identical and
+    forwards `X-Hub-Signature-256` and `X-GitHub-Event` to the supervisor's
+    per-repository endpoint `/v1/webhooks/github/<forgeID>`. It must **not**
+    re-sign per receiver: inbound verification falls back to the org-global
+    secret when a source has no per-repo secret (then to
+    `forge.webhook_secret`; all empty stays fail-closed). Routing (event →
+    repository) is the bridge's responsibility.
+  - **Credential scope.** Creating an org-level hook needs the GitHub credential
+    to carry `admin:org_hook`; add it to `forge.github.oauth.scopes` when the
+    bridge is enabled. Registration failure rolls the repository claim back with
+    a message naming the missing permission.
 - **OTLP read-back.** `GET /v1/{traces,logs,metrics}/:traceID` streams framed
   binary `application/vnd.dagger.otlp.stream` data for `dagger trace` and
   `dagger agent -r`.
@@ -1277,6 +1321,16 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
   Check IDs stay `<runID>/<name>` for ordinary names; an ID that would still
   be unsafe is base64url-encoded behind `ck1_` and decoded by the rerun
   resolvers.
+- **Checks vs Workflows (ADR-063).** The two run histories stay separate on
+  purpose. `/checks` lists `dagger check` runs created by forge webhooks with
+  per-repository trigger flags and a commit-centric payload (sha, ref, PR, fork,
+  checks with tests). `/workflows` lists `dagger workflow` runs dispatched after
+  checks succeed or manually, with approval gates, protected environments, and
+  jobs. Their lifecycles, triggers, payloads, and authorization models differ,
+  so merging them would flatten "waiting for approval" into "tests failed". The
+  UI explains the split with subtitles and cross-links: **Checks** links to
+  Workflows (post-check automation) and **Workflows** links back to Checks (CI
+  test runs).
 - **Workflows.** `.dagger/workflows/*.y{a,}ml` supports `call:` jobs,
   cross-repo `trigger:` jobs (`wait` + `timeout`), typed `workflow_dispatch`
   inputs, `robfig/cron` schedules, `on: artifact` listeners, artifacts, and
