@@ -308,6 +308,8 @@ type (
 		AccountSourceID         string           `json:"account_source_id,omitempty"`
 		TokenCiphertext         string           `json:"token_ciphertext"`
 		WebhookSecretCiphertext string           `json:"webhook_secret_ciphertext"`
+		WebhookID               string           `json:"webhook_id,omitempty"`
+		WebhookCallbackURL      string           `json:"webhook_callback_url,omitempty"`
 		AppID                   string           `json:"app_id,omitempty"`
 		InstallationID          string           `json:"installation_id,omitempty"`
 		PrivateKeyCiphertext    string           `json:"private_key_ciphertext"`
@@ -329,6 +331,12 @@ type (
 	cmdCheckRun struct {
 		Record       domain.CheckRunRecord `json:"record"`
 		RunTokenHash string                `json:"run_token_hash,omitempty"`
+		// TraceOnlyItem/TraceOnlyID turn this into a surgical merge: set only
+		// the named item's TraceID (when still empty) and leave every other
+		// field of the stored record untouched. Older nodes ignore these fields
+		// and perform a full-record Upsert of Record (the caller's snapshot).
+		TraceOnlyItem string `json:"trace_only_item,omitempty"`
+		TraceOnlyID   string `json:"trace_only_id,omitempty"`
 	}
 
 	cmdDeleteCheckRun struct {
@@ -549,6 +557,8 @@ func cmdForgeSourceFrom(s *domain.ForgeSource) *cmdForgeSource {
 		AccountSourceID:         s.AccountSourceID,
 		TokenCiphertext:         s.TokenCiphertext,
 		WebhookSecretCiphertext: s.WebhookSecretCiphertext,
+		WebhookID:               s.WebhookID,
+		WebhookCallbackURL:      s.WebhookCallbackURL,
 		AppID:                   s.AppID,
 		InstallationID:          s.InstallationID,
 		PrivateKeyCiphertext:    s.PrivateKeyCiphertext,
@@ -573,6 +583,8 @@ func (c *cmdForgeSource) toDomain() *domain.ForgeSource {
 		AccountSourceID:         c.AccountSourceID,
 		TokenCiphertext:         c.TokenCiphertext,
 		WebhookSecretCiphertext: c.WebhookSecretCiphertext,
+		WebhookID:               c.WebhookID,
+		WebhookCallbackURL:      c.WebhookCallbackURL,
 		AppID:                   c.AppID,
 		InstallationID:          c.InstallationID,
 		PrivateKeyCiphertext:    c.PrivateKeyCiphertext,
@@ -1127,6 +1139,9 @@ func (s *fsmState) applyEntityCommand(cmd *command) (interface{}, error, bool) {
 		}), true
 	case kindUpsertCheckRun:
 		return nil, applyPayload(cmd, "check run", func(p cmdCheckRun) error {
+			if p.TraceOnlyItem != "" {
+				return s.setCheckTraceID(p.Record.ID, p.TraceOnlyItem, p.TraceOnlyID)
+			}
 			return s.upsertCheckRun(p.toDomain())
 		}), true
 	case kindDeleteCheckRun:
@@ -1782,6 +1797,27 @@ func (s *fsmState) upsertCheckRun(rec *domain.CheckRunRecord) error {
 	cp.ContextFiles = copyBytesMap(rec.ContextFiles)
 	cp.ApprovedAt = copyTime(rec.ApprovedAt)
 	s.checkRuns[rec.ID] = &cp
+	return nil
+}
+
+// setCheckTraceID is the surgical, race-safe trace attribution: it sets only
+// the named item's TraceID (when still empty) on the already-stored record,
+// leaving status, states and every other field untouched. A concurrent
+// RecordComplete is therefore never reverted by a stale snapshot. It runs
+// under the apply write lock, so the in-place mutation is safe.
+func (s *fsmState) setCheckTraceID(runID, itemName, traceID string) error {
+	rec, ok := s.checkRuns[runID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	for i := range rec.Checks {
+		if domain.StripControl(rec.Checks[i].Name) == itemName {
+			if rec.Checks[i].TraceID == "" {
+				rec.Checks[i].TraceID = traceID
+			}
+			return nil
+		}
+	}
 	return nil
 }
 
@@ -3162,6 +3198,15 @@ func (s *fsmState) upsertTraceIngest(m *domain.TraceMeta) {
 	if m.CIRepo != "" {
 		existing.CIRepo = m.CIRepo
 	}
+	// Check identity is write-once in practice (one check invocation per
+	// trace), but follow the same new-non-empty-wins rule as the other ingest
+	// fields so a late batch can complete an earlier partial extraction.
+	if m.CheckName != "" {
+		existing.CheckName = m.CheckName
+	}
+	if m.ModuleCommit != "" {
+		existing.ModuleCommit = m.ModuleCommit
+	}
 	if m.DurationMS != 0 {
 		existing.DurationMS = m.DurationMS
 	}
@@ -3522,6 +3567,27 @@ func (f *FSM) listRunningTraces() []*domain.TraceMeta {
 		}
 		return ki.Before(kj)
 	})
+	return out
+}
+
+// listTracesByCheck returns deep copies of trace_meta rows for one org whose
+// check name matches exactly and whose module commit matches commitSHA (equal
+// or a >=7-char prefix). Read-only: safe on every node without a new command.
+func (f *FSM) listTracesByCheck(orgID, checkName, commitSHA string) []*domain.TraceMeta {
+	if orgID == "" || checkName == "" || commitSHA == "" {
+		return nil
+	}
+	f.state.mu.RLock()
+	defer f.state.mu.RUnlock()
+	var out []*domain.TraceMeta
+	for _, m := range f.state.traces {
+		if m.OrgID != orgID || m.CheckName != checkName || !domain.CommitMatchesSHA(m.ModuleCommit, commitSHA) {
+			continue
+		}
+		cp := *m
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].TraceID < out[j].TraceID })
 	return out
 }
 

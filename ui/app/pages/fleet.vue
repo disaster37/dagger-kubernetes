@@ -31,7 +31,7 @@
         <div class="flex items-center justify-between gap-3">
           <h3 class="font-semibold">
             {{ version.version }}
-            <UBadge v-if="version.org" color="neutral" variant="soft" size="sm" class="ml-1">{{ version.org_slug || version.org }}</UBadge>
+            <UBadge v-if="version.org" color="neutral" variant="soft" size="sm" class="ml-1">{{ version.org_display_name || version.org_slug || version.org }}</UBadge>
           </h3>
           <UButton
             v-if="auth.isAdmin"

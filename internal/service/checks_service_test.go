@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -378,7 +379,7 @@ func TestChecksServiceRejectsCrossOrgLoad(t *testing.T) {
 // newChecksServiceWithRecordingProvider builds a ChecksService whose provider
 // records the secret passed to VerifyWebhook. sourceSecret is sealed onto the
 // seeded source ("" stores an empty ciphertext).
-func newChecksServiceWithRecordingProvider(t *testing.T, fallbackSecret, sourceSecret string) (*ChecksService, *recordingForgeProvider, *repository.RaftStore) {
+func newChecksServiceWithRecordingProvider(t *testing.T, fallbackSecret, sourceSecret, orgSecret string) (*ChecksService, *recordingForgeProvider, *repository.RaftStore) {
 	t.Helper()
 	store, err := repository.NewInmemRaftStore("checks-fallback-test", testLogger(), 5*time.Second)
 	if err != nil {
@@ -405,6 +406,11 @@ func newChecksServiceWithRecordingProvider(t *testing.T, fallbackSecret, sourceS
 	checkRuns := repository.NewCheckRunRepo(store)
 	tokenCT, _ := secretSvc.SealRaw(domain.SecretScopeOrg, "acme", "forge-token")
 	secretCT, _ := secretSvc.SealRaw(domain.SecretScopeOrg, "acme", sourceSecret)
+	if orgSecret != "" {
+		if _, err := secretSvc.Put(ctx, domain.SecretScopeGitHubOrgWebhook, "acme", domain.GitHubOrgWebhookSecretName, orgSecret); err != nil {
+			t.Fatal(err)
+		}
+	}
 	src := &domain.ForgeSource{ID: "src-1", OrgID: "acme", Provider: domain.ForgeGitHub, Repo: "acme/repo", TokenCiphertext: tokenCT, WebhookSecretCiphertext: secretCT}
 	if err := sources.Upsert(ctx, src); err != nil {
 		t.Fatal(err)
@@ -420,16 +426,20 @@ func TestChecksServiceWebhookSecretFallback(t *testing.T) {
 		name          string
 		fallback      string
 		sourceSecret  string
+		orgSecret     string
 		wantSecret    string
 		wantVerifyErr bool
 	}{
 		{name: "fallback used when source secret empty", fallback: "fallback-secret", sourceSecret: "", wantSecret: "fallback-secret"},
 		{name: "source secret wins over fallback", fallback: "fallback-secret", sourceSecret: "source-secret", wantSecret: "source-secret"},
+		{name: "org secret used when source secret empty", fallback: "fallback-secret", orgSecret: "org-secret", wantSecret: "org-secret"},
+		{name: "source secret wins over org secret", fallback: "fallback-secret", sourceSecret: "source-secret", orgSecret: "org-secret", wantSecret: "source-secret"},
+		{name: "org secret wins over deployment fallback", fallback: "fallback-secret", orgSecret: "org-secret", wantSecret: "org-secret"},
 		{name: "both empty fails closed", fallback: "", sourceSecret: "", wantSecret: "", wantVerifyErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, provider, _ := newChecksServiceWithRecordingProvider(t, tc.fallback, tc.sourceSecret)
+			svc, provider, _ := newChecksServiceWithRecordingProvider(t, tc.fallback, tc.sourceSecret, tc.orgSecret)
 			provider.accept = !tc.wantVerifyErr
 			_, err := svc.HandleWebhook(context.Background(), domain.ForgeGitHub, "src-1", headers, body)
 			if tc.wantVerifyErr {
@@ -694,8 +704,22 @@ func (f *fakeCheckRunRepo) List(_ context.Context, filter *domain.CheckRunFilter
 	defer f.mu.Unlock()
 	var out []*domain.CheckRunRecord
 	for _, rec := range f.records {
-		if filter != nil && filter.Status != "" && rec.Status != filter.Status {
-			continue
+		if filter != nil {
+			if filter.OrgID != "" && rec.OrgID != filter.OrgID {
+				continue
+			}
+			if filter.ProjectID != "" && rec.ProjectID != filter.ProjectID {
+				continue
+			}
+			if filter.Status != "" && rec.Status != filter.Status {
+				continue
+			}
+			if filter.Repo != "" && rec.Repo != filter.Repo {
+				continue
+			}
+			if filter.SHA != "" && !strings.EqualFold(rec.SHA, filter.SHA) {
+				continue
+			}
 		}
 		cp := *rec
 		out = append(out, &cp)
@@ -707,6 +731,25 @@ func (f *fakeCheckRunRepo) Delete(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.records, id)
+	return nil
+}
+
+// SetCheckTraceID mirrors the Raft implementation's surgical merge semantics.
+func (f *fakeCheckRunRepo) SetCheckTraceID(_ context.Context, rec *domain.CheckRunRecord, itemName, traceID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	stored, ok := f.records[rec.ID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	for i := range stored.Checks {
+		if domain.StripControl(stored.Checks[i].Name) == itemName {
+			if stored.Checks[i].TraceID == "" {
+				stored.Checks[i].TraceID = traceID
+			}
+			return nil
+		}
+	}
 	return nil
 }
 
@@ -847,5 +890,115 @@ func TestRecordLoadDescriptors(t *testing.T) {
 	}
 	if len(legacy.Checks) != 1 || len(legacy.Artifacts) != 0 {
 		t.Fatalf("legacy load = %+v", legacy)
+	}
+}
+
+// TestChecksServiceHandleOrgWebhook covers the org-channel dispatch endpoint:
+// the URL org selects the secret and lookup namespace, signature precedes parse,
+// and unknown/ambiguous repos never dispatch.
+func TestChecksServiceHandleOrgWebhook(t *testing.T) {
+	validBody := `{"ref":"refs/heads/main","after":"abc123","repository":{"full_name":"acme/repo"}}`
+	cases := []struct {
+		name        string
+		orgID       string
+		body        string
+		orgSecret   string
+		accept      bool
+		extraSource bool
+		wantErr     error
+		wantRuns    int
+		calls       int
+	}{
+		{name: "valid known repo dispatches", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: true, wantRuns: 1, calls: 1},
+		{name: "bad signature rejected", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: false, wantErr: domain.ErrForbidden, calls: 1},
+		{name: "bad signature blocks parse", orgID: "acme", body: `{not-json`, orgSecret: "org-secret", accept: false, wantErr: domain.ErrForbidden, calls: 1},
+		{name: "unknown repo not found", orgID: "acme", body: `{"repository":{"full_name":"acme/other"}}`, orgSecret: "org-secret", accept: true, wantErr: domain.ErrNotFound, calls: 1},
+		{name: "org without secret rejected", orgID: "acme", body: validBody, accept: true, wantErr: domain.ErrForbidden},
+		{name: "unknown org rejected", orgID: "no-such-org", body: validBody, orgSecret: "org-secret", accept: true, wantErr: domain.ErrForbidden, calls: 1},
+		{name: "missing repository field", orgID: "acme", body: `{"zen":"hi"}`, orgSecret: "org-secret", accept: true, wantErr: domain.ErrValidation, calls: 1},
+		{name: "ambiguous repo not found", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: true, extraSource: true, wantErr: domain.ErrNotFound, calls: 1},
+		{name: "duplicate delivery dispatches once", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: true, wantRuns: 1, calls: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, provider, store := newChecksServiceWithRecordingProvider(t, "", "", tc.orgSecret)
+			provider.accept = tc.accept
+			ctx := context.Background()
+			if tc.extraSource {
+				tokenCT, _ := svc.secrets.SealRaw(domain.SecretScopeOrg, "acme", "forge-token")
+				extra := &domain.ForgeSource{
+					ID: "src-2", OrgID: "acme", Provider: domain.ForgeGitHub, Repo: "acme/repo",
+					TokenCiphertext: tokenCT,
+				}
+				if err := repository.NewForgeSourceRepo(store).Upsert(ctx, extra); err != nil {
+					t.Fatal(err)
+				}
+			}
+			provider.gotSecret = ""
+			calls := tc.calls
+			if calls == 0 {
+				calls = 1
+			}
+			var err error
+			for i := 0; i < calls; i++ {
+				_, err = svc.HandleOrgWebhook(ctx, domain.ForgeGitHub, tc.orgID, map[string]string{"X-GitHub-Event": "push"}, []byte(tc.body))
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			runner := svc.runner.(*fakeCheckRunner)
+			if len(runner.runs) != tc.wantRuns {
+				t.Fatalf("runs = %d, want %d", len(runner.runs), tc.wantRuns)
+			}
+			if tc.wantRuns > 0 {
+				records, _ := svc.List(ctx, &domain.CheckRunFilter{OrgID: "acme"})
+				if len(records) != 1 || records[0].SourceID != "src-1" {
+					t.Fatalf("records = %+v, want one run for src-1", records)
+				}
+			}
+			if tc.wantErr == nil && tc.orgSecret != "" && provider.gotSecret != tc.orgSecret {
+				t.Fatalf("verified with %q, want the org-global secret", provider.gotSecret)
+			}
+		})
+	}
+}
+
+// TestChecksServiceHandleOrgWebhookForeignOrgScoped proves the lookup namespace
+// is the URL org: a delivery whose signature verifies for org "other" but whose
+// repository.full_name names a repo claimed only by org "acme" yields 404 (no
+// cross-org dispatch), even though "other" has its own bridge secret and source.
+func TestChecksServiceHandleOrgWebhookForeignOrgScoped(t *testing.T) {
+	svc, provider, store := newChecksServiceWithRecordingProvider(t, "", "", "org-secret")
+	provider.accept = true
+	ctx := context.Background()
+
+	orgRepo := repository.NewOrgRepo(store)
+	if err := orgRepo.Create(ctx, &domain.Org{ID: "other", Name: "other", DisplayName: "Other"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.secrets.Put(ctx, domain.SecretScopeGitHubOrgWebhook, "other", domain.GitHubOrgWebhookSecretName, "other-secret"); err != nil {
+		t.Fatal(err)
+	}
+	tokenCT, _ := svc.secrets.SealRaw(domain.SecretScopeOrg, "other", "forge-token")
+	other := &domain.ForgeSource{ID: "src-other", OrgID: "other", Provider: domain.ForgeGitHub, Repo: "other/otherrepo", TokenCiphertext: tokenCT}
+	if err := repository.NewForgeSourceRepo(store).Upsert(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+
+	body := []byte(`{"ref":"refs/heads/main","after":"abc123","repository":{"full_name":"acme/repo"}}`)
+	_, err := svc.HandleOrgWebhook(ctx, domain.ForgeGitHub, "other", map[string]string{"X-GitHub-Event": "push"}, body)
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound (acme/repo must not match inside org other)", err)
+	}
+	if provider.gotSecret != "other-secret" {
+		t.Fatalf("verified with %q, want org other's secret", provider.gotSecret)
+	}
+	runner := svc.runner.(*fakeCheckRunner)
+	if len(runner.runs) != 0 {
+		t.Fatalf("runs = %d, want 0 (no cross-org dispatch)", len(runner.runs))
 	}
 }

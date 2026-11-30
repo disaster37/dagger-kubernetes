@@ -401,6 +401,10 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("forge.github.oauth.allowed_redirect_uris", []string{})
 	v.SetDefault("forge.github.oauth.refresh_enabled", true)
 	v.SetDefault("forge.github.oauth.refresh_skew", 5*time.Minute)
+	v.SetDefault("forge.github.default_events.default_branch", true)
+	v.SetDefault("forge.github.default_events.pull_request", true)
+	v.SetDefault("forge.github.default_events.branch_push", true)
+	v.SetDefault("forge.github.webhook_bridge.url", "")
 
 	v.AutomaticEnv()
 
@@ -1111,6 +1115,18 @@ func validateForgeConfig(cfg *domain.Config) error {
 	for _, raw := range g.AllowedAPIURLs {
 		if err := validateForgeAPIURL(raw); err != nil {
 			return fmt.Errorf("forge.github.allowed_api_urls: %w", err)
+		}
+	}
+	if b := g.WebhookBridge.URL; b != "" {
+		// The bridge URL is a template for the org's gohookbridge channel. Both
+		// the channel-charset/single-segment rules and the https policy are
+		// enforced at load time so a bad template never reaches the reconciler.
+		expanded, err := domain.ExpandWebhookBridgeURL(b, "org-0123456789abcdef", "acme")
+		if err != nil {
+			return fmt.Errorf("forge.github.webhook_bridge.url: %w", err)
+		}
+		if err := validateForgeAPIURL(expanded); err != nil {
+			return fmt.Errorf("forge.github.webhook_bridge.url: %w", err)
 		}
 	}
 	return validateForgeGitHubOAuth(&g.OAuth)

@@ -10,7 +10,7 @@
         <UBadge :color="statusColor(trace.status)" variant="soft">{{ trace.status }}</UBadge>
         <UBadge v-if="trace.version" color="neutral" variant="soft">{{ trace.version }}</UBadge>
         <UBadge color="primary" variant="soft" :title="trace.user_id ? `user_id: ${trace.user_id}` : ''">
-          {{ trace.username ? `@${trace.username}` : 'anonymous' }}
+          {{ actorLabel(trace) }}
         </UBadge>
         <span class="text-xl font-semibold">{{ formatDuration(liveTraceDuration()) }}</span>
       </div>
@@ -163,7 +163,7 @@ const detailColumns = [
   { id: 'value', accessorKey: 'value', header: '' },
 ]
 const detailRows = computed(() => [
-  { label: 'User', value: trace.value.username || 'anonymous', muted: !trace.value.username },
+  { label: 'User', value: actorLabel(trace.value), muted: !trace.value.username },
   { label: 'Status', value: trace.value.status, badge: trace.value.status },
   { label: 'Duration', value: formatDuration(liveTraceDuration()) },
   { label: 'Started', value: formatDate(trace.value.start_time) },
@@ -510,6 +510,15 @@ function formatDate(iso: string): string {
 // ciLabel maps the stored ci_provider value to a human-readable label. Local
 // (manual) runs store "" or "false"; a bare "true" is shown as "ci"; otherwise
 // the provider name is shown verbatim.
+// actorLabel prefers the linked user, then the CI provider (bucket 9: a
+// check/workflow run sets CI=true so it must never look "anonymous"), and only
+// falls back to anonymous for a genuinely manual local run.
+function actorLabel(detail: TraceDetail): string {
+  if (detail.username) return `@${detail.username}`
+  const ci = ciLabel(detail.ci_provider)
+  return ci !== 'manual' ? ci : 'anonymous'
+}
+
 function ciLabel(value?: string): string {
   if (!value || value === 'false') return 'manual'
   if (value === 'true') return 'ci'

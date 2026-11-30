@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -13,9 +14,11 @@ import (
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
 
-// handleImageCacheInfo lists the configured mirrors and their cached images
-// (GET /api/v1/image-cache, admin-only). Per-mirror failures are carried in the
-// response body (reachable:false + error) rather than failing the request.
+// handleImageCacheInfo lists the configured mirrors and their cached
+// repository names (GET /api/v1/image-cache, admin-only). The optional q query
+// filters repository names (case-insensitive substring). Per-mirror failures
+// are carried in the response body (reachable:false + error) rather than
+// failing the request.
 func (s *Server) handleImageCacheInfo(ctx context.Context, c *app.RequestContext) {
 	if s.imageCache == nil {
 		writeJSON(c, &domain.ImageCacheInfo{
@@ -24,12 +27,31 @@ func (s *Server) handleImageCacheInfo(ctx context.Context, c *app.RequestContext
 		})
 		return
 	}
-	info, err := s.imageCache.List(ctx)
+	info, err := s.imageCache.List(ctx, c.Query("q"))
 	if err != nil {
 		s.writeImageCacheError(c, err)
 		return
 	}
 	writeJSON(c, info)
+}
+
+// handleImageCacheRepository resolves one repository's tags and sizes on one
+// mirror (GET /api/v1/image-cache/mirrors/:mirrorID/repositories/*repo,
+// admin-only). The repository is a wildcard because OCI repository names are
+// slash-separated ("library/alpine"). This is the lazy-load half of the
+// listing: a registry 404 or a per-tag failure is carried in the body, only a
+// bad mirror id is an error.
+func (s *Server) handleImageCacheRepository(ctx context.Context, c *app.RequestContext) {
+	if s.imageCache == nil {
+		writeError(c, consts.StatusNotFound, "image cache mirror not found")
+		return
+	}
+	detail, err := s.imageCache.Repository(ctx, c.Param("mirrorID"), strings.TrimPrefix(c.Param("repo"), "/"))
+	if err != nil {
+		s.writeImageCacheError(c, err)
+		return
+	}
+	writeJSON(c, detail)
 }
 
 // handleImageCachePrune deletes the requested refs from one mirror

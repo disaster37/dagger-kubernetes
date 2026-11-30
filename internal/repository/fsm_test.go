@@ -1240,3 +1240,79 @@ func TestFSMCloudParityCommandsAndSnapshot(t *testing.T) {
 		t.Fatalf("post-restore number = %d, want 3", got.Number)
 	}
 }
+
+// TestFSMTraceIngestCheckIdentity proves the new TraceMeta check fields follow
+// the new-non-empty-wins merge rule: an empty ingest never wipes a recorded
+// identity, a later non-empty one replaces it.
+func TestFSMTraceIngestCheckIdentity(t *testing.T) {
+	f := newTestFSM(t)
+	now := time.Now().UTC()
+	applyCmd(t, f, kindUpsertTraceIngest, &domain.TraceMeta{
+		TraceID: "t", OrgID: "o1", CheckName: "lint", ModuleCommit: "abcdef0123456789", UpdatedAt: now,
+	})
+	applyCmd(t, f, kindUpsertTraceIngest, &domain.TraceMeta{
+		TraceID: "t", CheckName: "", ModuleCommit: "", UpdatedAt: now.Add(time.Minute),
+	})
+	m, err := f.readTrace("t")
+	if err != nil {
+		t.Fatalf("readTrace: %v", err)
+	}
+	if m.CheckName != "lint" || m.ModuleCommit != "abcdef0123456789" {
+		t.Fatalf("empty ingest wiped identity: %+v", m)
+	}
+	applyCmd(t, f, kindUpsertTraceIngest, &domain.TraceMeta{
+		TraceID: "t", CheckName: "vet", ModuleCommit: "fedcba9876543210", UpdatedAt: now.Add(2 * time.Minute),
+	})
+	m, _ = f.readTrace("t")
+	if m.CheckName != "vet" || m.ModuleCommit != "fedcba9876543210" {
+		t.Fatalf("new identity did not win: %+v", m)
+	}
+}
+
+// TestFSMListTracesByCheck proves the exact org + check name + commit
+// (equal/prefix) key, and that other orgs, names and commits are excluded.
+func TestFSMListTracesByCheck(t *testing.T) {
+	f := newTestFSM(t)
+	now := time.Now().UTC()
+	rows := []*domain.TraceMeta{
+		{TraceID: "t1", OrgID: "o1", CheckName: "lint", ModuleCommit: "0123456789abcdef", UpdatedAt: now},
+		{TraceID: "t2", OrgID: "o1", CheckName: "lint", ModuleCommit: "fedcba9876543210", UpdatedAt: now},
+		{TraceID: "t3", OrgID: "o2", CheckName: "lint", ModuleCommit: "0123456789abcdef", UpdatedAt: now},
+		{TraceID: "t4", OrgID: "o1", CheckName: "vet", ModuleCommit: "0123456789abcdef", UpdatedAt: now},
+		{TraceID: "t5", OrgID: "o1", CheckName: "lint", ModuleCommit: "", UpdatedAt: now},
+		{TraceID: "t6", OrgID: "o1", CheckName: "lint", ModuleCommit: "aaaabbbb", UpdatedAt: now},
+	}
+	for _, row := range rows {
+		applyCmd(t, f, kindUpsertTraceIngest, row)
+	}
+
+	tests := []struct {
+		name   string
+		orgID  string
+		check  string
+		commit string
+		want   []string
+	}{
+		{name: "exact full commit", orgID: "o1", check: "lint", commit: "0123456789abcdef", want: []string{"t1"}},
+		{name: "stored short commit prefix", orgID: "o1", check: "lint", commit: "aaaabbbbccccdddd", want: []string{"t6"}},
+		{name: "other org excluded", orgID: "o2", check: "lint", commit: "0123456789abcdef", want: []string{"t3"}},
+		{name: "other name excluded", orgID: "o1", check: "build", commit: "0123456789abcdef"},
+		{name: "other commit excluded", orgID: "o1", check: "lint", commit: "ffffffffffffffff"},
+		{name: "empty commit matches nothing", orgID: "o1", check: "lint", commit: ""},
+		{name: "empty org matches nothing", orgID: "", check: "lint", commit: "0123456789abcdef"},
+		{name: "empty name matches nothing", orgID: "o1", check: "", commit: "0123456789abcdef"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := f.listTracesByCheck(tc.orgID, tc.check, tc.commit)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %d rows, want %d (%+v)", len(got), len(tc.want), got)
+			}
+			for i := range tc.want {
+				if got[i].TraceID != tc.want[i] {
+					t.Fatalf("row[%d] = %q, want %q", i, got[i].TraceID, tc.want[i])
+				}
+			}
+		})
+	}
+}

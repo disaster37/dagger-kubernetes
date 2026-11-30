@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1018,6 +1019,70 @@ func TestLoadForgeGitHubDefaults(t *testing.T) {
 	}
 	if g.OAuth.Enabled {
 		t.Fatal("oauth.enabled default should be false")
+	}
+	wantDefaults := domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: true, BranchPush: true}
+	if g.DefaultEvents != wantDefaults {
+		t.Fatalf("default_events = %+v, want %+v", g.DefaultEvents, wantDefaults)
+	}
+	if g.WebhookBridge.URL != "" {
+		t.Fatalf("webhook_bridge.url default = %q, want empty (per-repo webhooks)", g.WebhookBridge.URL)
+	}
+}
+
+func TestLoadForgeGitHubTriggerDefaultsAndBridge(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.app.yaml")
+	content := []byte(`forge:
+  github:
+    default_events:
+      default_branch: false
+      pull_request: true
+      branch_push: false
+    webhook_bridge:
+      url: "https://bridge.example.com/{org_id}"
+`)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load = %v", err)
+	}
+	want := domain.RepoTriggerDefaults{DefaultBranch: false, PullRequest: true, BranchPush: false}
+	if cfg.Forge.GitHub.DefaultEvents != want {
+		t.Fatalf("default_events = %+v, want %+v", cfg.Forge.GitHub.DefaultEvents, want)
+	}
+	if cfg.Forge.GitHub.WebhookBridge.URL != "https://bridge.example.com/{org_id}" {
+		t.Fatalf("webhook_bridge.url = %q", cfg.Forge.GitHub.WebhookBridge.URL)
+	}
+}
+
+func TestLoadRejectsInvalidWebhookBridgeURL(t *testing.T) {
+	cases := []struct {
+		name string
+		url  string
+	}{
+		{name: "non-https", url: "ftp://bridge.example.com/{org_id}"},
+		{name: "http non-loopback", url: "http://bridge.example.com/{org_id}"},
+		{name: "unknown placeholder", url: "https://bridge.example.com/{repo}"},
+		{name: "multi segment", url: "https://bridge.example.com/a/b"},
+		{name: "bad charset", url: "https://bridge.example.com/acme.repo"},
+		{name: "query", url: "https://bridge.example.com/{org_id}?x=1"},
+		{name: "fragment", url: "https://bridge.example.com/{org_id}#frag"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.app.yaml")
+			content := []byte(fmt.Sprintf("forge:\n  github:\n    webhook_bridge:\n      url: %q\n", tc.url))
+			if err := os.WriteFile(path, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), "forge.github.webhook_bridge.url") {
+				t.Fatalf("err = %v, want a webhook_bridge.url validation error", err)
+			}
+		})
 	}
 }
 

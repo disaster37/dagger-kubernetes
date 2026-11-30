@@ -271,7 +271,16 @@ func run(c *cli.Context) error {
 		repository.NewGiteaForge(cfg.Forge.GiteaAPIURL),
 	}
 	forgeSvc := service.NewForgeService(forgeSourceRepo, secretSvc, forgeProviders, cfg.Server.PublicURL, logger).
-		WithGitHubSync(githubAccountRepo, repoSettingRepo)
+		WithGitHubSync(githubAccountRepo, repoSettingRepo).
+		WithDefaultGitHubEvents(cfg.Forge.GitHub.DefaultEvents).
+		WithWebhookBridge(cfg.Forge.GitHub.WebhookBridge.URL).
+		WithOrgNameResolver(func(ctx context.Context, orgID string) (string, error) {
+			org, err := orgsSvc.Get(ctx, orgID)
+			if err != nil {
+				return "", err
+			}
+			return org.Name, nil
+		})
 	githubClient, err := repository.NewGitHubClient(repository.GitHubClientConfig{
 		ClientID:       cfg.Forge.GitHub.OAuth.ClientID,
 		ClientSecret:   cfg.Forge.GitHub.OAuth.ClientSecret,
@@ -298,12 +307,14 @@ func run(c *cli.Context) error {
 		AllowedRedirectURIs: cfg.Forge.GitHub.OAuth.AllowedRedirectURIs,
 		RefreshEnabled:      cfg.Forge.GitHub.OAuth.RefreshEnabled,
 		RefreshSkew:         cfg.Forge.GitHub.OAuth.RefreshSkew,
+		DefaultEvents:       cfg.Forge.GitHub.DefaultEvents,
+		WebhookBridgeURL:    cfg.Forge.GitHub.WebhookBridge.URL,
 	}, service.GitHubIntegrationDeps{
 		Connections: githubConnRepo, AccountSources: githubAccountRepo, RepoSettings: repoSettingRepo,
 		ForgeSources: forgeSourceRepo, OAuthStates: githubOAuthStateRepo,
 		DeviceSessions: service.NewMemoryGitHubDeviceSessionStore(), Users: userRepo,
-		Orgs: orgsSvc, Projects: projectsSvc, Sealer: secretSvc, GitHub: githubClient,
-		ForgeProvider: githubForge, Logger: logger, IsLeader: raftStore.IsLeader, Metrics: metrics,
+		Orgs: orgsSvc, Projects: projectsSvc, Sealer: secretSvc, Secrets: secretSvc, GitHub: githubClient,
+		ForgeProvider: githubForge, OrgHookCleaner: githubClient, Logger: logger, IsLeader: raftStore.IsLeader, Metrics: metrics,
 	})
 	var checkRunner domain.CheckJobRunner
 	if cfg.Checks.Enabled && clientset != nil {
@@ -580,7 +591,8 @@ func run(c *cli.Context) error {
 	checksSvc := service.NewChecksService(forgeSourceRepo, secretSvc, projectsSvc, orgsSvc, checkRunner, checkRunRepo, workflowSvc, forgeProviders, cfg.Server.PublicURL, cfg.Forge.WebhookSecret, logger).
 		WithEnabled(cfg.Checks.Enabled).
 		WithSilent(cfg.Checks.Silent).
-		WithRepoSettings(repoSettingRepo)
+		WithRepoSettings(repoSettingRepo).
+		WithTraceMeta(traceMetaRepo)
 	cloudGraphQL.WithForgeSources(forgeSourceRepo).WithProjects(projectRepo).WithPublicURL(cfg.Server.PublicURL).
 		WithGitHubConnections(githubConnRepo).
 		WithGitHubAccountSources(githubAccountRepo).
@@ -751,6 +763,7 @@ func run(c *cli.Context) error {
 	if cfg.Checks.Enabled {
 		go checksSvc.StartReconciler(ctx, raftStore.IsLeader)
 	}
+	go githubIntegrationSvc.StartWebhookReconciler(ctx)
 	if remoteCacheSvc != nil {
 		go remoteCacheSvc.Start(ctx, raftStore.IsLeader)
 	}

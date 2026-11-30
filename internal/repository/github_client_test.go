@@ -490,3 +490,55 @@ func TestScrubGitHubBodyRedactsRefreshTokens(t *testing.T) {
 		t.Fatalf("scrubbed body = %s", got)
 	}
 }
+
+// TestGitHubDeleteOrgHooksByURL removes only org hooks whose config URL matches
+// the withdrawn org-level bridge channel.
+func TestGitHubDeleteOrgHooksByURL(t *testing.T) {
+	var deleted []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/orgs/acme/hooks":
+			if r.Header.Get("Authorization") != "Bearer tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `[{"id":7,"config":{"url":"https://other.example.com/hooks"}},{"id":9,"config":{"url":"https://bridge.example.com/org-1"}}]`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/orgs/acme/hooks/9":
+			deleted = append(deleted, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestGitHubClient(t, srv.URL)
+
+	if err := c.DeleteOrgHooksByURL(context.Background(), srv.URL, "tok", "acme", "https://bridge.example.com/org-1"); err != nil {
+		t.Fatalf("DeleteOrgHooksByURL: %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != "/orgs/acme/hooks/9" {
+		t.Fatalf("deleted = %v, want only the matching org hook", deleted)
+	}
+	// No match is a no-op.
+	if err := c.DeleteOrgHooksByURL(context.Background(), srv.URL, "tok", "acme", "https://bridge.example.com/absent"); err != nil {
+		t.Fatalf("DeleteOrgHooksByURL no-match: %v", err)
+	}
+}
+
+func TestGitHubDeleteOrgHooksByURLErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestGitHubClient(t, srv.URL)
+
+	if err := c.DeleteOrgHooksByURL(context.Background(), srv.URL, "bad", "acme", "https://bridge.example.com/org-1"); !errors.Is(err, domain.ErrGitHubTokenRevoked) {
+		t.Fatalf("401 err = %v, want ErrGitHubTokenRevoked", err)
+	}
+	// Path segments are validated before being interpolated into the URL.
+	if err := c.DeleteOrgHooksByURL(context.Background(), srv.URL, "tok", "1/../../secrets", "https://bridge.example.com/org-1"); err == nil {
+		t.Fatal("malformed owner must be rejected")
+	}
+}

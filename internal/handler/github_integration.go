@@ -374,3 +374,73 @@ func githubRepoFromPath(c *app.RequestContext) string {
 	repo := c.Param("repo")
 	return strings.Trim(fmt.Sprintf("%s/%s", owner, repo), "/")
 }
+
+type githubDefaultsResponse struct {
+	RunChecksOnDefaultBranch bool `json:"run_checks_on_default_branch"`
+	RunChecksOnPullRequest   bool `json:"run_checks_on_pull_request"`
+	RunChecksOnBranchPush    bool `json:"run_checks_on_branch_push"`
+}
+
+type githubWebhookStateResponse struct {
+	BridgeURL       string   `json:"bridge_url"`       // "" = disabled
+	SecretExists    bool     `json:"secret_exists"`    // true when an org secret is stored
+	ChannelTemplate string   `json:"channel_template"` // verbatim template ("" = disabled)
+	ResolvedChannel string   `json:"resolved_channel"` // this org's channel ("" when disabled/invalid)
+	Placeholders    []string `json:"placeholders"`     // allowed template placeholders
+}
+
+// handleGitHubDefaults returns the deployment-global check-trigger defaults so
+// the UI pre-selects exactly what a newly enabled repository will get.
+func (s *Server) handleGitHubDefaults(ctx context.Context, c *app.RequestContext) {
+	if _, ok := s.requireGitHubHuman(ctx, c); !ok {
+		return
+	}
+	defaults := s.githubIntegration.DefaultEvents()
+	writeJSON(c, githubDefaultsResponse{
+		RunChecksOnDefaultBranch: defaults.DefaultBranch,
+		RunChecksOnPullRequest:   defaults.PullRequest,
+		RunChecksOnBranchPush:    defaults.BranchPush,
+	})
+}
+
+// handleGitHubOrgWebhookGet reports the org-level webhook bridge state
+// (GET /api/v1/orgs/:org/github/webhook).
+func (s *Server) handleGitHubOrgWebhookGet(ctx context.Context, c *app.RequestContext) {
+	org, _, ok := s.requireOrgAdminResolved(ctx, c)
+	if !ok {
+		return
+	}
+	exists, err := s.githubIntegration.OrgWebhookSecret(ctx, org.ID)
+	if err != nil {
+		s.writeServiceError(c, err)
+		return
+	}
+	template := s.githubIntegration.WebhookBridgeURL()
+	resolved := ""
+	if template != "" {
+		resolved, _ = domain.ExpandWebhookBridgeURL(template, org.ID, org.Name)
+	}
+	writeJSON(c, githubWebhookStateResponse{
+		BridgeURL:       template,
+		SecretExists:    exists,
+		ChannelTemplate: template,
+		ResolvedChannel: resolved,
+		Placeholders:    []string{"{org_id}", "{org}"},
+	})
+}
+
+// handleGitHubOrgWebhookGenerate creates or rotates the org-global webhook
+// secret and returns the plaintext once for the operator to paste into the
+// bridge (POST /api/v1/orgs/:org/github/webhook).
+func (s *Server) handleGitHubOrgWebhookGenerate(ctx context.Context, c *app.RequestContext) {
+	org, id, ok := s.requireOrgAdminResolved(ctx, c)
+	if !ok {
+		return
+	}
+	secret, err := s.githubIntegration.GenerateOrgWebhookSecret(ctx, id.UserID, id.IsAdmin(), org)
+	if err != nil {
+		s.writeServiceError(c, err)
+		return
+	}
+	writeJSON(c, map[string]string{"secret": secret})
+}

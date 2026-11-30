@@ -34,6 +34,10 @@ var (
 	// the stored credential is intact and the request should be retried, never
 	// reconnected.
 	ErrGitHubRefreshUnavailable = errors.New("github token refresh is temporarily unavailable")
+	// ErrGitHubOrgWebhookSecretMissing means bridge mode is enabled but the
+	// org-global webhook secret has not been generated yet. Claiming a
+	// repository fails closed instead of silently registering an unsigned hook.
+	ErrGitHubOrgWebhookSecretMissing = errors.New("github org webhook secret is not configured")
 )
 
 // GitHubConnectionStatus represents the health of a stored GitHub token.
@@ -291,6 +295,10 @@ type SourceRepositoryItem struct {
 	Selected         bool    `json:"selected"`
 	Eligible         bool    `json:"eligible"`
 	ClaimedByOrgName *string `json:"claimed_by_org_name,omitempty"`
+	// WebhookURL is the exact callback dagger registers for a claimed
+	// repository (bridge channel URL or the per-repo direct endpoint). Empty
+	// for repositories this org has not claimed.
+	WebhookURL string `json:"webhook_url,omitempty"`
 }
 
 // GitHubConnectionRepository persists user-scoped GitHub connections.
@@ -365,6 +373,13 @@ type GitHubAPIClient interface {
 	ListUserOrgs(ctx context.Context, apiBaseURL, token string) ([]GitHubOwner, error)
 	ListAccessibleRepos(ctx context.Context, apiBaseURL, token string) ([]GitHubRemoteRepo, error)
 	GetRepository(ctx context.Context, apiBaseURL, token, owner, repo string) (*GitHubRemoteRepo, error)
+}
+
+// GitHubOrgHookCleaner removes leftover org-level webhooks from the withdrawn
+// ADR-062 model. It is a narrow, optional capability so the bridge reconciler
+// can clean up without depending on the full GitHubAPIClient.
+type GitHubOrgHookCleaner interface {
+	DeleteOrgHooksByURL(ctx context.Context, apiBaseURL, token, owner, callbackURL string) error
 }
 
 // GitHubCloudIntegrator bridges CloudGraphQL (in repository) to GitHubIntegrationService

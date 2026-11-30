@@ -582,6 +582,24 @@ forge:
     ca_cert_path: ""
     # Per-request outbound HTTP timeout (must be > 0 and <= 2m).
     http_timeout: "15s"
+    # Trigger defaults applied when a repository is FIRST enabled for Cloud
+    # Checks without explicit flags (the UI pre-selects the same values).
+    # Later updates only change the flags the caller sends.
+    default_events:
+      default_branch: true
+      pull_request: true
+      branch_push: true
+    # Optional GitHub org-channel webhook bridge (ADR-062, superseded).
+    # webhook_bridge.url is a TEMPLATE for the org's gohookbridge channel. Only
+    # {org_id} (recommended, e.g. https://bridge.example.com/{org_id}) and {org}
+    # (the org slug) are valid; the expanded URL's last path segment must be a
+    # single [a-zA-Z0-9_-]{1,64} channel (gohookbridge accepts /{channel} only).
+    # In bridge mode every per-repo hook of the org points at this channel with
+    # the org-global secret; the bridge client forwards each channel to
+    # https://<dagger>/v1/webhooks/github/org/<org>. Empty = disabled (per-repo
+    # webhooks direct to the supervisor).
+    webhook_bridge:
+      url: ""
     # GitHub OAuth App used ONLY to link GitHub repository credentials. It is
     # independent of auth.oauth: internal-auth-only and OIDC deployments can
     # enable it, and it never changes how users log in.

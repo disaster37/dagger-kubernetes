@@ -1,6 +1,15 @@
 <template>
   <div>
-    <h1 class="mb-6 text-2xl font-semibold">Cloud Checks</h1>
+    <div class="mb-6 flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <h1 class="text-2xl font-semibold">Cloud Checks</h1>
+        <p class="mt-1 max-w-[760px] text-[13px] text-muted">
+          CI test runs triggered by pushes, pull requests, and releases. Post-check automation
+          (approval gates, protected environments, jobs) lives under Workflows.
+        </p>
+      </div>
+      <UButton to="/workflows" variant="soft" icon="i-lucide-workflow">Workflows (post-check automation)</UButton>
+    </div>
     <UAlert v-if="error" color="error" variant="soft" :description="error" class="mb-4" />
     <UCard>
       <div class="mb-4 flex flex-wrap items-end gap-3">
@@ -48,6 +57,16 @@
                         {{ check.name }}
                       </NuxtLink>
                       <UBadge :color="checkColor(check.state)" variant="soft" size="xs">{{ check.state }}</UBadge>
+                      <UButton
+                        size="xs"
+                        variant="ghost"
+                        icon="i-lucide-scroll-text"
+                        :to="check.trace_id ? `/pipelines/${check.trace_id}` : undefined"
+                        :disabled="!check.trace_id"
+                        aria-label="Open check logs"
+                      >
+                        Logs
+                      </UButton>
                       <UButton
                         v-if="check.tests && check.tests.length"
                         size="xs"

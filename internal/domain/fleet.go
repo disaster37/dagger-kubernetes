@@ -20,13 +20,14 @@ type Replica struct {
 }
 
 type FleetInfo struct {
-	Version       string    `json:"version"`
-	STSName       string    `json:"stsName"`
-	Org           string    `json:"org,omitempty"`      // org.ID
-	OrgSlug       string    `json:"org_slug,omitempty"` // org.Name (display)
-	Replicas      int       `json:"replicas"`
-	ReadyReplicas int       `json:"readyReplicas"`
-	Ordinals      []Replica `json:"ordinals"`
+	Version        string    `json:"version"`
+	STSName        string    `json:"stsName"`
+	Org            string    `json:"org,omitempty"`              // org.ID
+	OrgSlug        string    `json:"org_slug,omitempty"`         // org.Name (slug)
+	OrgDisplayName string    `json:"org_display_name,omitempty"` // org.DisplayName (presentation)
+	Replicas       int       `json:"replicas"`
+	ReadyReplicas  int       `json:"readyReplicas"`
+	Ordinals       []Replica `json:"ordinals"`
 }
 
 type AcquireResult struct {

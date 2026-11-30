@@ -702,6 +702,27 @@ type ForgeGitHubConfig struct {
 	CACertPath     string                 `mapstructure:"ca_cert_path"`
 	HTTPTimeout    time.Duration          `mapstructure:"http_timeout"`
 	OAuth          ForgeGitHubOAuthConfig `mapstructure:"oauth"`
+	// DefaultEvents are the trigger defaults applied when a repo is newly
+	// enabled for Cloud Checks without explicit flags (materialization path).
+	DefaultEvents RepoTriggerDefaults `mapstructure:"default_events"`
+	// WebhookBridge configures the optional org-channel webhook bridge
+	// (ADR-062): per-repo hooks point at one org channel.
+	WebhookBridge ForgeWebhookBridgeConfig `mapstructure:"webhook_bridge"`
+}
+
+// RepoTriggerDefaults is the deployment-global default for which webhook
+// events enable Cloud Checks on a freshly-claimed repository.
+type RepoTriggerDefaults struct {
+	DefaultBranch bool `mapstructure:"default_branch"`
+	PullRequest   bool `mapstructure:"pull_request"`
+	BranchPush    bool `mapstructure:"branch_push"`
+}
+
+// ForgeWebhookBridgeConfig template-expands per-org gohookbridge channel URLs.
+// Only {org_id} and {org} are valid placeholders; the expanded path must be one
+// [a-zA-Z0-9_-]{1,64} channel segment.
+type ForgeWebhookBridgeConfig struct {
+	URL string `mapstructure:"url"` // "" = disabled (per-repo webhooks)
 }
 
 // ForgeGitHubOAuthConfig configures the GitHub OAuth app used to link GitHub

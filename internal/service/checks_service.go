@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -41,6 +42,7 @@ type ChecksService struct {
 	orgs          *OrgService
 	runner        domain.CheckJobRunner
 	checkRuns     domain.CheckRunRepository
+	traceMeta     domain.TraceMetaRepository
 	repoSettings  domain.RepoSettingRepository
 	workflows     *WorkflowService
 	providers     map[domain.ForgeKind]domain.ForgeProvider
@@ -95,6 +97,13 @@ func (s *ChecksService) WithRepoSettings(repoSettings domain.RepoSettingReposito
 	return s
 }
 
+// WithTraceMeta enables server-side check-trace correlation (OTLP ingest) and
+// the completion backfill. Without it both paths are inert.
+func (s *ChecksService) WithTraceMeta(tm domain.TraceMetaRepository) *ChecksService {
+	s.traceMeta = tm
+	return s
+}
+
 // Enabled reports whether Cloud Checks dispatch is enabled.
 func (s *ChecksService) Enabled() bool { return s.enabled.Load() }
 
@@ -120,8 +129,15 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 	if err != nil {
 		return nil, fmt.Errorf("open webhook secret: %w", err)
 	}
-	// A non-empty per-source secret always wins; the configured fallback only
-	// covers sources stored without one. Both empty stays fail-closed.
+	// A non-empty per-source secret always wins; then the org-global bridge
+	// secret (ADR-062: bridge-mode sources store no per-source secret), then
+	// the configured deployment fallback. All empty stays fail-closed.
+	if secret == "" {
+		secret, err = s.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, src.OrgID, domain.GitHubOrgWebhookSecretName)
+		if err != nil && !errors.Is(err, domain.ErrNotFound) {
+			return nil, err
+		}
+	}
 	if secret == "" {
 		secret = s.webhookSecret
 	}
@@ -208,6 +224,72 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 		return &WebhookResult{Event: ev, RawEvent: rawEvent}, err
 	}
 	return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
+}
+
+// orgWebhookRepository is the minimal payload needed to resolve a bridge
+// delivery to a per-repo source. It is decoded ONLY after the HMAC verifies.
+type orgWebhookRepository struct {
+	Repository *struct {
+		FullName string `json:"full_name"`
+	} `json:"repository"`
+}
+
+// HandleOrgWebhook verifies an org-channel bridge delivery and dispatches it
+// through the existing per-source path. The :org from the URL is authoritative:
+// it selects the verification secret and the repo lookup namespace, and
+// repository.full_name is trusted only after the org-global HMAC verifies and
+// only to pick a source INSIDE that org. No store read or side effect happens
+// before verification.
+func (s *ChecksService) HandleOrgWebhook(ctx context.Context, provider domain.ForgeKind, orgID string, headers map[string]string, body []byte) (*WebhookResult, error) {
+	p, ok := s.providers[provider]
+	if !ok {
+		return nil, fmt.Errorf("%w: unsupported forge %q", domain.ErrValidation, provider)
+	}
+	if s.secrets == nil {
+		return nil, fmt.Errorf("%w: secret storage is not configured", domain.ErrValidation)
+	}
+	secret, err := s.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, orgID, domain.GitHubOrgWebhookSecretName)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			// An org with no bridge secret cannot be authenticated. Return 401
+			// (not 404) so an unauthenticated caller cannot distinguish "org
+			// exists with a secret" from "org has no secret" (or "org does not
+			// exist"): a bad signature and a missing secret must be
+			// indistinguishable. 404 is reserved for a *verified* delivery whose
+			// repository is not claimed here. (CWE-204)
+			return nil, fmt.Errorf("%w: invalid webhook signature", domain.ErrForbidden)
+		}
+		return nil, err
+	}
+	if secret == "" || !p.VerifyWebhook(nil, secret, headers, body) {
+		return nil, fmt.Errorf("%w: invalid webhook signature", domain.ErrForbidden)
+	}
+	var payload orgWebhookRepository
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("%w: invalid webhook payload", domain.ErrValidation)
+	}
+	if payload.Repository == nil || strings.TrimSpace(payload.Repository.FullName) == "" {
+		return nil, fmt.Errorf("%w: webhook payload has no repository.full_name", domain.ErrValidation)
+	}
+	sources, err := s.sources.ListByOrg(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	var match *domain.ForgeSource
+	for _, src := range sources {
+		if src.Provider != provider || !sameRepo(src.Repo, payload.Repository.FullName) {
+			continue
+		}
+		if match != nil {
+			// Never guess between two sources that claim the same owner/name.
+			return nil, fmt.Errorf("%w: repository matches more than one source in this organization", domain.ErrNotFound)
+		}
+		match = src
+	}
+	if match == nil {
+		return nil, fmt.Errorf("%w: repository is not claimed in this organization", domain.ErrNotFound)
+	}
+	return s.HandleWebhook(ctx, provider, match.ID, headers, body)
 }
 
 // failDispatch transitions a run to "failed" after a dispatch error so it is
@@ -330,6 +412,242 @@ func (s *ChecksService) RecordLoad(ctx context.Context, callerOrgID, runID strin
 	return record, nil
 }
 
+// checkCandidate is one (record, item) pair a trace's check identity matched.
+type checkCandidate struct {
+	record   *domain.CheckRunRecord
+	itemName string
+}
+
+// AttributeCheckTrace best-effort correlates one ingested check trace with the
+// check item it belongs to and stores the trace ID server-side. The trace ID is
+// the OTLP trace's own hex id; checkName/moduleCommit are client-influenced
+// lookup keys only. Any failure leaves the item's TraceID empty (never guessed).
+func (s *ChecksService) AttributeCheckTrace(ctx context.Context, orgID, traceID, checkName, moduleCommit string) {
+	if s.checkRuns == nil || s.traceMeta == nil {
+		return
+	}
+	checkName = domain.StripControl(strings.TrimSpace(checkName))
+	if checkName == "" || !domain.ValidTraceIDKey(traceID) {
+		return
+	}
+	checkName = clampIngestField(checkName)
+	moduleCommit = clampIngestField(domain.StripControl(strings.TrimSpace(moduleCommit)))
+
+	if err := s.persistCheckTraceIdentity(ctx, orgID, traceID, checkName, moduleCommit); err != nil {
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"org_id":   orgID,
+			"trace_id": traceID,
+		}).Warn("persist check trace identity failed")
+	}
+
+	cand, ok := s.findCheckForTrace(ctx, orgID, checkName, moduleCommit)
+	if !ok {
+		return
+	}
+	// Re-read before writing: skip the write entirely when the item already
+	// carries a trace ID, so a live check's repeated batches don't churn Raft.
+	record, err := s.checkRuns.Get(ctx, cand.record.ID)
+	if err != nil {
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"org_id":       orgID,
+			"check_run_id": cand.record.ID,
+		}).Warn("reload check run for trace attribution failed")
+		return
+	}
+	idx := checkItemIndex(record, cand.itemName)
+	if idx < 0 || record.Checks[idx].TraceID != "" {
+		return
+	}
+	// Apply the trace id to the in-memory snapshot (for older-node full-replace
+	// compatibility) and request a surgical merge: only the named item's
+	// TraceID is written and only when still empty, so a concurrent
+	// RecordComplete can never be reverted by this stale snapshot.
+	record.Checks[idx].TraceID = traceID
+	if err := s.checkRuns.SetCheckTraceID(ctx, record, cand.itemName, traceID); err != nil {
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"org_id":       orgID,
+			"check_run_id": record.ID,
+			"trace_id":     traceID,
+		}).Warn("persist check trace id failed")
+	}
+}
+
+// persistCheckTraceIdentity stores the check name/commit a trace reports so a
+// later batch can complete correlation. The write is skipped when the stored
+// row already carries the same identity, bounding Raft churn from the many
+// batches a live check emits.
+func (s *ChecksService) persistCheckTraceIdentity(ctx context.Context, orgID, traceID, checkName, moduleCommit string) error {
+	existing, err := s.traceMeta.Get(ctx, traceID)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return err
+	}
+	if err == nil {
+		nameChanged := checkName != "" && existing.CheckName != checkName
+		commitChanged := moduleCommit != "" && existing.ModuleCommit != moduleCommit
+		if !nameChanged && !commitChanged {
+			return nil
+		}
+	}
+	return s.traceMeta.UpsertIngest(ctx, &domain.TraceMeta{
+		TraceID:      traceID,
+		OrgID:        orgID,
+		CheckName:    checkName,
+		ModuleCommit: moduleCommit,
+		UpdatedAt:    time.Now().UTC(),
+	})
+}
+
+// findCheckForTrace resolves the unique (record, item) a trace belongs to.
+// Ordering is deliberate: a SHA-based match is precise; the runtime fallback
+// (A1) is narrow and used only when the trace reports no commit at all.
+func (s *ChecksService) findCheckForTrace(ctx context.Context, orgID, checkName, moduleCommit string) (checkCandidate, bool) {
+	if moduleCommit != "" {
+		// A present commit is authoritative. An unmatched commit must never
+		// degrade to runtime matching: that could link a foreign or incorrect
+		// commit to a running check.
+		records, err := s.checkRuns.List(ctx, &domain.CheckRunFilter{OrgID: orgID, SHA: moduleCommit})
+		if err != nil {
+			s.logger.WithError(err).Warn("list check runs by sha failed")
+			return checkCandidate{}, false
+		}
+		cands := resolveCheckCandidates(records, checkName, moduleCommit, false)
+		if len(cands) == 1 {
+			return cands[0], true
+		}
+		if len(cands) > 1 {
+			return checkCandidate{}, false
+		}
+		// No exact match: try the short-commit prefix fallback below.
+		if len(moduleCommit) < 7 {
+			return checkCandidate{}, false
+		}
+		records, err = s.checkRuns.List(ctx, &domain.CheckRunFilter{OrgID: orgID})
+		if err != nil {
+			s.logger.WithError(err).Warn("list check runs for prefix match failed")
+			return checkCandidate{}, false
+		}
+		if cands := resolveCheckCandidates(records, checkName, moduleCommit, false); len(cands) == 1 {
+			return cands[0], true
+		}
+		return checkCandidate{}, false
+	}
+
+	// A1 degradation path: the trace carries no commit attribute. Only check
+	// runs currently in flight are eligible, and exactly one must match.
+	records, err := s.checkRuns.List(ctx, &domain.CheckRunFilter{OrgID: orgID, Status: "running"})
+	if err != nil {
+		s.logger.WithError(err).Warn("list running check runs failed")
+		return checkCandidate{}, false
+	}
+	cands := resolveCheckCandidates(records, checkName, "", true)
+	if len(cands) != 1 {
+		return checkCandidate{}, false
+	}
+	return cands[0], true
+}
+
+// resolveCheckCandidates applies the exact-name rule first and only falls back
+// to the module-qualified suffix when no exact name matched. The returned set is
+// never narrowed to one: callers enforce the exactly-one rule.
+func resolveCheckCandidates(records []*domain.CheckRunRecord, checkName, commitSHA string, runningOnly bool) []checkCandidate {
+	if cands := collectCheckCandidates(records, checkName, commitSHA, runningOnly, false); len(cands) > 0 {
+		return cands
+	}
+	return collectCheckCandidates(records, checkName, commitSHA, runningOnly, true)
+}
+
+func collectCheckCandidates(records []*domain.CheckRunRecord, checkName, commitSHA string, runningOnly, suffix bool) []checkCandidate {
+	var out []checkCandidate
+	for _, rec := range records {
+		if rec == nil || (runningOnly && rec.Status != "running") {
+			continue
+		}
+		if commitSHA != "" && !domain.CommitMatchesSHA(commitSHA, rec.SHA) {
+			continue
+		}
+		for i := range rec.Checks {
+			if checkItemNameMatches(rec.Checks[i].Name, checkName, suffix) {
+				out = append(out, checkCandidate{record: rec, itemName: domain.StripControl(rec.Checks[i].Name)})
+			}
+		}
+	}
+	return out
+}
+
+// checkItemNameMatches compares a stored check name with the OTLP check name.
+// Exact names win; the suffix pass accepts a module-qualified spelling
+// ("build:lint" vs "lint") in either direction.
+func checkItemNameMatches(itemName, checkName string, suffix bool) bool {
+	itemName = domain.StripControl(itemName)
+	if !suffix {
+		return itemName == checkName
+	}
+	if itemName == "" {
+		return false
+	}
+	return checkNameSuffix(itemName) == checkName || checkNameSuffix(checkName) == itemName
+}
+
+func checkNameSuffix(name string) string {
+	if i := strings.LastIndexByte(name, ':'); i >= 0 && i < len(name)-1 {
+		return name[i+1:]
+	}
+	return ""
+}
+
+// checkItemIndex returns the index of the item with the given sanitized name.
+func checkItemIndex(record *domain.CheckRunRecord, itemName string) int {
+	for i := range record.Checks {
+		if domain.StripControl(record.Checks[i].Name) == itemName {
+			return i
+		}
+	}
+	return -1
+}
+
+// resolveCheckTraceIDs backfills still-empty trace IDs from traces already
+// ingested under the exact (org, check name, commit) key. Exactly one candidate
+// trace is required; zero or several leave the item unanswered.
+func (s *ChecksService) resolveCheckTraceIDs(ctx context.Context, record *domain.CheckRunRecord) {
+	if s.traceMeta == nil {
+		return
+	}
+	var orgRecords []*domain.CheckRunRecord
+	for i := range record.Checks {
+		if record.Checks[i].TraceID != "" {
+			continue
+		}
+		name := domain.StripControl(record.Checks[i].Name)
+		if name == "" {
+			continue
+		}
+		traces, err := s.traceMeta.ListByCheck(ctx, record.OrgID, name, record.SHA)
+		if err != nil {
+			s.logger.WithError(err).Warn("list traces for check backfill failed")
+			continue
+		}
+		if len(traces) != 1 || !domain.ValidTraceIDKey(traces[0].TraceID) {
+			continue
+		}
+		// A short module.commit is a prefix of many full SHAs. The ingest path
+		// already rejects a commit that collides across records; the backfill
+		// must not resurrect such an ambiguous match, or one check's trace
+		// would link to a different run. Re-run the cross-record uniqueness
+		// rule against the whole org before trusting the single stored row.
+		if orgRecords == nil {
+			orgRecords, err = s.checkRuns.List(ctx, &domain.CheckRunFilter{OrgID: record.OrgID})
+			if err != nil {
+				s.logger.WithError(err).Warn("list check runs for backfill uniqueness failed")
+				continue
+			}
+		}
+		if cands := collectCheckCandidates(orgRecords, name, traces[0].ModuleCommit, false, false); len(cands) != 1 || cands[0].record.ID != record.ID {
+			continue
+		}
+		record.Checks[i].TraceID = traces[0].TraceID
+	}
+}
+
 // sanitizeCheckFilters normalizes CLI-derived typed-artifact filters: header
 // names and cell values come from `dagger check -l`, whose styled cells can
 // carry ANSI escapes.
@@ -380,6 +698,16 @@ func (s *ChecksService) RecordComplete(ctx context.Context, callerOrgID, runID s
 		return nil, fmt.Errorf("%w: check run belongs to another org", domain.ErrForbidden)
 	}
 	now := time.Now().UTC()
+	// Server-resolved trace IDs must survive the runner-payload overwrite. The
+	// runner payload is client-supplied, so its own TraceID is never trusted:
+	// only IDs already stored server-side are re-applied by sanitized name.
+	existingTraceIDs := make(map[string]string, len(record.Checks))
+	for _, item := range record.Checks {
+		name := domain.StripControl(item.Name)
+		if name != "" && domain.ValidTraceIDKey(item.TraceID) {
+			existingTraceIDs[name] = item.TraceID
+		}
+	}
 	record.Checks = make([]domain.CheckItem, 0, len(in.Checks))
 	for _, item := range in.Checks {
 		// Names reach the GraphQL ID scalar; summary/description is displayed.
@@ -389,9 +717,11 @@ func (s *ChecksService) RecordComplete(ctx context.Context, callerOrgID, runID s
 		if item.Name == "" {
 			continue
 		}
+		item.TraceID = existingTraceIDs[item.Name]
 		item.Filters = sanitizeCheckFilters(item.Filters)
 		record.Checks = append(record.Checks, item)
 	}
+	s.resolveCheckTraceIDs(ctx, record)
 	record.Error = domain.StripANSI(in.Error)
 	record.Status = "success"
 	for _, item := range record.Checks {

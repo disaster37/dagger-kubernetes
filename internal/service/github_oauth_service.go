@@ -55,6 +55,12 @@ type GitHubIntegrationConfig struct {
 	RefreshEnabled bool
 	// RefreshSkew is how long before expiry a token is proactively rotated.
 	RefreshSkew time.Duration
+	// DefaultEvents is the deployment-global trigger default applied when a
+	// repository is newly materialized for Cloud Checks (ADR-063).
+	DefaultEvents domain.RepoTriggerDefaults
+	// WebhookBridgeURL is the org-channel bridge template with {org_id}/{org}
+	// placeholders ("" = disabled, per-repo webhooks direct to the supervisor).
+	WebhookBridgeURL string
 }
 
 // GitHubIntegrationDeps bundles the service's collaborators.
@@ -69,8 +75,12 @@ type GitHubIntegrationDeps struct {
 	Orgs           *OrgService
 	Projects       *ProjectService
 	Sealer         domain.TokenSealer
+	Secrets        *SecretService
 	GitHub         domain.GitHubAPIClient
 	ForgeProvider  domain.ForgeProvider
+	// OrgHookCleaner is optional; it removes leftover org-level hooks from the
+	// withdrawn ADR-062 model. nil disables the one-shot cleanup.
+	OrgHookCleaner domain.GitHubOrgHookCleaner
 	Logger         *logrus.Logger
 	// IsLeader reports whether this pod is the Raft leader. Only the leader may
 	// rotate a token, because only the leader can persist the rotation. nil is
@@ -118,8 +128,10 @@ type GitHubIntegrationService struct {
 	users          domain.UserRepository
 	orgs           *OrgService
 	sealer         domain.TokenSealer
+	secrets        *SecretService
 	github         domain.GitHubAPIClient
 	forgeProvider  domain.ForgeProvider
+	orgHookCleaner domain.GitHubOrgHookCleaner
 	logger         *logrus.Logger
 	leaderFn       func() bool
 	metrics        *observ.Metrics
@@ -155,8 +167,10 @@ func NewGitHubIntegrationService(cfg GitHubIntegrationConfig, deps GitHubIntegra
 		users:          deps.Users,
 		orgs:           deps.Orgs,
 		sealer:         deps.Sealer,
+		secrets:        deps.Secrets,
 		github:         deps.GitHub,
 		forgeProvider:  deps.ForgeProvider,
+		orgHookCleaner: deps.OrgHookCleaner,
 		logger:         deps.Logger,
 		leaderFn:       deps.IsLeader,
 		metrics:        deps.Metrics,
@@ -172,6 +186,346 @@ func (s *GitHubIntegrationService) OAuthEnabled() bool { return s.cfg.OAuthEnabl
 // URL), so it is independent of the redirect flow's OAuthEnabled gate.
 func (s *GitHubIntegrationService) DeviceFlowEnabled() bool {
 	return s.cfg.ClientID != "" && s.cfg.DeviceFlowEnabled
+}
+
+// DefaultEvents returns the deployment-global trigger defaults for a freshly
+// materialized repository.
+func (s *GitHubIntegrationService) DefaultEvents() domain.RepoTriggerDefaults {
+	return s.cfg.DefaultEvents
+}
+
+// WebhookBridgeURL returns the configured org-channel bridge template
+// ("" = per-repo webhooks direct to the supervisor).
+func (s *GitHubIntegrationService) WebhookBridgeURL() string { return s.cfg.WebhookBridgeURL }
+
+// OrgWebhookSecret reports whether the org-global GitHub webhook secret is
+// stored. The plaintext is never returned here.
+func (s *GitHubIntegrationService) OrgWebhookSecret(ctx context.Context, orgID string) (bool, error) {
+	if s.secrets == nil {
+		return false, nil
+	}
+	_, err := s.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, orgID, domain.GitHubOrgWebhookSecretName)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// GenerateOrgWebhookSecret creates or rotates the org-global GitHub webhook
+// secret and returns the plaintext exactly once, for the operator to paste into
+// the bridge. The stored copy is sealed.
+func (s *GitHubIntegrationService) GenerateOrgWebhookSecret(ctx context.Context, actorUserID string, actorIsGlobalAdmin bool, org *domain.Org) (string, error) {
+	if !s.isOrgAdmin(ctx, org.ID, actorUserID, actorIsGlobalAdmin) {
+		return "", fmt.Errorf("%w: organization administrator role required", domain.ErrForbidden)
+	}
+	if s.secrets == nil {
+		return "", fmt.Errorf("%w: secret storage is not configured", domain.ErrValidation)
+	}
+	secret := randomHex(32)
+	if _, err := s.secrets.Put(ctx, domain.SecretScopeGitHubOrgWebhook, org.ID, domain.GitHubOrgWebhookSecretName, secret); err != nil {
+		return "", err
+	}
+	// A rotated secret must reach every live per-repo bridge hook, otherwise
+	// every delivery keeps the old signature and fails verification
+	// (fail-closed) until a later repository claim re-registers it. This is
+	// best-effort: the secret rotation has already committed, and the
+	// reconciler will retry, so a failure here must not fail the rotation.
+	s.reRegisterBridgeRepoHooks(ctx, org.ID)
+	s.logger.WithFields(logrus.Fields{"event": "github_org_webhook_secret_rotated", "org_id": org.ID, "actor_user_id": actorUserID}).Info("github org webhook secret rotated")
+	return secret, nil
+}
+
+// reRegisterBridgeRepoHooks pushes the current org-global bridge secret to
+// every bridge-backed per-repo hook of the org after a secret rotation. Without
+// it GitHub keeps signing with the old secret and deliveries fail closed until
+// the next repository claim. Best-effort by design: per-source failures are
+// logged, but every source is always attempted — there is no batch bound and no
+// leader gate (a rotation may be served by a follower, and the reconciler does
+// not re-register on a secret-only change).
+func (s *GitHubIntegrationService) reRegisterBridgeRepoHooks(ctx context.Context, orgID string) {
+	if !s.webhookBridgeEnabled() || s.forgeSources == nil || s.forgeProvider == nil {
+		return
+	}
+	org, err := s.orgs.Get(ctx, orgID)
+	if err != nil {
+		s.logger.WithError(err).WithField("org_id", orgID).Warn("github bridge hook re-registration skipped")
+		return
+	}
+	secret, err := s.orgWebhookSecret(ctx, orgID)
+	if err != nil {
+		s.logger.WithError(err).WithField("org_id", orgID).Warn("github bridge hook re-registration skipped")
+		return
+	}
+	sources, err := s.forgeSources.ListByOrg(ctx, orgID)
+	if err != nil {
+		s.logger.WithError(err).WithField("org_id", orgID).Warn("github bridge hook re-registration skipped")
+		return
+	}
+	// Re-register EVERY bridge-backed source. There is no batch bound and no
+	// leader gate here: rotation must reach every repo's hook synchronously, and
+	// the reconciler cannot detect a secret-only change (it only re-registers on
+	// a callback/id drift), so a skipped or partially-applied rotation would
+	// leave hooks signed with the old secret indefinitely (fail-closed outage).
+	for _, src := range sources {
+		if src.Provider != domain.ForgeGitHub {
+			continue
+		}
+		if err := s.reregisterSourceHook(ctx, org, src, secret); err != nil {
+			s.logger.WithError(err).WithField("org_id", orgID).WithField("source_id", src.ID).Warn("github bridge hook re-registration failed")
+		}
+	}
+}
+
+// webhookBridgeEnabled reports whether the operator configured a bridge
+// template. Bridge mode applies to every GitHub source regardless of owner type.
+func (s *GitHubIntegrationService) webhookBridgeEnabled() bool {
+	return s.cfg.WebhookBridgeURL != ""
+}
+
+// directWebhookURL is the per-repo endpoint a source uses when no bridge is
+// configured.
+func (s *GitHubIntegrationService) directWebhookURL(forgeID string) string {
+	return fmt.Sprintf("%s/v1/webhooks/github/%s", strings.TrimRight(s.cfg.PublicURL, "/"), forgeID)
+}
+
+// desiredWebhookURL resolves the exact callback dagger should register for a
+// source: the org's bridge channel in bridge mode, the direct endpoint otherwise.
+func (s *GitHubIntegrationService) desiredWebhookURL(org *domain.Org, forgeID string) (string, error) {
+	if !s.webhookBridgeEnabled() {
+		return s.directWebhookURL(forgeID), nil
+	}
+	return domain.ExpandWebhookBridgeURL(s.cfg.WebhookBridgeURL, org.ID, org.Name)
+}
+
+// orgWebhookSecret reveals the org-global bridge secret. A missing secret is
+// reported as ErrGitHubOrgWebhookSecretMissing so callers fail closed instead of
+// registering an unsigned hook or auto-generating one the UI never revealed.
+func (s *GitHubIntegrationService) orgWebhookSecret(ctx context.Context, orgID string) (string, error) {
+	if s.secrets == nil {
+		return "", fmt.Errorf("%w: secret storage is not configured", domain.ErrValidation)
+	}
+	secret, err := s.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, orgID, domain.GitHubOrgWebhookSecretName)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return "", domain.ErrGitHubOrgWebhookSecretMissing
+		}
+		return "", err
+	}
+	return secret, nil
+}
+
+const (
+	// webhookReconcileInterval bounds how long a drifted source stays on a stale
+	// callback. It is also the migration cadence for old-model sources.
+	webhookReconcileInterval = 2 * time.Minute
+	// maxWebhookReconcileBatch bounds one pass so a large org cannot stall the
+	// leader for minutes; the next tick continues where the batch stopped.
+	maxWebhookReconcileBatch = 100
+)
+
+// StartWebhookReconciler converges every GitHub source to its desired webhook
+// callback on the leader: per-repo channel hooks in bridge mode, direct
+// endpoints otherwise. It covers bridge enable/disable, a changed bridge
+// template, old-model sources with no hook id, and one-time backfill of hook
+// ids. A converged source is never re-registered, so steady state has no churn.
+func (s *GitHubIntegrationService) StartWebhookReconciler(ctx context.Context) {
+	s.cleanupLegacyOrgHooks(ctx)
+	ticker := time.NewTicker(webhookReconcileInterval)
+	defer ticker.Stop()
+	s.reconcileWebhooks(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.reconcileWebhooks(ctx)
+		}
+	}
+}
+
+// reconcileWebhooks performs one bounded, best-effort pass. Per-source failures
+// are logged and never abort the pass.
+func (s *GitHubIntegrationService) reconcileWebhooks(ctx context.Context) {
+	if !s.isLeader() || s.orgs == nil || s.forgeSources == nil || s.forgeProvider == nil {
+		return
+	}
+	orgs, err := s.orgs.List(ctx)
+	if err != nil {
+		s.logger.WithError(err).Warn("github webhook reconciler list orgs failed")
+		return
+	}
+	processed := 0
+	for _, org := range orgs {
+		if processed >= maxWebhookReconcileBatch {
+			return
+		}
+		sources, err := s.forgeSources.ListByOrg(ctx, org.ID)
+		if err != nil {
+			s.logger.WithError(err).WithField("org_id", org.ID).Warn("github webhook reconciler list sources failed")
+			continue
+		}
+		githubSources := make([]*domain.ForgeSource, 0, len(sources))
+		for _, src := range sources {
+			if src.Provider == domain.ForgeGitHub {
+				githubSources = append(githubSources, src)
+			}
+		}
+		if len(githubSources) == 0 {
+			continue
+		}
+		bridge := s.webhookBridgeEnabled()
+		secret := ""
+		if bridge {
+			secret, err = s.orgWebhookSecret(ctx, org.ID)
+			if err != nil {
+				// Fail closed: never register a bridge hook without the org
+				// secret. Existing hooks keep working until the operator
+				// generates it.
+				s.logger.WithError(err).WithField("org_id", org.ID).Warn("github webhook reconciler skipped org without a bridge secret")
+				continue
+			}
+		}
+		for _, src := range githubSources {
+			if processed >= maxWebhookReconcileBatch {
+				return
+			}
+			desired, derr := s.desiredWebhookURL(org, src.ID)
+			if derr != nil {
+				s.logger.WithError(derr).WithField("source_id", src.ID).Warn("github webhook reconciler could not resolve callback")
+				continue
+			}
+			if !webhookSourceDrifted(src, desired, bridge) {
+				continue
+			}
+			processed++
+			if err := s.reregisterSourceHook(ctx, org, src, secret); err != nil {
+				s.logger.WithError(err).WithField("org_id", org.ID).WithField("source_id", src.ID).Warn("github webhook reconciler re-registration failed")
+			}
+		}
+	}
+}
+
+// webhookSourceDrifted reports whether a source's persisted hook identity no
+// longer matches the desired callback, needs a first registration, or carries
+// the wrong secret shape for the current mode.
+func webhookSourceDrifted(src *domain.ForgeSource, desired string, bridge bool) bool {
+	if src.WebhookID == "" || src.WebhookCallbackURL != desired {
+		return true
+	}
+	if bridge {
+		return src.WebhookSecretCiphertext != ""
+	}
+	return src.WebhookSecretCiphertext == ""
+}
+
+// reregisterSourceHook (re)installs one source's hook at the desired callback,
+// deleting the previously stored hook first. bridgeSecret is the org-global
+// secret in bridge mode ("" in direct mode, where a per-repo secret is used).
+func (s *GitHubIntegrationService) reregisterSourceHook(ctx context.Context, org *domain.Org, src *domain.ForgeSource, bridgeSecret string) error {
+	callback, err := s.desiredWebhookURL(org, src.ID)
+	if err != nil {
+		return err
+	}
+	bridge := s.webhookBridgeEnabled()
+	secret := bridgeSecret
+	if !bridge {
+		secret, err = s.sealer.OpenRaw(domain.SecretScopeOrg, src.OrgID, src.WebhookSecretCiphertext)
+		if err != nil {
+			return fmt.Errorf("open webhook secret: %w", err)
+		}
+		if secret == "" {
+			secret = randomHex(32)
+			ct, serr := s.sealer.SealRaw(domain.SecretScopeOrg, src.OrgID, secret)
+			if serr != nil {
+				return serr
+			}
+			src.WebhookSecretCiphertext = ct
+		}
+	}
+	register := func(token string) error {
+		// Delete the old hook by id when it is known; a bridge channel URL is
+		// shared by every repo of the org, so suffix matching is never safe there.
+		if src.WebhookID != "" {
+			if derr := s.forgeProvider.DeleteWebhook(ctx, src, token, src.WebhookID); derr != nil {
+				s.logger.WithError(derr).WithField("source_id", src.ID).Warn("github webhook reconciler pre-clean failed")
+			}
+		} else if !bridge {
+			if derr := s.forgeProvider.DeleteWebhook(ctx, src, token, ""); derr != nil {
+				s.logger.WithError(derr).WithField("source_id", src.ID).Warn("github webhook reconciler pre-clean failed")
+			}
+		}
+		id, rerr := s.forgeProvider.RegisterWebhook(ctx, src, token, callback, secret)
+		if rerr != nil {
+			return rerr
+		}
+		src.WebhookID = id
+		src.WebhookCallbackURL = callback
+		return nil
+	}
+	if err := s.withSourceToken(ctx, src, register); err != nil {
+		return err
+	}
+	if bridge {
+		src.WebhookSecretCiphertext = ""
+	}
+	src.UpdatedAt = time.Now().UTC()
+	return s.forgeSources.Upsert(ctx, src)
+}
+
+// withSourceToken runs fn with the account source token, or the legacy sealed
+// per-source token when the source has no parent account.
+func (s *GitHubIntegrationService) withSourceToken(ctx context.Context, src *domain.ForgeSource, fn func(token string) error) error {
+	if src.AccountSourceID != "" && s.accountSources != nil {
+		acct, err := s.accountSources.Get(ctx, src.AccountSourceID)
+		if err != nil {
+			return err
+		}
+		return s.callWithAccountToken(ctx, acct, fn)
+	}
+	token, err := s.sealer.OpenRaw(domain.SecretScopeOrg, src.OrgID, src.TokenCiphertext)
+	if err != nil {
+		return fmt.Errorf("open forge token: %w", err)
+	}
+	return fn(token)
+}
+
+// cleanupLegacyOrgHooks removes org-level hooks left behind by the withdrawn
+// ADR-062 model. It is a one-shot, best-effort startup action: a credential
+// without permission to manage org hooks only produces a warning, and the
+// operator can remove the hook manually (documented in docs/README.md).
+func (s *GitHubIntegrationService) cleanupLegacyOrgHooks(ctx context.Context) {
+	if !s.webhookBridgeEnabled() || s.orgHookCleaner == nil || s.accountSources == nil || !s.isLeader() || s.orgs == nil {
+		return
+	}
+	orgs, err := s.orgs.List(ctx)
+	if err != nil {
+		s.logger.WithError(err).Warn("github legacy org hook cleanup list orgs failed")
+		return
+	}
+	for _, org := range orgs {
+		channel, err := domain.ExpandWebhookBridgeURL(s.cfg.WebhookBridgeURL, org.ID, org.Name)
+		if err != nil {
+			continue
+		}
+		accts, err := s.accountSources.ListByOrg(ctx, org.ID)
+		if err != nil {
+			s.logger.WithError(err).WithField("org_id", org.ID).Warn("github legacy org hook cleanup list accounts failed")
+			continue
+		}
+		for _, acct := range accts {
+			if !strings.EqualFold(acct.OwnerType, "Organization") {
+				continue
+			}
+			if err := s.callWithAccountToken(ctx, acct, func(token string) error {
+				return s.orgHookCleaner.DeleteOrgHooksByURL(ctx, acct.BaseURL, token, acct.Owner, channel)
+			}); err != nil {
+				s.logger.WithError(err).WithField("org_id", org.ID).WithField("account_id", acct.ID).Warn("github legacy org hook cleanup failed; delete the leftover org hook manually")
+			}
+		}
+	}
 }
 
 // BuildOAuthURL creates a replicated single-use state and returns the GitHub
@@ -702,6 +1056,19 @@ func (s *GitHubIntegrationService) ListOrgGitHubRepositories(ctx context.Context
 	return s.mapSourceRepositories(ctx, org, acct, repos, ownerFilter, search), nil
 }
 
+// sourceWebhookURL resolves the exact callback a claimed repository will use,
+// so the UI can show it before/after enabling.
+func (s *GitHubIntegrationService) sourceWebhookURL(org *domain.Org, forgeID string) string {
+	if forgeID == "" {
+		return ""
+	}
+	callback, err := s.desiredWebhookURL(org, forgeID)
+	if err != nil {
+		return ""
+	}
+	return callback
+}
+
 // mapSourceRepositories annotates remote repos with claim state.
 func (s *GitHubIntegrationService) mapSourceRepositories(ctx context.Context, org *domain.Org, acct *domain.GitHubAccountSource, repos []domain.GitHubRemoteRepo, ownerFilter, search string) []domain.SourceRepositoryItem {
 	out := make([]domain.SourceRepositoryItem, 0, len(repos))
@@ -728,6 +1095,9 @@ func (s *GitHubIntegrationService) mapSourceRepositories(ctx context.Context, or
 		}
 		if setting, err := s.repoSettings.GetByCanonicalRepo(ctx, canonical); err == nil {
 			item.Selected = setting.OrgID == org.ID
+			if item.Selected {
+				item.WebhookURL = s.sourceWebhookURL(org, setting.ForgeSourceID)
+			}
 			if setting.OrgID != org.ID {
 				item.Eligible = false
 				if other, err := s.orgs.Get(ctx, setting.OrgID); err == nil {
@@ -773,7 +1143,7 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 	}
 	if existing != nil {
 		setting := *existing
-		applyTriggers(&setting, in, false)
+		s.applyTriggers(&setting, in, false)
 		return s.repoSettings.BatchUpsert(ctx, org.ID, []domain.RepoSettingWrite{{Setting: &setting}})
 	}
 	if legacy != nil {
@@ -782,7 +1152,7 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 			SourceID: firstNonEmptyString(accountIDOrEmpty(acct), legacy.ID), ForgeSourceID: legacy.ID,
 			IsPublic: in.IsPublic != nil && *in.IsPublic, ClaimedByUserID: actorUserID,
 		}
-		applyTriggers(setting, in, true)
+		s.applyTriggers(setting, in, true)
 		return s.repoSettings.BatchUpsert(ctx, org.ID, []domain.RepoSettingWrite{{Setting: setting}})
 	}
 	if acct == nil {
@@ -807,14 +1177,26 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 		return fmt.Errorf("repository %s is not available through this GitHub connection: %w", canonical, domain.ErrRepoInaccessible)
 	}
 	forgeID := domain.MaterializedForgeSourceID(org.ID, canonical)
-	webhookSecret := randomHex(32)
 	tokenCT, err := s.sealer.SealRaw(domain.SecretScopeOrg, org.ID, token)
 	if err != nil {
 		return err
 	}
-	secretCT, err := s.sealer.SealRaw(domain.SecretScopeOrg, org.ID, webhookSecret)
-	if err != nil {
-		return err
+	// In bridge mode every per-repo hook of the org points at the same channel
+	// and is signed with the org-global secret. Reveal it BEFORE persisting the
+	// source so a missing secret fails the claim closed with no partial source.
+	bridge := s.webhookBridgeEnabled()
+	var webhookSecret, secretCT string
+	if bridge {
+		webhookSecret, err = s.orgWebhookSecret(ctx, org.ID)
+		if err != nil {
+			return err
+		}
+	} else {
+		webhookSecret = randomHex(32)
+		secretCT, err = s.sealer.SealRaw(domain.SecretScopeOrg, org.ID, webhookSecret)
+		if err != nil {
+			return err
+		}
 	}
 	now := time.Now().UTC()
 	src := &domain.ForgeSource{
@@ -823,19 +1205,24 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 		TokenCiphertext: tokenCT, WebhookSecretCiphertext: secretCT, CreatedAt: now, UpdatedAt: now,
 	}
 	if s.forgeProvider != nil {
-		callback := fmt.Sprintf("%s/v1/webhooks/github/%s", strings.TrimRight(s.cfg.PublicURL, "/"), forgeID)
-		if err := s.forgeProvider.DeleteWebhook(ctx, src, token, ""); err != nil {
-			s.logger.WithError(err).WithField("source_id", forgeID).Warn("github webhook pre-clean failed")
-		}
-		if _, err := s.forgeProvider.RegisterWebhook(ctx, src, token, callback, webhookSecret); err != nil {
-			if strings.Contains(err.Error(), "status 401") {
-				return fmt.Errorf("%w: github rejected the webhook credential; reconnect the account", domain.ErrGitHubTokenRevoked)
-			}
-			if strings.Contains(err.Error(), "status 403") || strings.Contains(err.Error(), "status 404") || strings.Contains(strings.ToLower(err.Error()), "archived") {
-				return fmt.Errorf("cannot register webhook on %s: repository is not available through this GitHub connection (admin:repo_hook and repository admin permission required): %w", canonical, domain.ErrRepoInaccessible)
-			}
+		callback, err := s.desiredWebhookURL(org, forgeID)
+		if err != nil {
 			return err
 		}
+		// A fresh source has no stored id, so only direct mode can pre-clean by
+		// URL suffix; bridge mode must never suffix-delete because every repo of
+		// the org shares the channel URL.
+		if !bridge {
+			if derr := s.forgeProvider.DeleteWebhook(ctx, src, token, ""); derr != nil {
+				s.logger.WithError(derr).WithField("source_id", forgeID).Warn("github webhook pre-clean failed")
+			}
+		}
+		id, rerr := s.forgeProvider.RegisterWebhook(ctx, src, token, callback, webhookSecret)
+		if rerr != nil {
+			return mapGitHubWebhookRegisterError(canonical, rerr)
+		}
+		src.WebhookID = id
+		src.WebhookCallbackURL = callback
 	}
 	isPublic := !remote.Private
 	if in.IsPublic != nil {
@@ -845,10 +1232,14 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 		OrgID: org.ID, Repo: canonical, Provider: domain.ForgeGitHub, SourceID: acct.ID,
 		ForgeSourceID: forgeID, IsPublic: isPublic, ClaimedByUserID: actorUserID,
 	}
-	applyTriggers(setting, in, true)
+	s.applyTriggers(setting, in, true)
 	if err := s.repoSettings.BatchUpsert(ctx, org.ID, []domain.RepoSettingWrite{{Setting: setting, ForgeSource: src}}); err != nil {
 		if s.forgeProvider != nil {
-			_ = s.forgeProvider.DeleteWebhook(ctx, src, token, "")
+			if bridge && src.WebhookID != "" {
+				_ = s.forgeProvider.DeleteWebhook(ctx, src, token, src.WebhookID)
+			} else if !bridge {
+				_ = s.forgeProvider.DeleteWebhook(ctx, src, token, "")
+			}
 		}
 		return err
 	}
@@ -973,6 +1364,10 @@ func (s *GitHubIntegrationService) findRepoSetting(ctx context.Context, orgID, r
 }
 
 // deleteRemoteWebhook best-effort deletes the remote hook for a forge source.
+// Bridge-mode sources store their hook id, so deletion never guesses by URL:
+// every repo of an org shares the same channel URL and a suffix-based delete
+// would destroy other repositories' hooks. Direct mode keeps the legacy
+// suffix-clean for sources created before hook ids were persisted.
 func (s *GitHubIntegrationService) deleteRemoteWebhook(ctx context.Context, orgID, forgeSourceID string) {
 	if s.forgeProvider == nil || forgeSourceID == "" {
 		return
@@ -981,14 +1376,33 @@ func (s *GitHubIntegrationService) deleteRemoteWebhook(ctx context.Context, orgI
 	if err != nil {
 		return
 	}
+	webhookID := ""
+	if s.webhookBridgeEnabled() {
+		webhookID = src.WebhookID
+		if webhookID == "" {
+			return
+		}
+	}
 	token, err := s.sealer.OpenRaw(domain.SecretScopeOrg, orgID, src.TokenCiphertext)
 	if err != nil {
 		s.logger.WithError(err).WithField("source_id", forgeSourceID).Warn("github webhook cleanup skipped")
 		return
 	}
-	if err := s.forgeProvider.DeleteWebhook(ctx, src, token, ""); err != nil {
+	if err := s.forgeProvider.DeleteWebhook(ctx, src, token, webhookID); err != nil {
 		s.logger.WithError(err).WithField("source_id", forgeSourceID).Warn("github webhook cleanup failed")
 	}
+}
+
+// mapGitHubWebhookRegisterError maps upstream webhook registration failures to
+// the domain sentinels the handler renders.
+func mapGitHubWebhookRegisterError(canonical string, err error) error {
+	if strings.Contains(err.Error(), "status 401") {
+		return fmt.Errorf("%w: github rejected the webhook credential; reconnect the account", domain.ErrGitHubTokenRevoked)
+	}
+	if strings.Contains(err.Error(), "status 403") || strings.Contains(err.Error(), "status 404") || strings.Contains(strings.ToLower(err.Error()), "archived") {
+		return fmt.Errorf("cannot register webhook on %s: repository is not available through this GitHub connection (repository admin permission required): %w", canonical, domain.ErrRepoInaccessible)
+	}
+	return err
 }
 
 // DeviceSessionInterval returns the current poll interval for the caller's
@@ -1701,22 +2115,27 @@ func sameRepo(a, b string) bool {
 	return strings.EqualFold(ao, bo) && strings.EqualFold(an, bn)
 }
 
-func applyTriggers(setting *domain.RepoSetting, in domain.RepoSettingMutation, materialize bool) {
+// applyTriggers copies an explicit mutation onto the setting; when a repository
+// is first materialized, an unset flag takes the deployment-global default
+// (forge.github.default_events) instead of a hard-coded true.
+func (s *GitHubIntegrationService) applyTriggers(setting *domain.RepoSetting, in domain.RepoSettingMutation, materialize bool) {
 	if in.IsPublic != nil {
 		setting.IsPublic = *in.IsPublic
 	}
 	if in.RunChecksOnDefaultBranch != nil {
 		setting.RunChecksOnDefaultBranch = *in.RunChecksOnDefaultBranch
 	} else if materialize {
-		setting.RunChecksOnDefaultBranch = true
+		setting.RunChecksOnDefaultBranch = s.cfg.DefaultEvents.DefaultBranch
 	}
 	if in.RunChecksOnPullRequest != nil {
 		setting.RunChecksOnPullRequest = *in.RunChecksOnPullRequest
 	} else if materialize {
-		setting.RunChecksOnPullRequest = true
+		setting.RunChecksOnPullRequest = s.cfg.DefaultEvents.PullRequest
 	}
 	if in.RunChecksOnBranchPush != nil {
 		setting.RunChecksOnBranchPush = *in.RunChecksOnBranchPush
+	} else if materialize {
+		setting.RunChecksOnBranchPush = s.cfg.DefaultEvents.BranchPush
 	}
 }
 

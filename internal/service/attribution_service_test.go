@@ -223,6 +223,9 @@ func (errorTraceMetaRepo) Get(context.Context, string) (*domain.TraceMeta, error
 func (errorTraceMetaRepo) List(context.Context, *domain.TraceFilter) ([]*domain.TraceListResult, error) {
 	return nil, nil
 }
+func (errorTraceMetaRepo) ListByCheck(context.Context, string, string, string) ([]*domain.TraceMeta, error) {
+	return nil, nil
+}
 func (errorTraceMetaRepo) ListBefore(context.Context, time.Time, bool) ([]*domain.TraceMeta, error) {
 	return nil, nil
 }

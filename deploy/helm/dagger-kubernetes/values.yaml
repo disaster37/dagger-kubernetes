@@ -512,6 +512,16 @@ supervisor:
         allowedApiUrls: []
         caCertPath: ""
         httpTimeout: "15s"
+## @param supervisor.config.forge.github.defaultEvents.defaultBranch Default trigger for pushes to a repository's default branch when a repo is first enabled for Cloud Checks.
+        defaultEvents:
+          defaultBranch: true
+## @param supervisor.config.forge.github.defaultEvents.pullRequest Default trigger for pull-request events when a repo is first enabled for Cloud Checks.
+          pullRequest: true
+## @param supervisor.config.forge.github.defaultEvents.branchPush Default trigger for pushes to other branches when a repo is first enabled for Cloud Checks.
+          branchPush: true
+## @param supervisor.config.forge.github.webhookBridge.url Template for the org's gohookbridge channel (gohookbridge-style). Only {org_id} and {org} placeholders are valid; the expanded path must be a single [a-zA-Z0-9_-]{1,64} channel segment. Empty = per-repository webhooks. When set, every per-repo hook of an org points at the org channel with the org-global secret, and one bridge client per org forwards to /v1/webhooks/github/org/<org> (see ADR-062).
+        webhookBridge:
+          url: ""
         oauth:
 ## @param supervisor.config.forge.github.oauth.enabled Enable the GitHub OAuth App redirect flow for credential linking (independent of auth.oauth). Requires clientId and clientSecret (or clientSecretRef). Leave false for a device-flow-only or PAT-only setup.
           enabled: false

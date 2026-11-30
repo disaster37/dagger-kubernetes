@@ -29,11 +29,16 @@ type ForgeSource struct {
 	AccountSourceID         string    `json:"account_source_id,omitempty"`
 	TokenCiphertext         string    `json:"-"`
 	WebhookSecretCiphertext string    `json:"-"`
-	AppID                   string    `json:"app_id,omitempty"`
-	InstallationID          string    `json:"installation_id,omitempty"`
-	PrivateKeyCiphertext    string    `json:"-"`
-	CreatedAt               time.Time `json:"created_at"`
-	UpdatedAt               time.Time `json:"updated_at"`
+	// WebhookID and WebhookCallbackURL persist the remote hook identity so a
+	// bridge-mode source (whose per-repo hooks share one channel URL) is deleted
+	// by id instead of by URL suffix.
+	WebhookID            string    `json:"webhook_id,omitempty"`
+	WebhookCallbackURL   string    `json:"webhook_callback_url,omitempty"`
+	AppID                string    `json:"app_id,omitempty"`
+	InstallationID       string    `json:"installation_id,omitempty"`
+	PrivateKeyCiphertext string    `json:"-"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 // ForgeSourceRepository persists forge integrations.
@@ -234,7 +239,31 @@ type CheckRunFilter struct {
 	ProjectID string
 	Status    string
 	Repo      string
-	Limit     int
+	// SHA matches a record's commit case-insensitively. "" means no SHA
+	// restriction. A short (>=7) commit prefix is not matched here; callers
+	// that need prefix matching compare with CommitMatchesSHA in memory.
+	SHA   string
+	Limit int
+}
+
+// CommitMatchesSHA reports whether an OTLP-reported module commit identifies
+// the same commit as a check run's SHA. A full SHA matches case-insensitively;
+// a shortened commit is accepted only as a prefix of at least 7 characters
+// (the usual git abbreviation floor). Anything shorter or different is a
+// non-match so callers can never guess a commit identity.
+func CommitMatchesSHA(commit, sha string) bool {
+	commit = strings.TrimSpace(commit)
+	sha = strings.TrimSpace(sha)
+	if commit == "" || sha == "" {
+		return false
+	}
+	if strings.EqualFold(commit, sha) {
+		return true
+	}
+	if len(commit) < 7 || len(commit) > len(sha) {
+		return false
+	}
+	return strings.EqualFold(sha[:len(commit)], commit)
 }
 
 // CheckRunRepository persists Cloud Checks run records.
@@ -243,6 +272,13 @@ type CheckRunRepository interface {
 	Get(ctx context.Context, id string) (*CheckRunRecord, error)
 	List(ctx context.Context, f *CheckRunFilter) ([]*CheckRunRecord, error)
 	Delete(ctx context.Context, id string) error
+	// SetCheckTraceID sets the TraceID of the check item named itemName (matched
+	// by sanitized name) if it is still empty, leaving every other field of the
+	// stored record untouched. It is the race-safe path for OTLP trace
+	// attribution: a concurrent RecordComplete can never be clobbered by a stale
+	// snapshot. rec is the caller's current snapshot and is only used by older
+	// nodes that treat this as a full-record Upsert.
+	SetCheckTraceID(ctx context.Context, rec *CheckRunRecord, itemName, traceID string) error
 }
 
 // CheckRunSpec is the leader-side description of one check-run Job.

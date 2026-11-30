@@ -502,3 +502,23 @@ func TestHandleNoRoute(t *testing.T) {
 		})
 	}
 }
+
+// TestEnrichFleetOrgsDisplayName proves cross-org fleet entries carry the org
+// slug and display name (the UI shows the display name, not org-<hex>).
+func TestEnrichFleetOrgsDisplayName(t *testing.T) {
+	env := newTestEnv(t)
+	org, err := env.server.orgs.Get(context.Background(), env.orgID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infos := env.server.enrichFleetOrgs(context.Background(), []domain.FleetInfo{
+		{Version: "v0.21.4", Org: env.orgID},
+		{Version: "v0.21.4", Org: "org-missing"},
+	})
+	if infos[0].OrgSlug != org.Name || infos[0].OrgDisplayName != org.DisplayName || org.DisplayName == "" {
+		t.Fatalf("resolved fleet info = %+v, want slug %q display %q", infos[0], org.Name, org.DisplayName)
+	}
+	if infos[1].OrgSlug != "" || infos[1].OrgDisplayName != "" {
+		t.Fatalf("unknown org must stay unresolved: %+v", infos[1])
+	}
+}

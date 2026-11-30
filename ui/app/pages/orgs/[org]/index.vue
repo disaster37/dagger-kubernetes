@@ -72,11 +72,13 @@
 
       <UCard>
         <template #header><h2 class="font-semibold">Integrations</h2></template>
-        <div class="flex flex-wrap gap-2">
-          <UButton v-for="p in ['github', 'gitlab', 'gitea']" :key="p" :to="`/orgs/${current.name}/integrations/${p}`" variant="soft">
-            {{ p }}
-          </UButton>
-        </div>
+        <p class="text-sm text-muted">
+          Connect GitHub, GitLab, or Gitea so pushes, pull requests, and releases trigger Cloud
+          Checks and workflows.
+        </p>
+        <template #footer>
+          <UButton :to="`/orgs/${current.name}/integrations`" variant="soft">Manage integrations</UButton>
+        </template>
       </UCard>
     </div>
   </div>

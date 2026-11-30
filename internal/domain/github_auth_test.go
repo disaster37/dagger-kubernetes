@@ -258,3 +258,25 @@ func TestCanonicalForgeRepo(t *testing.T) {
 		}
 	}
 }
+
+// TestGitHubOrgWebhookSecretScope pins the storage coordinates of the
+// org-global bridge secret (ADR-062): a dedicated scope with a fixed name.
+func TestGitHubOrgWebhookSecretScope(t *testing.T) {
+	if SecretScopeGitHubOrgWebhook != "github_org_webhook" {
+		t.Fatalf("scope = %q, want github_org_webhook", SecretScopeGitHubOrgWebhook)
+	}
+	if GitHubOrgWebhookSecretName != "webhook" {
+		t.Fatalf("secret name = %q, want webhook", GitHubOrgWebhookSecretName)
+	}
+	scopes := []SecretScope{
+		SecretScopeOrg, SecretScopeProject, SecretScopeEnvironment,
+		SecretScopeGitHubUser, SecretScopeGitHubOrgAccount, SecretScopeGitHubOrgWebhook,
+	}
+	seen := make(map[SecretScope]bool, len(scopes))
+	for _, scope := range scopes {
+		if seen[scope] {
+			t.Fatalf("secret scope %q collides with an existing scope", scope)
+		}
+		seen[scope] = true
+	}
+}

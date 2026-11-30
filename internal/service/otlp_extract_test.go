@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
@@ -675,5 +676,122 @@ func TestCachePartsFromSpanRejectsMalformed(t *testing.T) {
 	// Unknown fields are dropped, not forwarded.
 	if parts[1].Address != `{"part":"metadata"}` || parts[1].Part != "metadata" {
 		t.Fatalf("part[1] = %+v", parts[1])
+	}
+}
+
+// TestCheckSpansFromSpans proves per-trace check identity is derived from any
+// span (not just the root), prefers module.commit, parses module.ref, and never
+// emits a trace with ambiguous check names.
+func TestCheckSpansFromSpans(t *testing.T) {
+	const traceID = "0123456789abcdef0123456789abcdef"
+	const otherID = "fedcba9876543210fedcba9876543210"
+	child := func(attrs ...*commonpb.KeyValue) spanWithResource {
+		return spanWithResource{span: &tracepb.Span{
+			TraceId:      tid(t, traceID),
+			SpanId:       tid(t, "1111111111111111"),
+			ParentSpanId: tid(t, "2222222222222222"),
+			Attributes:   attrs,
+		}}
+	}
+	tests := []struct {
+		name  string
+		spans []spanWithResource
+		want  []CheckTraceSpan
+	}{
+		{
+			name:  "non-root span with name and commit",
+			spans: []spanWithResource{child(strAttr(checkNameAttr, "lint"), strAttr(moduleCommitAttr, "abcdef0123456789"))},
+			want:  []CheckTraceSpan{{TraceID: traceID, CheckName: "lint", ModuleCommit: "abcdef0123456789"}},
+		},
+		{
+			name: "commit from resource",
+			spans: []spanWithResource{{
+				span: &tracepb.Span{
+					TraceId:    tid(t, traceID),
+					Attributes: []*commonpb.KeyValue{strAttr(checkNameAttr, "lint")},
+				},
+				resource: map[string]string{moduleCommitAttr: "0123456789ab"},
+			}},
+			want: []CheckTraceSpan{{TraceID: traceID, CheckName: "lint", ModuleCommit: "0123456789ab"}},
+		},
+		{
+			name:  "commit parsed from module.ref",
+			spans: []spanWithResource{child(strAttr(checkNameAttr, "lint"), strAttr(moduleRefAttr, "github.com/acme/repo@deadbeefcafe"))},
+			want:  []CheckTraceSpan{{TraceID: traceID, CheckName: "lint", ModuleCommit: "deadbeefcafe"}},
+		},
+		{
+			name:  "module.ref without commit suffix",
+			spans: []spanWithResource{child(strAttr(checkNameAttr, "lint"), strAttr(moduleRefAttr, "github.com/acme/repo"))},
+			want:  []CheckTraceSpan{{TraceID: traceID, CheckName: "lint"}},
+		},
+		{
+			name: "one distinct name across spans",
+			spans: []spanWithResource{
+				child(strAttr(checkNameAttr, "lint")),
+				child(strAttr(checkNameAttr, "lint"), strAttr(moduleCommitAttr, "abcdef0")),
+			},
+			want: []CheckTraceSpan{{TraceID: traceID, CheckName: "lint", ModuleCommit: "abcdef0"}},
+		},
+		{
+			name: "two distinct names are ambiguous",
+			spans: []spanWithResource{
+				child(strAttr(checkNameAttr, "lint")),
+				child(strAttr(checkNameAttr, "vet")),
+			},
+		},
+		{
+			name:  "no check span",
+			spans: []spanWithResource{child(strAttr("other.attr", "x"))},
+		},
+		{
+			name:  "check name is sanitized and bounded",
+			spans: []spanWithResource{child(strAttr(checkNameAttr, "\x1b[1m"+strings.Repeat("n", maxIngestFieldLen+8)+"\x1b[0m"))},
+			want:  []CheckTraceSpan{{TraceID: traceID, CheckName: strings.Repeat("n", maxIngestFieldLen)}},
+		},
+		{
+			name: "per-trace identity is independent",
+			spans: []spanWithResource{
+				child(strAttr(checkNameAttr, "lint")),
+				{span: &tracepb.Span{TraceId: tid(t, otherID), Attributes: []*commonpb.KeyValue{strAttr(checkNameAttr, "vet")}}},
+			},
+			want: []CheckTraceSpan{
+				{TraceID: traceID, CheckName: "lint"},
+				{TraceID: otherID, CheckName: "vet"},
+			},
+		},
+		{
+			name:  "empty input",
+			spans: nil,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkSpansFromSpans(tc.spans)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("span[%d] = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+// TestExtractOTLPBatchCarriesCheckSpans proves the single-pass batch decoder
+// surfaces check identity alongside the other derived signals.
+func TestExtractOTLPBatchCarriesCheckSpans(t *testing.T) {
+	rs := &tracepb.ResourceSpans{ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{{
+		TraceId:    tid(t, "0123456789abcdef0123456789abcdef"),
+		Attributes: []*commonpb.KeyValue{strAttr(checkNameAttr, "lint"), strAttr(moduleCommitAttr, "abcdef0123456789")},
+	}}}}}
+	batch := ExtractOTLPBatch("traces", mustMarshalRequest(t, rs))
+	if len(batch.CheckSpans) != 1 {
+		t.Fatalf("check spans = %+v, want one", batch.CheckSpans)
+	}
+	got := batch.CheckSpans[0]
+	if got.TraceID != "0123456789abcdef0123456789abcdef" || got.CheckName != "lint" || got.ModuleCommit != "abcdef0123456789" {
+		t.Fatalf("check span = %+v", got)
 	}
 }

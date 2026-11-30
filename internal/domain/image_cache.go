@@ -59,7 +59,12 @@ type DistributionClient interface {
 // ImageCacheService lists and prunes the local image mirrors over their OCI
 // Distribution v2 API. Implemented by service.ImageCacheService.
 type ImageCacheService interface {
-	List(ctx context.Context) (*ImageCacheInfo, error)
+	// List enumerates repository names per mirror. repoFilter, when set, keeps
+	// only repositories whose name contains it (case-insensitive). Tags and
+	// sizes are resolved lazily by Repository.
+	List(ctx context.Context, repoFilter string) (*ImageCacheInfo, error)
+	// Repository resolves one repository's tags and sizes on one mirror.
+	Repository(ctx context.Context, mirrorID, repo string) (*ImageCacheRepositoryDetail, error)
 	Prune(ctx context.Context, mirrorID string, refs []ImageCachePruneRef) (*ImageCachePruneResult, error)
 	PruneAll(ctx context.Context, mirrorID string) (*ImageCachePruneAllResult, error)
 }
@@ -86,22 +91,36 @@ type ImageCacheTag struct {
 	LayerCount int64  `json:"layer_count"` // -1 unknown
 }
 
-// ImageCacheRepository groups a repository with its cached tags.
+// ImageCacheRepository groups a repository with its cached tags. It is the
+// per-repository detail payload (tags/sizes are resolved on demand).
 type ImageCacheRepository struct {
 	Repository string          `json:"repository"`
 	Tags       []ImageCacheTag `json:"tags"`
 }
 
-// ImageCacheMirrorInfo is one mirror's listing result. Error carries a
-// per-mirror failure or a truncation note; the request itself is still 200.
+// ImageCacheRepositoryDetail is one repository's resolved tags + sizes
+// (GET /api/v1/image-cache/mirrors/:mirrorID/repositories/:repo).
+type ImageCacheRepositoryDetail struct {
+	MirrorID   string          `json:"mirror_id"`
+	Repository string          `json:"repository"`
+	Tags       []ImageCacheTag `json:"tags"` // size/layer_count resolved
+	Error      string          `json:"error,omitempty"`
+}
+
+// ImageCacheMirrorInfo is one mirror's listing result. Repositories carries
+// repository names only: the catalog walk is cheap, while tags/sizes are
+// resolved lazily per repository so a list never fans out into an O(manifest)
+// registry call storm. Error carries a per-mirror failure or a truncation note;
+// the request itself is still 200.
 type ImageCacheMirrorInfo struct {
-	ID           string                 `json:"id"`
-	Host         string                 `json:"host"`
-	Upstream     string                 `json:"upstream"`
-	Backend      string                 `json:"backend"`
-	Reachable    bool                   `json:"reachable"`
-	Repositories []ImageCacheRepository `json:"repositories"`
-	Error        string                 `json:"error,omitempty"`
+	ID              string   `json:"id"`
+	Host            string   `json:"host"`
+	Upstream        string   `json:"upstream"`
+	Backend         string   `json:"backend"`
+	Reachable       bool     `json:"reachable"`
+	RepositoryCount int      `json:"repository_count"`
+	Repositories    []string `json:"repositories"`
+	Error           string   `json:"error,omitempty"`
 }
 
 // ImageCacheInfo is the GET /api/v1/image-cache response body.

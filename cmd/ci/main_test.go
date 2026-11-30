@@ -1564,7 +1564,11 @@ func TestDaggerEnvUpsert(t *testing.T) {
 		Server: "https://example.com", Token: "tok", RunnerHost: defaultRunnerHost,
 		EngineVersion: "v1.0.0-beta.20", Org: "acme",
 	})
+	// CI=true is what makes the Dagger CLI tag the trace as a CI run
+	// (dagger.io/ci=true → ci_provider), so checks/workflows stop looking
+	// anonymous in the pipeline view.
 	want := map[string]string{
+		"CI":                             "true",
 		"DAGGER_CLOUD_URL":               "https://example.com",
 		"DAGGER_CLOUD_TOKEN":             "tok",
 		"OTEL_EXPORTER_OTLP_TRACES_LIVE": "1",
@@ -1587,6 +1591,18 @@ func TestDaggerEnvUpsert(t *testing.T) {
 		if seen[key] != 1 {
 			t.Errorf("%s appears %d times, want 1 (%v)", key, seen[key], env)
 		}
+	}
+
+	// An inherited CI= (e.g. a developer shell) is normalized, not duplicated.
+	inherited := daggerEnv([]string{"PATH=/bin", "CI=false"}, &daggerEnvOpts{Server: "s", Token: "t"})
+	ciEntries := 0
+	for _, kv := range inherited {
+		if kv == "CI=true" {
+			ciEntries++
+		}
+	}
+	if ciEntries != 1 {
+		t.Fatalf("CI entries = %d, want exactly one CI=true in %v", ciEntries, inherited)
 	}
 
 	// Empty optional values are omitted, not blanked.

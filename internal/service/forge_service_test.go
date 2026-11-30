@@ -15,26 +15,38 @@ import (
 // errForgeTest is an injected provider failure.
 var errForgeTest = errors.New("forge test error")
 
-// capturingForgeProvider records the secret passed to RegisterWebhook and the
-// DeleteWebhook calls, with optional error injection.
+// capturingForgeProvider records the secret/callback passed to RegisterWebhook
+// and the DeleteWebhook calls, with optional error injection.
 type capturingForgeProvider struct {
 	kind          domain.ForgeKind
 	registerCalls int
 	gotSecret     string
+	gotCallback   string
+	secrets       []string
+	callbacks     []string
+	nextID        string
 	deleteCalls   int
 	gotDeleteID   string
+	deleteIDs     []string
 	deleteErr     error
 }
 
 func (c *capturingForgeProvider) Kind() domain.ForgeKind { return c.kind }
-func (c *capturingForgeProvider) RegisterWebhook(_ context.Context, _ *domain.ForgeSource, _, _, secret string) (string, error) {
+func (c *capturingForgeProvider) RegisterWebhook(_ context.Context, _ *domain.ForgeSource, _, callbackURL, secret string) (string, error) {
 	c.registerCalls++
 	c.gotSecret = secret
+	c.gotCallback = callbackURL
+	c.secrets = append(c.secrets, secret)
+	c.callbacks = append(c.callbacks, callbackURL)
+	if c.nextID != "" {
+		return c.nextID, nil
+	}
 	return "1", nil
 }
 func (c *capturingForgeProvider) DeleteWebhook(_ context.Context, _ *domain.ForgeSource, _, webhookID string) error {
 	c.deleteCalls++
 	c.gotDeleteID = webhookID
+	c.deleteIDs = append(c.deleteIDs, webhookID)
 	return c.deleteErr
 }
 func (c *capturingForgeProvider) VerifyWebhook(*domain.ForgeSource, string, map[string]string, []byte) bool {
@@ -69,7 +81,8 @@ func TestForgeServiceGitHubSync(t *testing.T) {
 	repoSets := repository.NewRepoSettingRepo(store)
 	provider := &capturingForgeProvider{kind: domain.ForgeGitHub}
 	svc := NewForgeService(sources, secretSvc, []domain.ForgeProvider{provider}, "https://example.com", logger).
-		WithGitHubSync(accounts, repoSets)
+		WithGitHubSync(accounts, repoSets).
+		WithDefaultGitHubEvents(domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: true, BranchPush: true})
 	ctx := context.Background()
 	src, err := svc.CreateSource(ctx, &ForgeSourceInput{OrgID: "acme", Repo: "acme/api", Provider: domain.ForgeGitHub, Token: "ghp_token"})
 	if err != nil {
@@ -92,6 +105,31 @@ func TestForgeServiceGitHubSync(t *testing.T) {
 	}
 	if _, err := repoSets.Get(ctx, "acme", "github.com/acme/api"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("setting must be deleted with the source, err=%v", err)
+	}
+}
+
+// TestForgeServiceCreateSourceUsesDefaultEvents proves the RepoSetting created
+// alongside a new GitHub source takes forge.github.default_events.
+func TestForgeServiceCreateSourceUsesDefaultEvents(t *testing.T) {
+	store := newServiceStore(t)
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	secretSvc := NewSecretService(repository.NewSecretRepo(store), []byte("0123456789abcdef0123456789abcdef"), logger)
+	sources := repository.NewForgeSourceRepo(store)
+	accounts := repository.NewGitHubAccountSourceRepo(store)
+	repoSets := repository.NewRepoSettingRepo(store)
+	svc := NewForgeService(sources, secretSvc, []domain.ForgeProvider{&capturingForgeProvider{kind: domain.ForgeGitHub}}, "https://example.com", logger).
+		WithGitHubSync(accounts, repoSets).
+		WithDefaultGitHubEvents(domain.RepoTriggerDefaults{DefaultBranch: true, PullRequest: false, BranchPush: false})
+	if _, err := svc.CreateSource(context.Background(), &ForgeSourceInput{OrgID: "acme", Repo: "acme/api", Provider: domain.ForgeGitHub, Token: "ghp_token"}); err != nil {
+		t.Fatal(err)
+	}
+	setting, err := repoSets.Get(context.Background(), "acme", "github.com/acme/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !setting.RunChecksOnDefaultBranch || setting.RunChecksOnPullRequest || setting.RunChecksOnBranchPush {
+		t.Fatalf("setting triggers = %+v, want the configured defaults", setting)
 	}
 }
 
@@ -225,5 +263,53 @@ func TestForgeServiceDeleteIsIdempotent(t *testing.T) {
 	}
 	if provider.deleteCalls != 0 {
 		t.Fatalf("cleanup must not run for a missing source, got %d calls", provider.deleteCalls)
+	}
+}
+
+func TestForgeServiceCreateSourceBridge(t *testing.T) {
+	svc, provider, secrets, sources := newForgeServiceForTest(t)
+	ctx := context.Background()
+	svc.WithWebhookBridge("https://bridge.example.com/{org}").
+		WithOrgNameResolver(func(context.Context, string) (string, error) { return "acme", nil })
+	if _, err := secrets.Put(ctx, domain.SecretScopeGitHubOrgWebhook, "org-a", domain.GitHubOrgWebhookSecretName, "org-secret"); err != nil {
+		t.Fatal(err)
+	}
+	provider.nextID = "hook-8"
+	src, err := svc.CreateSource(ctx, &ForgeSourceInput{
+		OrgID: "org-a", Provider: domain.ForgeGitHub, Repo: "acme/api", Token: "tok",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider.gotCallback != "https://bridge.example.com/acme" || provider.gotSecret != "org-secret" {
+		t.Fatalf("bridge registration = %q/%q", provider.gotCallback, provider.gotSecret)
+	}
+	if src.WebhookSecretCiphertext != "" {
+		t.Fatal("bridge source must not store a per-repo secret")
+	}
+	stored, err := sources.Get(ctx, src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.WebhookID != "hook-8" || stored.WebhookCallbackURL != "https://bridge.example.com/acme" {
+		t.Fatalf("persisted hook = %q/%q", stored.WebhookID, stored.WebhookCallbackURL)
+	}
+}
+
+func TestForgeServiceCreateSourceBridgeMissingSecret(t *testing.T) {
+	svc, provider, _, sources := newForgeServiceForTest(t)
+	ctx := context.Background()
+	svc.WithWebhookBridge("https://bridge.example.com/{org_id}")
+	_, err := svc.CreateSource(ctx, &ForgeSourceInput{
+		OrgID: "org-a", Provider: domain.ForgeGitHub, Repo: "acme/api", Token: "tok",
+	})
+	if !errors.Is(err, domain.ErrGitHubOrgWebhookSecretMissing) {
+		t.Fatalf("err = %v, want ErrGitHubOrgWebhookSecretMissing", err)
+	}
+	if provider.registerCalls != 0 {
+		t.Fatalf("register calls = %d, want 0", provider.registerCalls)
+	}
+	if _, err := sources.Get(ctx, "github-acme-api"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("source err = %v, want ErrNotFound (no partial source)", err)
 	}
 }

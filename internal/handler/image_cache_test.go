@@ -19,6 +19,8 @@ import (
 type stubImageCacheService struct {
 	info           *domain.ImageCacheInfo
 	infoErr        error
+	detail         *domain.ImageCacheRepositoryDetail
+	detailErr      error
 	pruneResult    *domain.ImageCachePruneResult
 	pruneErr       error
 	pruneAllResult *domain.ImageCachePruneAllResult
@@ -27,10 +29,18 @@ type stubImageCacheService struct {
 	lastMirror    string
 	lastRefs      []domain.ImageCachePruneRef
 	lastAllMirror string
+	lastQuery     string
+	lastRepo      string
 }
 
-func (s *stubImageCacheService) List(context.Context) (*domain.ImageCacheInfo, error) {
+func (s *stubImageCacheService) List(_ context.Context, repoFilter string) (*domain.ImageCacheInfo, error) {
+	s.lastQuery = repoFilter
 	return s.info, s.infoErr
+}
+
+func (s *stubImageCacheService) Repository(_ context.Context, mirrorID, repo string) (*domain.ImageCacheRepositoryDetail, error) {
+	s.lastMirror, s.lastRepo = mirrorID, repo
+	return s.detail, s.detailErr
 }
 
 func (s *stubImageCacheService) Prune(_ context.Context, mirrorID string, refs []domain.ImageCachePruneRef) (*domain.ImageCachePruneResult, error) {
@@ -48,6 +58,7 @@ var _ domain.ImageCacheService = (*stubImageCacheService)(nil)
 func newImageCacheEngine(s *Server) *route.Engine {
 	e := route.NewEngine(config.NewOptions(nil))
 	e.GET("/api/v1/image-cache", s.adminOnly(s.handleImageCacheInfo))
+	e.GET("/api/v1/image-cache/mirrors/:mirrorID/repositories/*repo", s.adminOnly(s.handleImageCacheRepository))
 	e.POST("/api/v1/image-cache/prune", s.adminOnly(s.handleImageCachePrune))
 	e.POST("/api/v1/image-cache/prune-all", s.adminOnly(s.handleImageCachePruneAll))
 	return e
@@ -64,7 +75,7 @@ func newTestServerForImageCacheEnv(t *testing.T, svc domain.ImageCacheService) (
 
 func TestHandleImageCacheInfo(t *testing.T) {
 	stub := &stubImageCacheService{info: &domain.ImageCacheInfo{
-		Mirrors:     []domain.ImageCacheMirrorInfo{{ID: "docker-io", Reachable: true, Repositories: []domain.ImageCacheRepository{{Repository: "library/alpine", Tags: []domain.ImageCacheTag{{Tag: "3.20", Digest: "sha256:x"}}}}}},
+		Mirrors:     []domain.ImageCacheMirrorInfo{{ID: "docker-io", Reachable: true, RepositoryCount: 1, Repositories: []string{"library/alpine"}}},
 		CollectedAt: "2026-01-02T03:04:05Z",
 	}}
 	s, bearer := newTestServerForImageCacheEnv(t, stub)
@@ -216,6 +227,58 @@ func TestHandleImageCacheNilServicePrune(t *testing.T) {
 	}
 	if result.Mirrors == nil || len(result.Mirrors) != 0 {
 		t.Fatalf("mirrors = %v, want empty array", result.Mirrors)
+	}
+}
+
+func TestHandleImageCacheInfoQuery(t *testing.T) {
+	stub := &stubImageCacheService{info: &domain.ImageCacheInfo{Mirrors: []domain.ImageCacheMirrorInfo{}}}
+	s, bearer := newTestServerForImageCacheEnv(t, stub)
+
+	resp := ut.PerformRequest(newImageCacheEngine(s), "GET", "/api/v1/image-cache?q=alpine", nil,
+		ut.Header{Key: "Authorization", Value: bearer})
+	if resp.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.Result().StatusCode())
+	}
+	if stub.lastQuery != "alpine" {
+		t.Fatalf("service query = %q, want alpine", stub.lastQuery)
+	}
+}
+
+func TestHandleImageCacheRepository(t *testing.T) {
+	stub := &stubImageCacheService{detail: &domain.ImageCacheRepositoryDetail{
+		MirrorID:   "docker-io",
+		Repository: "library/alpine",
+		Tags:       []domain.ImageCacheTag{{Tag: "3.20", Digest: "sha256:x", SizeBytes: 10, LayerCount: 1}},
+	}}
+	s, bearer := newTestServerForImageCacheEnv(t, stub)
+
+	resp := ut.PerformRequest(newImageCacheEngine(s), "GET", "/api/v1/image-cache/mirrors/docker-io/repositories/library/alpine", nil,
+		ut.Header{Key: "Authorization", Value: bearer})
+	if resp.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", resp.Result().StatusCode(), resp.Result().Body())
+	}
+	// OCI repository names contain slashes, hence the wildcard route; the
+	// handler strips the wildcard's leading slash.
+	if stub.lastMirror != "docker-io" || stub.lastRepo != "library/alpine" {
+		t.Fatalf("service saw mirror=%q repo=%q", stub.lastMirror, stub.lastRepo)
+	}
+	var detail domain.ImageCacheRepositoryDetail
+	if err := json.Unmarshal(resp.Result().Body(), &detail); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(detail.Tags) != 1 || detail.Tags[0].Tag != "3.20" {
+		t.Fatalf("detail = %+v", detail)
+	}
+}
+
+func TestHandleImageCacheRepositoryNotFound(t *testing.T) {
+	stub := &stubImageCacheService{detailErr: domain.ErrImageCacheMirrorNotFound}
+	s, bearer := newTestServerForImageCacheEnv(t, stub)
+
+	resp := ut.PerformRequest(newImageCacheEngine(s), "GET", "/api/v1/image-cache/mirrors/nope/repositories/library/alpine", nil,
+		ut.Header{Key: "Authorization", Value: bearer})
+	if resp.Result().StatusCode() != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.Result().StatusCode())
 	}
 }
 

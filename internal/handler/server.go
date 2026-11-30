@@ -823,6 +823,7 @@ func (s *Server) registerRoutes(h *server.Hertz) {
 	h.POST("/api/v1/history/purge-all", s.adminOnly(s.handleHistoryPurgeAll))
 	h.GET("/api/v1/status", s.handlePlatformStatus)
 	h.GET("/api/v1/image-cache", s.adminOnly(s.handleImageCacheInfo))
+	h.GET("/api/v1/image-cache/mirrors/:mirrorID/repositories/*repo", s.adminOnly(s.handleImageCacheRepository))
 	h.POST("/api/v1/image-cache/prune", s.adminOnly(s.handleImageCachePrune))
 	h.POST("/api/v1/image-cache/prune-all", s.adminOnly(s.handleImageCachePruneAll))
 	h.GET("/api/v1/remote-cache", s.handleRemoteCacheStats)
@@ -910,11 +911,14 @@ func (s *Server) registerRoutes(h *server.Hertz) {
 	h.POST("/api/v1/github/device/code", s.handleGitHubDeviceCode)
 	h.POST("/api/v1/github/device/poll", s.handleGitHubDevicePoll)
 	h.GET("/api/v1/github/owners", s.handleGitHubOwners)
+	h.GET("/api/v1/github/defaults", s.handleGitHubDefaults)
 	h.POST("/api/v1/orgs/:org/github/oauth/start", s.handleGitHubOrgOAuthStart)
 	h.GET("/api/v1/orgs/:org/github/accounts", s.handleGitHubOrgAccountsList)
 	h.POST("/api/v1/orgs/:org/github/accounts", s.handleGitHubOrgAccountCreate)
 	h.DELETE("/api/v1/orgs/:org/github/accounts/:accountID", s.handleGitHubOrgAccountDelete)
 	h.GET("/api/v1/orgs/:org/github/repositories", s.handleGitHubOrgRepositories)
+	h.GET("/api/v1/orgs/:org/github/webhook", s.handleGitHubOrgWebhookGet)
+	h.POST("/api/v1/orgs/:org/github/webhook", s.handleGitHubOrgWebhookGenerate)
 	h.POST("/api/v1/orgs/:org/github/sources", s.handleGitHubOrgSources)
 	h.PUT("/api/v1/orgs/:org/github/repos/:owner/:repo/settings", s.handleGitHubOrgRepoSettingsPut)
 	h.DELETE("/api/v1/orgs/:org/github/repos/:owner/:repo/claim", s.handleGitHubOrgRepoClaimDelete)
@@ -929,6 +933,7 @@ func (s *Server) registerRoutes(h *server.Hertz) {
 	h.PUT("/api/v1/orgs/:org/environments/:env/secrets", s.handleEnvSecretPut)
 	h.DELETE("/api/v1/orgs/:org/environments/:env/secrets/:name", s.handleEnvSecretDelete)
 	h.POST("/v1/webhooks/:provider/:sourceID", s.handleForgeWebhook)
+	h.POST("/v1/webhooks/github/org/:org", s.handleOrgWebhook)
 	h.GET("/api/v1/orgs/:org/checks", s.handleOrgChecksList)
 	h.GET("/api/v1/checks/runs/:id", s.handleCheckRunGet)
 	h.DELETE("/api/v1/checks/runs/:id", s.handleCheckRunDelete)
@@ -1410,6 +1415,11 @@ func (s *Server) handleOTel(signal string) app.HandlerFunc {
 				sums := batch.Summaries[i]
 				s.attribution.Ingest(ctx, org.ID, sums.TraceID, attributionUserID(id), sums.CIRepo, sums.GitRemote, sums.CIProvider, sums.Version, sums.Status, sums.DurationMS, sums.StartedAt)
 			}
+			if s.checks != nil {
+				for _, cs := range batch.CheckSpans {
+					s.checks.AttributeCheckTrace(ctx, org.ID, cs.TraceID, cs.CheckName, cs.ModuleCommit)
+				}
+			}
 		}
 
 		s.metrics.OTelIngestTotal.WithLabelValues(signal, "request").Inc()
@@ -1514,30 +1524,35 @@ func (s *Server) handleFleetInfo(ctx context.Context, c *app.RequestContext) {
 		writeError(c, consts.StatusInternalServerError, "fleet unavailable")
 		return
 	}
-	for _, info := range infos {
-		info.OrgSlug = org.Name
+	for i := range infos {
+		infos[i].OrgSlug = org.Name
+		infos[i].OrgDisplayName = org.DisplayName
 	}
 	writeJSON(c, infos)
 }
 
-// enrichFleetOrgs fills OrgSlug on cross-org fleet entries.
+// enrichFleetOrgs fills OrgSlug/OrgDisplayName on cross-org fleet entries.
 func (s *Server) enrichFleetOrgs(ctx context.Context, infos []domain.FleetInfo) []domain.FleetInfo {
 	if s.orgs == nil {
 		return infos
 	}
-	cache := make(map[string]string)
+	cache := make(map[string]*domain.Org)
 	for i := range infos {
 		if infos[i].Org == "" {
 			continue
 		}
-		name, ok := cache[infos[i].Org]
+		org, ok := cache[infos[i].Org]
 		if !ok {
-			if o, err := s.orgs.Get(ctx, infos[i].Org); err == nil {
-				name = o.Name
+			if found, err := s.orgs.Get(ctx, infos[i].Org); err == nil {
+				org = found
 			}
-			cache[infos[i].Org] = name
+			cache[infos[i].Org] = org
 		}
-		infos[i].OrgSlug = name
+		if org == nil {
+			continue
+		}
+		infos[i].OrgSlug = org.Name
+		infos[i].OrgDisplayName = org.DisplayName
 	}
 	return infos
 }

@@ -16,7 +16,12 @@ const (
 	SecretScopeEnvironment      SecretScope = "environment"
 	SecretScopeGitHubUser       SecretScope = "github_user"
 	SecretScopeGitHubOrgAccount SecretScope = "github_org_account" //nolint:gosec // scope name, not a credential
+	SecretScopeGitHubOrgWebhook SecretScope = "github_org_webhook" //nolint:gosec // scope name, not a credential
 )
+
+// GitHubOrgWebhookSecretName is the fixed secret name holding the org-global
+// GitHub webhook secret (one per org, shared by all repos).
+const GitHubOrgWebhookSecretName = "webhook"
 
 // GitHubOrgAccountScopeID builds the tenant-isolated scope identifier
 // "<orgID>/<accountID>" for SecretScopeGitHubOrgAccount.
