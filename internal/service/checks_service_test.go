@@ -913,8 +913,8 @@ func TestChecksServiceHandleOrgWebhook(t *testing.T) {
 		{name: "bad signature rejected", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: false, wantErr: domain.ErrForbidden, calls: 1},
 		{name: "bad signature blocks parse", orgID: "acme", body: `{not-json`, orgSecret: "org-secret", accept: false, wantErr: domain.ErrForbidden, calls: 1},
 		{name: "unknown repo not found", orgID: "acme", body: `{"repository":{"full_name":"acme/other"}}`, orgSecret: "org-secret", accept: true, wantErr: domain.ErrNotFound, calls: 1},
-		{name: "foreign org cannot match", orgID: "other", body: validBody, orgSecret: "other-secret", accept: true, wantErr: domain.ErrNotFound, calls: 1},
-		{name: "org without secret not found", orgID: "acme", body: validBody, accept: true, wantErr: domain.ErrNotFound},
+		{name: "org without secret rejected", orgID: "acme", body: validBody, accept: true, wantErr: domain.ErrForbidden},
+		{name: "unknown org rejected", orgID: "no-such-org", body: validBody, orgSecret: "org-secret", accept: true, wantErr: domain.ErrForbidden, calls: 1},
 		{name: "missing repository field", orgID: "acme", body: `{"zen":"hi"}`, orgSecret: "org-secret", accept: true, wantErr: domain.ErrValidation, calls: 1},
 		{name: "ambiguous repo not found", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: true, extraSource: true, wantErr: domain.ErrNotFound, calls: 1},
 		{name: "duplicate delivery dispatches once", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: true, wantRuns: 1, calls: 2},
@@ -964,5 +964,41 @@ func TestChecksServiceHandleOrgWebhook(t *testing.T) {
 				t.Fatalf("verified with %q, want the org-global secret", provider.gotSecret)
 			}
 		})
+	}
+}
+
+// TestChecksServiceHandleOrgWebhookForeignOrgScoped proves the lookup namespace
+// is the URL org: a delivery whose signature verifies for org "other" but whose
+// repository.full_name names a repo claimed only by org "acme" yields 404 (no
+// cross-org dispatch), even though "other" has its own bridge secret and source.
+func TestChecksServiceHandleOrgWebhookForeignOrgScoped(t *testing.T) {
+	svc, provider, store := newChecksServiceWithRecordingProvider(t, "", "", "org-secret")
+	provider.accept = true
+	ctx := context.Background()
+
+	orgRepo := repository.NewOrgRepo(store)
+	if err := orgRepo.Create(ctx, &domain.Org{ID: "other", Name: "other", DisplayName: "Other"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.secrets.Put(ctx, domain.SecretScopeGitHubOrgWebhook, "other", domain.GitHubOrgWebhookSecretName, "other-secret"); err != nil {
+		t.Fatal(err)
+	}
+	tokenCT, _ := svc.secrets.SealRaw(domain.SecretScopeOrg, "other", "forge-token")
+	other := &domain.ForgeSource{ID: "src-other", OrgID: "other", Provider: domain.ForgeGitHub, Repo: "other/otherrepo", TokenCiphertext: tokenCT}
+	if err := repository.NewForgeSourceRepo(store).Upsert(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+
+	body := []byte(`{"ref":"refs/heads/main","after":"abc123","repository":{"full_name":"acme/repo"}}`)
+	_, err := svc.HandleOrgWebhook(ctx, domain.ForgeGitHub, "other", map[string]string{"X-GitHub-Event": "push"}, body)
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound (acme/repo must not match inside org other)", err)
+	}
+	if provider.gotSecret != "other-secret" {
+		t.Fatalf("verified with %q, want org other's secret", provider.gotSecret)
+	}
+	runner := svc.runner.(*fakeCheckRunner)
+	if len(runner.runs) != 0 {
+		t.Fatalf("runs = %d, want 0 (no cross-org dispatch)", len(runner.runs))
 	}
 }

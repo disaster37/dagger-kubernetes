@@ -242,9 +242,11 @@ func (s *GitHubIntegrationService) GenerateOrgWebhookSecret(ctx context.Context,
 // every bridge-backed per-repo hook of the org after a secret rotation. Without
 // it GitHub keeps signing with the old secret and deliveries fail closed until
 // the next repository claim. Best-effort by design: per-source failures are
-// logged, and the reconciler retries.
+// logged, but every source is always attempted — there is no batch bound and no
+// leader gate (a rotation may be served by a follower, and the reconciler does
+// not re-register on a secret-only change).
 func (s *GitHubIntegrationService) reRegisterBridgeRepoHooks(ctx context.Context, orgID string) {
-	if !s.webhookBridgeEnabled() || s.forgeSources == nil || s.forgeProvider == nil || !s.isLeader() {
+	if !s.webhookBridgeEnabled() || s.forgeSources == nil || s.forgeProvider == nil {
 		return
 	}
 	org, err := s.orgs.Get(ctx, orgID)
@@ -262,15 +264,15 @@ func (s *GitHubIntegrationService) reRegisterBridgeRepoHooks(ctx context.Context
 		s.logger.WithError(err).WithField("org_id", orgID).Warn("github bridge hook re-registration skipped")
 		return
 	}
-	processed := 0
+	// Re-register EVERY bridge-backed source. There is no batch bound and no
+	// leader gate here: rotation must reach every repo's hook synchronously, and
+	// the reconciler cannot detect a secret-only change (it only re-registers on
+	// a callback/id drift), so a skipped or partially-applied rotation would
+	// leave hooks signed with the old secret indefinitely (fail-closed outage).
 	for _, src := range sources {
-		if processed >= maxWebhookReconcileBatch {
-			break
-		}
 		if src.Provider != domain.ForgeGitHub {
 			continue
 		}
-		processed++
 		if err := s.reregisterSourceHook(ctx, org, src, secret); err != nil {
 			s.logger.WithError(err).WithField("org_id", orgID).WithField("source_id", src.ID).Warn("github bridge hook re-registration failed")
 		}

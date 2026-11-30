@@ -1217,8 +1217,9 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
     `POST /v1/webhooks/github/org/:org`. The URL org is authoritative: the HMAC
     is verified with that org's global secret **before any parsing**, then
     `repository.full_name` selects the single claimed source inside that org.
-    Unknown repo, foreign-org repo, or an org with no secret → `404`; bad
-    signature → `401`; missing `repository` → `400`; oversized body → `413`.
+    Unknown repo, foreign-org repo, or an ambiguous repo → `404`; org with no
+    secret or a bad signature → `401`; missing `repository` → `400`; oversized
+    body → `413`.
     Duplicate deliveries inherit check-run idempotency.
   - **gohookbridge walkthrough.** The bridge channel is the expanded template;
     make the channel's secret (or gohookbridge's `global.Defaults.WebhookSecret`

@@ -1732,6 +1732,69 @@ func TestGitHubIntegrationWebhookReconcilerLeaderOnly(t *testing.T) {
 	}
 }
 
+// TestGitHubIntegrationRotationOnFollowerReRegisters proves a secret rotation
+// served by a follower still re-registers every bridge hook (re-registration is
+// not leader-gated; only the periodic reconciler is).
+func TestGitHubIntegrationRotationOnFollowerReRegisters(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.WebhookBridgeURL = bridgeTestTemplate
+	if _, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org); err != nil {
+		t.Fatal(err)
+	}
+	env.gh.repos = append(env.gh.repos,
+		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
+	)
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "acme", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/acme/api", SourceID: &acct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	before := env.provider.registerCalls
+	env.svc.leaderFn = func() bool { return false }
+	if _, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org); err != nil {
+		t.Fatal(err)
+	}
+	if env.provider.registerCalls != before+1 {
+		t.Fatalf("register calls after follower rotation = %d, want %d", env.provider.registerCalls, before+1)
+	}
+}
+
+// TestGitHubIntegrationRotationReRegistersBeyondBatch proves a rotation reaches
+// every bridge source — no batch bound leaves hooks past the 100th source
+// signed with the old secret.
+func TestGitHubIntegrationRotationReRegistersBeyondBatch(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.WebhookBridgeURL = bridgeTestTemplate
+	if _, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org); err != nil {
+		t.Fatal(err)
+	}
+	const n = 105
+	for i := 0; i < n; i++ {
+		tokenCT, err := env.secrets.SealRaw(domain.SecretScopeOrg, env.org.ID, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := &domain.ForgeSource{
+			ID: fmt.Sprintf("src-%03d", i), OrgID: env.org.ID, Provider: domain.ForgeGitHub,
+			Repo: "acme/repo", TokenCiphertext: tokenCT,
+		}
+		if err := env.forges.Upsert(ctx, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env.provider.registerCalls = 0
+	env.svc.reRegisterBridgeRepoHooks(ctx, env.org.ID)
+	if env.provider.registerCalls != n {
+		t.Fatalf("register calls = %d, want %d (every bridge source re-registered)", env.provider.registerCalls, n)
+	}
+}
+
 // TestGitHubIntegrationRepositoryListShowsWebhookURL proves the picker carries
 // the exact callback dagger registers for a claimed repo (bridge channel).
 func TestGitHubIntegrationRepositoryListShowsWebhookURL(t *testing.T) {

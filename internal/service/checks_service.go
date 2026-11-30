@@ -251,9 +251,13 @@ func (s *ChecksService) HandleOrgWebhook(ctx context.Context, provider domain.Fo
 	secret, err := s.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, orgID, domain.GitHubOrgWebhookSecretName)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
-			// 404 (not 401) so the response cannot enumerate which orgs are
-			// bridge-configured.
-			return nil, fmt.Errorf("%w: no bridge channel for this organization", domain.ErrNotFound)
+			// An org with no bridge secret cannot be authenticated. Return 401
+			// (not 404) so an unauthenticated caller cannot distinguish "org
+			// exists with a secret" from "org has no secret" (or "org does not
+			// exist"): a bad signature and a missing secret must be
+			// indistinguishable. 404 is reserved for a *verified* delivery whose
+			// repository is not claimed here. (CWE-204)
+			return nil, fmt.Errorf("%w: invalid webhook signature", domain.ErrForbidden)
 		}
 		return nil, err
 	}

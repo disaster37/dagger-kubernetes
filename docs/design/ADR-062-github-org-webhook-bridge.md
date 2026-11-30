@@ -77,7 +77,9 @@ An empty template keeps direct per-repo webhooks.
 `POST /v1/webhooks/github/org/:org`:
 
 1. Resolves `:org` (slug or ID) to the canonical org ID.
-2. Reveals that org's global secret; no secret → `404`.
+2. Reveals that org's global secret; no secret → `401` (a missing secret and a
+   bad signature are indistinguishable, so the response cannot enumerate which
+   orgs are bridge-configured).
 3. **Verifies the HMAC before parsing anything** (constant time). A bad or
    missing signature → `401` with no store read or side effect.
 4. Parses `repository.full_name`; missing → `400`.
@@ -97,8 +99,10 @@ inherit check-run idempotency.
 
 ### D4 — Rotation and reconciliation
 
-- Rotating the org secret re-registers every bridge-backed repo hook of that org
-  with the new secret (best effort; the reconciler retries).
+- Rotating the org secret re-registers **every** bridge-backed repo hook of that
+  org with the new secret synchronously (no batch bound, no leader gate — a
+  rotation may be served by a follower, and the reconciler does not re-register
+  on a secret-only change). Per-source failures are logged best-effort.
 - A leader-only reconciler runs every 2 minutes plus a first pass. It converges
   each GitHub source to the desired callback: bridge channel or direct endpoint.
   It covers old-model sources with no hook id, bridge enable/disable, a changed
