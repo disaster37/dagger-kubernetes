@@ -1,9 +1,9 @@
-# Upgrade guide — from `0.0.10` to the new release
+# Upgrade guide — from `0.0.10` to `0.1.0`
 
 > **Audience:** operators of a self-hosted **dagger-kubernetes** deployment running release `0.0.10`.
 > **Scope:** everything that changed since `0.0.10`, with a focus on the Helm chart and the supervisor's persistent storage; the compatibility verdict; the Helm values to update; and two upgrade paths — **in place** (preserves data) and **clean recreation** (fresh start).
 >
-> Replace `<new-version>` with the release you are installing (for example `0.1.1`).
+> This guide covers the **`0.1.0`** release.
 
 ## TL;DR
 
@@ -23,7 +23,7 @@
 | API routes | ⚠️ Breaking: unscoped `/api/v1/groups` and `/api/v1/projects` are removed → use `/api/v1/orgs/<org>/...` |
 | Service port names | ⚠️ Breaking for custom manifests: `http` → `control`, `tls` → `data` |
 | Engine fleets | ⚠️ Renamed (`dagger-engine-org-<16hex>-<vslug>`); old shared fleets are orphaned (disposable warm caches) |
-| Rollback to `0.0.10` | ❌ Not supported once the new release has written data (new Raft command kinds/fields) |
+| Rollback to `0.0.10` | ❌ Not supported once `0.1.0` has written data (new Raft command kinds/fields) |
 
 **Recommendation**
 
@@ -61,7 +61,7 @@
 
 ## 3. Helm chart changes
 
-Chart version `0.1.0` → `0.1.1` in the repository; the published chart version equals the release tag (`appVersion` follows it too).
+**Published chart version:** `0.0.10` → `0.1.0` (the release tag; `appVersion` follows it).
 
 ### 3.1 New values (all optional; defaults are safe)
 
@@ -135,7 +135,7 @@ Chart version `0.1.0` → `0.1.1` in the repository; the published chart version
 2. **Service port names.** `http` → `control`, `tls` → `data`. Update custom manifests that reference the old names.
 3. **Engine fleets.** New per-org naming (`dagger-engine-org-<16hex>-<vslug>`). Pre-existing shared fleets (`dagger-engine-<vslug>`) are not adopted — delete them after the upgrade (§7 note); their PVCs are disposable warm caches.
 4. **`dataIngress` on F5 NGINX.** The old annotation-only TLS passthrough does not work on F5 NGINX Ingress Controller; set `dataIngress.passthroughVia: transportServer`.
-5. **Rollback.** Rolling back to `0.0.10` after the new release has written data is not supported (new Raft command kinds/fields). Restore the PVC backups taken before the upgrade instead.
+5. **Rollback.** Rolling back to `0.0.10` after `0.1.0` has written data is not supported (new Raft command kinds/fields). Restore the PVC backups taken before the upgrade instead.
 6. **Known hazard — Raft TLS keyring rotation during rollout.** If a CA rotation is in flight when pods restart, followers can deadlock with `x509: certificate signed by unknown authority` and lose quorum. Recovery is possible (restart the affected pods in place; temporarily add the previous CA to the `<release>-raft-ca` Secret so trust pools overlap), but for dev/test the clean recreation (§8) is faster and safer. Mitigation: upgrade during a quiet window and verify the cluster is healthy before starting.
 7. **Known limitation.** `supervisor.config.raft.recoveryMode` is documented in `values.yaml` but not rendered by the chart — setting it via Helm has no effect. Use the `DAGGER_KUBERNETES_RAFT_RECOVERY_MODE` env var (or edit the ConfigMap) if you need it.
 
@@ -185,7 +185,7 @@ kubectl -n <namespace> logs statefulset/<release>-dagger-kubernetes --tail=50 | 
 
 # 5. Upgrade.
 helm upgrade <release> oci://ghcr.io/disaster37/charts/dagger-kubernetes \
-  --version <new-version> -f values-0.0.10.yaml -n <namespace>
+  --version 0.1.0 -f values-0.0.10.yaml -n <namespace>
 
 # 6. Watch the rollout (pods restart one by one; leader election can take ~60–120 s).
 kubectl -n <namespace> rollout status statefulset/<release>-dagger-kubernetes --timeout=600s
@@ -225,7 +225,7 @@ kubectl create namespace <namespace>
 
 # 4. Install the new version.
 helm install <release> oci://ghcr.io/disaster37/charts/dagger-kubernetes \
-  --version <new-version> -f values-new.yaml -n <namespace>
+  --version 0.1.0 -f values-new.yaml -n <namespace>
 ```
 
 **What you lose:** all users/groups/projects/tokens, trace metadata, orgs, quotas, integrations, and — if you delete the namespace — the S3 cache and the CA secrets. The bootstrap admin is re-provisioned on first boot: set `auth.bootstrapAdmin.password` or read the generated password from the pod logs.
@@ -317,4 +317,4 @@ dataIngress:
 - **Old engine fleets keep running.** They are not adopted by the new per-org naming; delete them (§7 note) or let the idle-version GC reclaim them.
 - **Remote cache does not connect.** Check: engine ≥ `v1.0.0-beta.28`; `s3EngineEndpoint` equals the S3 host engines dial; the ingress allows WebSocket upgrades to `/v1/engine` (on NGINX Inc add `nginx.org/websocket-services: <release>-dagger-kubernetes-control`).
 - **Follower `/api/v1/remote-cache` shows 0 entries.** Stats are per-pod (local index); query the leader or S3 for totals.
-- **Rollback.** Rolling back to `0.0.10` after the new release has written data is not supported. Restore the PVC backups taken in §7 step 2, or recreate.
+- **Rollback.** Rolling back to `0.0.10` after `0.1.0` has written data is not supported. Restore the PVC backups taken in §7 step 2, or recreate.
