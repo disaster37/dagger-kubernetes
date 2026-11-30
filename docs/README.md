@@ -1191,33 +1191,54 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
     what the supervisor will store; an explicit flag sent by a caller always
     wins, and later updates never re-apply the defaults.
 - **GitHub webhook bridge (ADR-062).** Set
-  `forge.github.webhook_bridge.url` to a single org-level webhook bridge
-  (gohookbridge/ghroute-style) instead of one webhook per repository. When it is
-  set and the connected account is a GitHub **Organization**, enabling a
-  repository registers **one** org-level hook (`POST /orgs/{owner}/hooks`,
-  events `push`/`pull_request`/`release`) pointing at the bridge and stores no
-  per-repo webhook secret; user-owned accounts keep per-repository webhooks.
-  The org hook is left in place when a single repository is released, and
-  registration is idempotent (an existing hook with the same URL is replaced, so
-  a rotated secret reaches the live hook).
+  `forge.github.webhook_bridge.url` to a **template** for one gohookbridge
+  channel per organization (gohookbridge/ghroute-style). Only `{org_id}` (the
+  canonical `org-<16hex>`, recommended) and `{org}` (the immutable org slug) are
+  valid; the expanded URL's path must be a single `[a-zA-Z0-9_-]{1,64}` segment
+  (gohookbridge accepts `/{channel}` only). Query strings, fragments, non-https
+  and multi-segment paths are rejected at config load. An empty template keeps
+  direct per-repository webhooks.
+  - **Hooks stay per repository.** In bridge mode enabling a repository registers
+    a normal per-repo hook (`POST /repos/{owner}/{repo}/hooks`, events
+    `push`/`pull_request`/`release`) pointing at the org's **channel URL** and
+    signed with the org-global secret. The source stores no per-repo secret.
+    User-owned accounts behave the same way; owner type no longer matters.
+  - **Fail closed.** If the org secret has not been generated, enabling a
+    repository returns `409` ("generate it on the Webhook bridge card") and no
+    source or hook is written. The secret is never generated implicitly.
   - **Org-global secret.** Stored once per organization as a sealed secret
-    (`github_org_webhook|<orgID>` / `webhook`) and shared by every repository of
-    that org. `GET /api/v1/orgs/:org/github/webhook` reports
-    `{bridge_url, secret_exists}` (never the value); `POST` on the same path
-    generates or rotates it and returns the plaintext **once** for the operator
-    to paste into the bridge. The UI surfaces this as the **Webhook bridge** card
-    on the GitHub integration page.
-  - **Bridge contract.** The bridge keeps the inbound body byte-identical and
-    forwards `X-Hub-Signature-256` and `X-GitHub-Event` to the supervisor's
-    per-repository endpoint `/v1/webhooks/github/<forgeID>`. It must **not**
-    re-sign per receiver: inbound verification falls back to the org-global
-    secret when a source has no per-repo secret (then to
-    `forge.webhook_secret`; all empty stays fail-closed). Routing (event →
-    repository) is the bridge's responsibility.
-  - **Credential scope.** Creating an org-level hook needs the GitHub credential
-    to carry `admin:org_hook`; add it to `forge.github.oauth.scopes` when the
-    bridge is enabled. Registration failure rolls the repository claim back with
-    a message naming the missing permission.
+    (`github_org_webhook|<orgID>` / `webhook`). `GET
+    /api/v1/orgs/:org/github/webhook` reports
+    `{bridge_url, channel_template, resolved_channel, placeholders,
+    secret_exists}` (never the value); `POST` on the same path generates or
+    rotates it and returns the plaintext **once**. Rotation re-registers every
+    bridge-backed repo hook of the org with the new secret.
+  - **Org-scoped receive endpoint.** Every per-repo bridge hook points at
+    `POST /v1/webhooks/github/org/:org`. The URL org is authoritative: the HMAC
+    is verified with that org's global secret **before any parsing**, then
+    `repository.full_name` selects the single claimed source inside that org.
+    Unknown repo, foreign-org repo, or an org with no secret → `404`; bad
+    signature → `401`; missing `repository` → `400`; oversized body → `413`.
+    Duplicate deliveries inherit check-run idempotency.
+  - **gohookbridge walkthrough.** The bridge channel is the expanded template;
+    make the channel's secret (or gohookbridge's `global.Defaults.WebhookSecret`
+    for unknown channels) equal the org's dagger-side secret. The client forwards
+    to one static target, so run **one client per org**:
+    `gohookbridge client https://<bridge>/<channel>
+    https://<dagger>/v1/webhooks/github/org/<org>`. Configure and verify the
+    client **before** setting the template fleet-wide, or per-repo hooks land on
+    a channel nobody forwards.
+  - **Reconciliation and cleanup.** A leader-only reconciler (2-minute tick plus
+    a first pass) converges every source to the desired callback, covering
+    bridge enable/disable, template changes, old-model sources with no stored
+    hook id, and the one-time backfill of `WebhookID`/`WebhookCallbackURL`. A
+    converged source is not touched, so there is no churn. Releasing a
+    bridge-mode repository deletes its hook **by stored id** (suffix matching
+    would destroy other repos' hooks). Leftover org-level hooks from the
+    withdrawn ADR-062 model are deleted best-effort at startup; if the credential
+    cannot manage org hooks, delete them manually with
+    `DELETE /orgs/{owner}/hooks/{id}`. No organization-hook scope is required
+    for normal operation.
 - **OTLP read-back.** `GET /v1/{traces,logs,metrics}/:traceID` streams framed
   binary `application/vnd.dagger.otlp.stream` data for `dagger trace` and
   `dagger agent -r`.
