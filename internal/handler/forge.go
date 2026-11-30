@@ -83,19 +83,9 @@ func (s *Server) handleForgeSourceDelete(ctx context.Context, c *app.RequestCont
 	c.SetStatusCode(consts.StatusNoContent)
 }
 
-// handleForgeWebhook receives POST /v1/webhooks/:provider/:sourceID. Signature
-// failures are counted but never recorded as token failures (shared NAT IPs).
-func (s *Server) handleForgeWebhook(ctx context.Context, c *app.RequestContext) {
-	if s.checks == nil {
-		writeError(c, consts.StatusNotFound, "checks disabled")
-		return
-	}
-	body, err := readBoundedBody(c, maxControlBody)
-	if err != nil {
-		writeError(c, consts.StatusBadRequest, "invalid body")
-		return
-	}
-	headers := map[string]string{
+// webhookHeaders extracts the signature/event headers a forge delivery carries.
+func webhookHeaders(c *app.RequestContext) map[string]string {
+	return map[string]string{
 		"X-Hub-Signature-256": string(c.Request.Header.Peek("X-Hub-Signature-256")),
 		"X-Gitlab-Token":      string(c.Request.Header.Peek("X-Gitlab-Token")),
 		"X-Gitea-Signature":   string(c.Request.Header.Peek("X-Gitea-Signature")),
@@ -103,8 +93,60 @@ func (s *Server) handleForgeWebhook(ctx context.Context, c *app.RequestContext) 
 		"X-Gitlab-Event":      string(c.Request.Header.Peek("X-Gitlab-Event")),
 		"X-Gitea-Event":       string(c.Request.Header.Peek("X-Gitea-Event")),
 	}
+}
+
+// readWebhookBody reads a bounded webhook body, writing the mapped error and
+// returning ok=false on failure.
+func readWebhookBody(c *app.RequestContext) ([]byte, bool) {
+	body, err := readBoundedBody(c, maxControlBody)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeError(c, consts.StatusRequestEntityTooLarge, "request body too large")
+			return nil, false
+		}
+		writeError(c, consts.StatusBadRequest, "invalid body")
+		return nil, false
+	}
+	return body, true
+}
+
+// handleForgeWebhook receives POST /v1/webhooks/:provider/:sourceID. Signature
+// failures are counted but never recorded as token failures (shared NAT IPs).
+func (s *Server) handleForgeWebhook(ctx context.Context, c *app.RequestContext) {
+	if s.checks == nil {
+		writeError(c, consts.StatusNotFound, "checks disabled")
+		return
+	}
+	body, ok := readWebhookBody(c)
+	if !ok {
+		return
+	}
 	provider := domain.ForgeKind(c.Param("provider"))
-	res, err := s.checks.HandleWebhook(ctx, provider, c.Param("sourceID"), headers, body)
+	res, err := s.checks.HandleWebhook(ctx, provider, c.Param("sourceID"), webhookHeaders(c), body)
+	s.writeWebhookResult(c, provider, res, err)
+}
+
+// handleOrgWebhook receives POST /v1/webhooks/github/org/:org, the target of
+// every per-repo bridge hook of one org. The URL org is authoritative: the HMAC
+// is verified with that org's global secret before the payload is parsed, and
+// repository.full_name only selects a source inside that org.
+func (s *Server) handleOrgWebhook(ctx context.Context, c *app.RequestContext) {
+	if s.checks == nil {
+		writeError(c, consts.StatusNotFound, "checks disabled")
+		return
+	}
+	body, ok := readWebhookBody(c)
+	if !ok {
+		return
+	}
+	provider := domain.ForgeGitHub
+	orgID := s.canonicalOrgID(ctx, c.Param("org"))
+	res, err := s.checks.HandleOrgWebhook(ctx, provider, orgID, webhookHeaders(c), body)
+	s.writeWebhookResult(c, provider, res, err)
+}
+
+// writeWebhookResult maps a webhook handling outcome to the HTTP response.
+func (s *Server) writeWebhookResult(c *app.RequestContext, provider domain.ForgeKind, res *service.WebhookResult, err error) {
 	if err != nil {
 		if errors.Is(err, domain.ErrForbidden) {
 			s.metrics.WebhookSignatureInvalid.WithLabelValues(string(provider)).Inc()

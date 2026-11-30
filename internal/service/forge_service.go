@@ -23,7 +23,11 @@ type ForgeService struct {
 	repoSettings  domain.RepoSettingRepository
 	publicURL     string
 	defaultEvents domain.RepoTriggerDefaults
-	logger        *logrus.Logger
+	// webhookBridgeURL is the org-channel template ("" = direct per-repo hooks).
+	webhookBridgeURL string
+	// orgNameResolver fills the {org} placeholder for the bridge template.
+	orgNameResolver func(ctx context.Context, orgID string) (string, error)
+	logger          *logrus.Logger
 }
 
 // NewForgeService returns a ForgeService.
@@ -48,6 +52,53 @@ func (s *ForgeService) WithGitHubSync(accounts domain.GitHubAccountSourceReposit
 func (s *ForgeService) WithDefaultGitHubEvents(d domain.RepoTriggerDefaults) *ForgeService {
 	s.defaultEvents = d
 	return s
+}
+
+// WithWebhookBridge enables the org-channel bridge template for GitHub
+// sources (forge.github.webhook_bridge.url; "" keeps direct per-repo hooks).
+func (s *ForgeService) WithWebhookBridge(template string) *ForgeService {
+	s.webhookBridgeURL = template
+	return s
+}
+
+// WithOrgNameResolver supplies the org slug for the {org} bridge placeholder.
+func (s *ForgeService) WithOrgNameResolver(fn func(ctx context.Context, orgID string) (string, error)) *ForgeService {
+	s.orgNameResolver = fn
+	return s
+}
+
+// desiredWebhookURL resolves the callback a new source registers.
+func (s *ForgeService) desiredWebhookURL(ctx context.Context, orgID string, provider domain.ForgeKind, id string) (string, error) {
+	if provider != domain.ForgeGitHub || s.webhookBridgeURL == "" {
+		return fmt.Sprintf("%s/v1/webhooks/%s/%s", s.publicURL, provider, id), nil
+	}
+	orgName := ""
+	if s.orgNameResolver != nil {
+		name, err := s.orgNameResolver(ctx, orgID)
+		if err != nil {
+			return "", fmt.Errorf("resolve org name for webhook bridge: %w", err)
+		}
+		orgName = name
+	}
+	return domain.ExpandWebhookBridgeURL(s.webhookBridgeURL, orgID, orgName)
+}
+
+// orgBridgeSecret reveals the org-global secret when bridge mode applies.
+func (s *ForgeService) orgBridgeSecret(ctx context.Context, orgID string) (string, error) {
+	if s.webhookBridgeURL == "" {
+		return "", nil
+	}
+	if s.secrets == nil {
+		return "", fmt.Errorf("%w: secret storage is not configured", domain.ErrValidation)
+	}
+	secret, err := s.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, orgID, domain.GitHubOrgWebhookSecretName)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return "", domain.ErrGitHubOrgWebhookSecretMissing
+		}
+		return "", err
+	}
+	return secret, nil
 }
 
 // ForgeSourceInput is the create/update payload.
@@ -85,6 +136,21 @@ func (s *ForgeService) CreateSource(ctx context.Context, in *ForgeSourceInput) (
 	if in.Provider == domain.ForgeGitHub && accountBase == "" {
 		accountBase = "https://api.github.com"
 	}
+	bridge := in.Provider == domain.ForgeGitHub && s.webhookBridgeURL != ""
+	var bridgeSecret string
+	if bridge {
+		// Fail closed before any source/account write when the org secret is
+		// not generated yet. The UI shows it only on explicit generate/rotate.
+		var berr error
+		bridgeSecret, berr = s.orgBridgeSecret(ctx, in.OrgID)
+		if berr != nil {
+			return nil, berr
+		}
+	}
+	callback, err := s.desiredWebhookURL(ctx, in.OrgID, in.Provider, id)
+	if err != nil {
+		return nil, err
+	}
 	tokenCT, err := s.secrets.SealRaw(domain.SecretScopeOrg, in.OrgID, in.Token)
 	if err != nil {
 		return nil, err
@@ -101,18 +167,24 @@ func (s *ForgeService) CreateSource(ctx context.Context, in *ForgeSourceInput) (
 	}
 	// Registering a webhook with an empty secret makes the forge send unsigned
 	// deliveries, which fail closed on verification. Auto-generate one so the
-	// remote webhook and the sealed value always agree.
-	webhookSecret := in.WebhookSecret
-	if webhookSecret == "" {
-		webhookSecret, err = forgeRandomHex(32)
-		if err != nil {
-			return nil, fmt.Errorf("generate webhook secret: %w", err)
+	// remote webhook and the sealed value always agree. In bridge mode the
+	// single org-global secret is used and no per-source secret is stored.
+	var webhookSecret, secretCT string
+	if bridge {
+		webhookSecret = bridgeSecret
+	} else {
+		webhookSecret = in.WebhookSecret
+		if webhookSecret == "" {
+			webhookSecret, err = forgeRandomHex(32)
+			if err != nil {
+				return nil, fmt.Errorf("generate webhook secret: %w", err)
+			}
+			s.logger.WithField("source_id", id).Info("generated webhook secret for forge source")
 		}
-		s.logger.WithField("source_id", id).Info("generated webhook secret for forge source")
-	}
-	secretCT, err := s.secrets.SealRaw(domain.SecretScopeOrg, in.OrgID, webhookSecret)
-	if err != nil {
-		return nil, err
+		secretCT, err = s.secrets.SealRaw(domain.SecretScopeOrg, in.OrgID, webhookSecret)
+		if err != nil {
+			return nil, err
+		}
 	}
 	now := time.Now().UTC()
 	src := &domain.ForgeSource{
@@ -144,14 +216,22 @@ func (s *ForgeService) CreateSource(ctx context.Context, in *ForgeSourceInput) (
 			return nil, err
 		}
 	}
-	callback := fmt.Sprintf("%s/v1/webhooks/%s/%s", s.publicURL, in.Provider, id)
-	// Clear any stale hook with the same callback URL before registering, so a
-	// recreate does not leave duplicates and pre-fix orphans are cleaned up.
-	if err := s.providers[in.Provider].DeleteWebhook(ctx, src, in.Token, ""); err != nil {
-		s.logger.WithError(err).WithField("source_id", id).Warn("forge webhook pre-clean failed")
+	// Clear any stale direct-mode hook with the same callback URL before
+	// registering. Bridge mode must never suffix-clean: every repo of the org
+	// shares one channel URL.
+	if !bridge {
+		if err := s.providers[in.Provider].DeleteWebhook(ctx, src, in.Token, ""); err != nil {
+			s.logger.WithError(err).WithField("source_id", id).Warn("forge webhook pre-clean failed")
+		}
 	}
-	if _, err := s.providers[in.Provider].RegisterWebhook(ctx, src, in.Token, callback, webhookSecret); err != nil {
+	if hookID, err := s.providers[in.Provider].RegisterWebhook(ctx, src, in.Token, callback, webhookSecret); err != nil {
 		s.logger.WithError(err).WithField("source_id", id).Warn("forge webhook registration failed")
+	} else {
+		src.WebhookID = hookID
+		src.WebhookCallbackURL = callback
+		if err := s.sources.Upsert(ctx, src); err != nil {
+			s.logger.WithError(err).WithField("source_id", id).Warn("forge webhook id persist failed; reconciler will backfill")
+		}
 	}
 	return src, nil
 }
@@ -208,11 +288,21 @@ func (s *ForgeService) Delete(ctx context.Context, id string) error {
 		return err
 	}
 	if p, ok := s.providers[src.Provider]; ok {
-		token, err := s.secrets.OpenRaw(domain.SecretScopeOrg, src.OrgID, src.TokenCiphertext)
-		if err != nil {
-			s.logger.WithError(err).WithField("source_id", id).Warn("forge webhook cleanup failed")
-		} else if err := p.DeleteWebhook(ctx, src, token, ""); err != nil {
-			s.logger.WithError(err).WithField("source_id", id).Warn("forge webhook cleanup failed")
+		webhookID := ""
+		skip := false
+		if s.webhookBridgeURL != "" && src.Provider == domain.ForgeGitHub {
+			// Every repo of an org shares the bridge channel URL; deleting by
+			// suffix would remove other repos' hooks. Use the stored id only.
+			webhookID = src.WebhookID
+			skip = webhookID == ""
+		}
+		if !skip {
+			token, err := s.secrets.OpenRaw(domain.SecretScopeOrg, src.OrgID, src.TokenCiphertext)
+			if err != nil {
+				s.logger.WithError(err).WithField("source_id", id).Warn("forge webhook cleanup failed")
+			} else if err := p.DeleteWebhook(ctx, src, token, webhookID); err != nil {
+				s.logger.WithError(err).WithField("source_id", id).Warn("forge webhook cleanup failed")
+			}
 		}
 	}
 	if s.repoSettings != nil {

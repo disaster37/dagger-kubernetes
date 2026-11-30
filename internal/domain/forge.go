@@ -29,11 +29,16 @@ type ForgeSource struct {
 	AccountSourceID         string    `json:"account_source_id,omitempty"`
 	TokenCiphertext         string    `json:"-"`
 	WebhookSecretCiphertext string    `json:"-"`
-	AppID                   string    `json:"app_id,omitempty"`
-	InstallationID          string    `json:"installation_id,omitempty"`
-	PrivateKeyCiphertext    string    `json:"-"`
-	CreatedAt               time.Time `json:"created_at"`
-	UpdatedAt               time.Time `json:"updated_at"`
+	// WebhookID and WebhookCallbackURL persist the remote hook identity so a
+	// bridge-mode source (whose per-repo hooks share one channel URL) is deleted
+	// by id instead of by URL suffix.
+	WebhookID            string    `json:"webhook_id,omitempty"`
+	WebhookCallbackURL   string    `json:"webhook_callback_url,omitempty"`
+	AppID                string    `json:"app_id,omitempty"`
+	InstallationID       string    `json:"installation_id,omitempty"`
+	PrivateKeyCiphertext string    `json:"-"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 // ForgeSourceRepository persists forge integrations.

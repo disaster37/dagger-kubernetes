@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -223,6 +224,68 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 		return &WebhookResult{Event: ev, RawEvent: rawEvent}, err
 	}
 	return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
+}
+
+// orgWebhookRepository is the minimal payload needed to resolve a bridge
+// delivery to a per-repo source. It is decoded ONLY after the HMAC verifies.
+type orgWebhookRepository struct {
+	Repository *struct {
+		FullName string `json:"full_name"`
+	} `json:"repository"`
+}
+
+// HandleOrgWebhook verifies an org-channel bridge delivery and dispatches it
+// through the existing per-source path. The :org from the URL is authoritative:
+// it selects the verification secret and the repo lookup namespace, and
+// repository.full_name is trusted only after the org-global HMAC verifies and
+// only to pick a source INSIDE that org. No store read or side effect happens
+// before verification.
+func (s *ChecksService) HandleOrgWebhook(ctx context.Context, provider domain.ForgeKind, orgID string, headers map[string]string, body []byte) (*WebhookResult, error) {
+	p, ok := s.providers[provider]
+	if !ok {
+		return nil, fmt.Errorf("%w: unsupported forge %q", domain.ErrValidation, provider)
+	}
+	if s.secrets == nil {
+		return nil, fmt.Errorf("%w: secret storage is not configured", domain.ErrValidation)
+	}
+	secret, err := s.secrets.Reveal(ctx, domain.SecretScopeGitHubOrgWebhook, orgID, domain.GitHubOrgWebhookSecretName)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			// 404 (not 401) so the response cannot enumerate which orgs are
+			// bridge-configured.
+			return nil, fmt.Errorf("%w: no bridge channel for this organization", domain.ErrNotFound)
+		}
+		return nil, err
+	}
+	if secret == "" || !p.VerifyWebhook(nil, secret, headers, body) {
+		return nil, fmt.Errorf("%w: invalid webhook signature", domain.ErrForbidden)
+	}
+	var payload orgWebhookRepository
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("%w: invalid webhook payload", domain.ErrValidation)
+	}
+	if payload.Repository == nil || strings.TrimSpace(payload.Repository.FullName) == "" {
+		return nil, fmt.Errorf("%w: webhook payload has no repository.full_name", domain.ErrValidation)
+	}
+	sources, err := s.sources.ListByOrg(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	var match *domain.ForgeSource
+	for _, src := range sources {
+		if src.Provider != provider || !sameRepo(src.Repo, payload.Repository.FullName) {
+			continue
+		}
+		if match != nil {
+			// Never guess between two sources that claim the same owner/name.
+			return nil, fmt.Errorf("%w: repository matches more than one source in this organization", domain.ErrNotFound)
+		}
+		match = src
+	}
+	if match == nil {
+		return nil, fmt.Errorf("%w: repository is not claimed in this organization", domain.ErrNotFound)
+	}
+	return s.HandleWebhook(ctx, provider, match.ID, headers, body)
 }
 
 // failDispatch transitions a run to "failed" after a dispatch error so it is

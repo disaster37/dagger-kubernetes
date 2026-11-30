@@ -34,11 +34,6 @@ type fakeGitHubAPI struct {
 	refreshCalls        int
 	profileRevokedCalls int
 	reposRevokedCalls   int
-	orgHookCalls        int
-	orgHookURL          string
-	orgHookSecret       string
-	orgHookErr          error
-	deletedOrgHooks     int
 }
 
 func (f *fakeGitHubAPI) AuthorizeURL(clientID, redirectURI, state, codeChallenge string, scopes []string) string {
@@ -141,24 +136,6 @@ func (f *fakeGitHubAPI) GetRepository(_ context.Context, _, _, owner, repo strin
 		}
 	}
 	return nil, fmt.Errorf("404 not found")
-}
-
-func (f *fakeGitHubAPI) RegisterOrgWebhook(_ context.Context, _, _, _, callbackURL, secret string) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.orgHookCalls++
-	f.orgHookURL, f.orgHookSecret = callbackURL, secret
-	if f.orgHookErr != nil {
-		return "", f.orgHookErr
-	}
-	return "77", nil
-}
-
-func (f *fakeGitHubAPI) DeleteOrgWebhook(context.Context, string, string, string, string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.deletedOrgHooks++
-	return nil
 }
 
 // failingRepoSettingRepo injects a Raft apply failure for rollback tests.
@@ -1420,40 +1397,42 @@ func TestGitHubIntegrationOrgWebhookSecret(t *testing.T) {
 	}
 }
 
-// TestGitHubIntegrationBridgeOrgWebhook proves that with a bridge URL an
-// Organization account gets ONE org-level hook instead of per-repo hooks, that
-// releases leave the org hook alone, and that user-owned repos keep per-repo
-// hooks.
-func TestGitHubIntegrationBridgeOrgWebhook(t *testing.T) {
+const bridgeTestTemplate = "https://bridge.example.com/{org_id}"
+
+// TestGitHubIntegrationBridgeRegistersPerRepoHook proves bridge mode keeps a
+// per-repo hook, but points it at the org channel and signs it with the single
+// org-global secret while the source stores no per-repo secret.
+func TestGitHubIntegrationBridgeRegistersPerRepoHook(t *testing.T) {
 	env := newGitHubEnv(t)
 	ctx := context.Background()
-	env.svc.cfg.WebhookBridgeURL = "https://bridge.example.com/hooks"
+	env.svc.cfg.WebhookBridgeURL = bridgeTestTemplate
+	secret, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org)
+	if err != nil {
+		t.Fatal(err)
+	}
 	env.gh.repos = append(env.gh.repos,
 		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
-		domain.GitHubRemoteRepo{ID: 10, Name: "web", FullName: "acme/web", Owner: "acme", Private: false, DefaultBranch: "main", AdminPerm: true},
 	)
 	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "acme", "", "ghp_token")
 	if err != nil {
 		t.Fatal(err)
 	}
+	env.provider.nextID = "hook-99"
 	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
 		Repo: "github.com/acme/api", SourceID: &acct.ID,
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if env.provider.registerCalls != 0 {
-		t.Fatalf("per-repo registration calls = %d, want 0 in bridge mode", env.provider.registerCalls)
+	if env.provider.registerCalls != 1 {
+		t.Fatalf("register calls = %d, want 1", env.provider.registerCalls)
 	}
-	if env.gh.orgHookCalls != 1 || env.gh.orgHookURL != "https://bridge.example.com/hooks" {
-		t.Fatalf("org hook calls = %d url=%q", env.gh.orgHookCalls, env.gh.orgHookURL)
+	channel := "https://bridge.example.com/" + env.org.ID
+	if env.provider.gotCallback != channel {
+		t.Fatalf("callback = %q, want %q", env.provider.gotCallback, channel)
 	}
-	orgSecret := env.gh.orgHookSecret
-	if orgSecret == "" {
-		t.Fatal("org hook must be registered with the org-global secret")
+	if env.provider.gotSecret != secret {
+		t.Fatal("bridge hook must be signed with the org-global secret")
 	}
-
-	// The bridge-managed source stores no per-repo webhook secret, so
-	// HandleWebhook falls through to the org secret.
 	setting, err := env.repoSets.Get(ctx, env.org.ID, "github.com/acme/api")
 	if err != nil {
 		t.Fatal(err)
@@ -1463,53 +1442,131 @@ func TestGitHubIntegrationBridgeOrgWebhook(t *testing.T) {
 		t.Fatal(err)
 	}
 	if src.WebhookSecretCiphertext != "" {
-		t.Fatal("bridge-mode source must not carry a per-repo webhook secret")
+		t.Fatal("bridge-mode source must not store a per-repo secret")
 	}
-
-	// A second repo reuses the same org hook + secret (idempotent registration).
-	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
-		Repo: "github.com/acme/web", SourceID: &acct.ID,
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	if env.gh.orgHookCalls != 2 || env.gh.orgHookSecret != orgSecret {
-		t.Fatalf("org hook calls = %d, want the same secret reused", env.gh.orgHookCalls)
-	}
-
-	// Releasing one repo keeps the org hook (it covers every repo).
-	if err := env.svc.DeleteOrgRepoSetting(ctx, env.alice.ID, false, env.org, "github.com/acme/api"); err != nil {
-		t.Fatal(err)
-	}
-	if env.provider.deleteCalls != 0 || env.gh.deletedOrgHooks != 0 {
-		t.Fatalf("release deleted hooks: per-repo=%d org=%d", env.provider.deleteCalls, env.gh.deletedOrgHooks)
-	}
-
-	// User-type accounts keep the per-repo path even with a bridge configured.
-	userAcct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "alice", "", "ghp_user_token")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
-		Repo: "github.com/alice/api", SourceID: &userAcct.ID,
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	if env.provider.registerCalls != 1 {
-		t.Fatalf("user-owned repo registration calls = %d, want 1", env.provider.registerCalls)
-	}
-	if env.gh.orgHookCalls != 2 {
-		t.Fatalf("user-owned repo must not touch the org hook, calls = %d", env.gh.orgHookCalls)
+	if src.WebhookID != "hook-99" || src.WebhookCallbackURL != channel {
+		t.Fatalf("persisted hook = %q/%q, want hook-99/%q", src.WebhookID, src.WebhookCallbackURL, channel)
 	}
 }
 
-// TestGitHubIntegrationRotateOrgSecretReRegistersHook proves that rotating the
-// org-global secret pushes the new value to the live org hook immediately,
-// instead of leaving the hook signed with the old secret (which would fail
-// every delivery closed) until a later claim.
-func TestGitHubIntegrationRotateOrgSecretReRegistersHook(t *testing.T) {
+// TestGitHubIntegrationBridgeMissingSecretFailsClosed proves a bridge-mode
+// claim without an org secret returns the sentinel and persists no source.
+func TestGitHubIntegrationBridgeMissingSecretFailsClosed(t *testing.T) {
 	env := newGitHubEnv(t)
 	ctx := context.Background()
-	env.svc.cfg.WebhookBridgeURL = "https://bridge.example.com/hooks"
+	env.svc.cfg.WebhookBridgeURL = bridgeTestTemplate
+	env.gh.repos = append(env.gh.repos,
+		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
+	)
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "acme", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/acme/api", SourceID: &acct.ID,
+	}})
+	if !errors.Is(err, domain.ErrGitHubOrgWebhookSecretMissing) {
+		t.Fatalf("err = %v, want ErrGitHubOrgWebhookSecretMissing", err)
+	}
+	if env.provider.registerCalls != 0 {
+		t.Fatalf("register calls = %d, want 0", env.provider.registerCalls)
+	}
+	if _, err := env.repoSets.Get(ctx, env.org.ID, "github.com/acme/api"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("repo setting err = %v, want ErrNotFound (no partial source)", err)
+	}
+	if _, err := env.forges.Get(ctx, domain.MaterializedForgeSourceID(env.org.ID, "github.com/acme/api")); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("forge source err = %v, want ErrNotFound (no partial source)", err)
+	}
+}
+
+// TestGitHubIntegrationBridgeReleaseDeletesByID proves a bridge-mode release
+// deletes only the stored hook id instead of suffix-matching the shared channel.
+func TestGitHubIntegrationBridgeReleaseDeletesByID(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.WebhookBridgeURL = bridgeTestTemplate
+	if _, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org); err != nil {
+		t.Fatal(err)
+	}
+	env.gh.repos = append(env.gh.repos,
+		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
+	)
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "acme", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.provider.nextID = "hook-77"
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/acme/api", SourceID: &acct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	env.provider.deleteIDs = nil
+	if err := env.svc.DeleteOrgRepoSetting(ctx, env.alice.ID, false, env.org, "github.com/acme/api"); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.provider.deleteIDs) != 1 || env.provider.deleteIDs[0] != "hook-77" {
+		t.Fatalf("delete ids = %v, want [hook-77]", env.provider.deleteIDs)
+	}
+}
+
+// TestGitHubIntegrationBridgeRotationReRegistersEveryRepo proves rotation
+// pushes the new org secret to every bridge-backed repository hook.
+func TestGitHubIntegrationBridgeRotationReRegistersEveryRepo(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.WebhookBridgeURL = bridgeTestTemplate
+	first, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.gh.repos = append(env.gh.repos,
+		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
+		domain.GitHubRemoteRepo{ID: 10, Name: "web", FullName: "acme/web", Owner: "acme", Private: false, DefaultBranch: "main", AdminPerm: true},
+	)
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "acme", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, repo := range []string{"github.com/acme/api", "github.com/acme/web"} {
+		if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+			Repo: repo, SourceID: &acct.ID,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if env.provider.registerCalls != 2 {
+		t.Fatalf("register calls = %d, want 2", env.provider.registerCalls)
+	}
+	rotated, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated == first {
+		t.Fatal("rotation must produce a new secret")
+	}
+	if env.provider.registerCalls != 4 {
+		t.Fatalf("register calls after rotation = %d, want 4", env.provider.registerCalls)
+	}
+	for i, secret := range env.provider.secrets[2:] {
+		if secret != rotated {
+			t.Fatalf("re-register %d secret = %q, want the rotated secret", i, secret)
+		}
+		if env.provider.callbacks[i+2] != "https://bridge.example.com/"+env.org.ID {
+			t.Fatalf("re-register %d callback = %q", i, env.provider.callbacks[i+2])
+		}
+	}
+}
+
+// TestGitHubIntegrationWebhookReconcilerIdempotent proves the leader reconciler
+// backfills an old-model source's missing hook id and then stops churning.
+func TestGitHubIntegrationWebhookReconcilerIdempotent(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.WebhookBridgeURL = bridgeTestTemplate
+	if _, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org); err != nil {
+		t.Fatal(err)
+	}
 	env.gh.repos = append(env.gh.repos,
 		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
 	)
@@ -1522,19 +1579,196 @@ func TestGitHubIntegrationRotateOrgSecretReRegistersHook(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if env.gh.orgHookCalls != 1 {
-		t.Fatalf("org hook calls = %d, want 1 after claim", env.gh.orgHookCalls)
-	}
-	firstSecret := env.gh.orgHookSecret
-
-	rotated, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org)
+	setting, err := env.repoSets.Get(ctx, env.org.ID, "github.com/acme/api")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rotated == firstSecret {
-		t.Fatal("rotation must produce a new secret")
+	src, err := env.forges.Get(ctx, setting.ForgeSourceID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if env.gh.orgHookCalls != 2 || env.gh.orgHookSecret != rotated {
-		t.Fatalf("org hook after rotation: calls=%d secret=%q, want the rotated secret re-registered", env.gh.orgHookCalls, env.gh.orgHookSecret)
+	// Simulate an old-model source: hook registered but id/callback not stored.
+	src.WebhookID = ""
+	src.WebhookCallbackURL = ""
+	if err := env.forges.Upsert(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	before := env.provider.registerCalls
+	env.svc.reconcileWebhooks(ctx)
+	if env.provider.registerCalls != before+1 {
+		t.Fatalf("reconciler register calls = %d, want %d", env.provider.registerCalls, before+1)
+	}
+	src, err = env.forges.Get(ctx, setting.ForgeSourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.WebhookID == "" || src.WebhookCallbackURL != "https://bridge.example.com/"+env.org.ID {
+		t.Fatalf("reconciler did not backfill: %q/%q", src.WebhookID, src.WebhookCallbackURL)
+	}
+	converged := env.provider.registerCalls
+	env.svc.reconcileWebhooks(ctx)
+	if env.provider.registerCalls != converged {
+		t.Fatalf("second pass churned: register calls %d -> %d", converged, env.provider.registerCalls)
+	}
+}
+
+// TestGitHubIntegrationBridgeDisableReRegistersDirect proves disabling the
+// bridge converges every source back to the direct endpoint with a fresh
+// per-repo secret.
+func TestGitHubIntegrationBridgeDisableReRegistersDirect(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.WebhookBridgeURL = bridgeTestTemplate
+	orgSecret, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.gh.repos = append(env.gh.repos,
+		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
+	)
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "acme", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/acme/api", SourceID: &acct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	env.svc.cfg.WebhookBridgeURL = ""
+	env.svc.reconcileWebhooks(ctx)
+	setting, err := env.repoSets.Get(ctx, env.org.ID, "github.com/acme/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := env.forges.Get(ctx, setting.ForgeSourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "https://supv.example.com/v1/webhooks/github/" + src.ID
+	if src.WebhookCallbackURL != want {
+		t.Fatalf("callback = %q, want %q", src.WebhookCallbackURL, want)
+	}
+	if src.WebhookSecretCiphertext == "" {
+		t.Fatal("direct mode must regenerate a per-repo secret")
+	}
+	secret, err := env.secrets.OpenRaw(domain.SecretScopeOrg, src.OrgID, src.WebhookSecretCiphertext)
+	if err != nil || secret == "" || secret == orgSecret {
+		t.Fatalf("per-repo secret = %q err=%v, want a fresh secret distinct from the org secret", secret, err)
+	}
+}
+
+// TestGitHubIntegrationDirectHookPersistsID proves the non-bridge path is
+// unchanged: direct callback plus a stored hook id.
+func TestGitHubIntegrationDirectHookPersistsID(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "alice", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.provider.nextID = "direct-5"
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/alice/api", SourceID: &acct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	setting, err := env.repoSets.Get(ctx, env.org.ID, "github.com/alice/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := env.forges.Get(ctx, setting.ForgeSourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "https://supv.example.com/v1/webhooks/github/" + src.ID
+	if env.provider.gotCallback != want || src.WebhookCallbackURL != want || src.WebhookID != "direct-5" {
+		t.Fatalf("direct hook = %q/%q/%q, want %q/direct-5", env.provider.gotCallback, src.WebhookCallbackURL, src.WebhookID, want)
+	}
+	if src.WebhookSecretCiphertext == "" {
+		t.Fatal("direct mode must store a per-repo secret")
+	}
+}
+
+// TestGitHubIntegrationWebhookReconcilerLeaderOnly proves a follower never
+// re-registers hooks.
+func TestGitHubIntegrationWebhookReconcilerLeaderOnly(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.WebhookBridgeURL = bridgeTestTemplate
+	if _, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org); err != nil {
+		t.Fatal(err)
+	}
+	env.gh.repos = append(env.gh.repos,
+		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
+	)
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "acme", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/acme/api", SourceID: &acct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	setting, err := env.repoSets.Get(ctx, env.org.ID, "github.com/acme/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := env.forges.Get(ctx, setting.ForgeSourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.WebhookID = ""
+	src.WebhookCallbackURL = ""
+	if err := env.forges.Upsert(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	before := env.provider.registerCalls
+	env.svc.leaderFn = func() bool { return false }
+	env.svc.reconcileWebhooks(ctx)
+	if env.provider.registerCalls != before {
+		t.Fatalf("follower re-registered: %d -> %d", before, env.provider.registerCalls)
+	}
+}
+
+// TestGitHubIntegrationRepositoryListShowsWebhookURL proves the picker carries
+// the exact callback dagger registers for a claimed repo (bridge channel).
+func TestGitHubIntegrationRepositoryListShowsWebhookURL(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	env.svc.cfg.WebhookBridgeURL = bridgeTestTemplate
+	if _, err := env.svc.GenerateOrgWebhookSecret(ctx, env.alice.ID, false, env.org); err != nil {
+		t.Fatal(err)
+	}
+	env.gh.repos = append(env.gh.repos,
+		domain.GitHubRemoteRepo{ID: 9, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true},
+	)
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "acme", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+		Repo: "github.com/acme/api", SourceID: &acct.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	items, err := env.svc.ListOrgGitHubRepositories(ctx, env.alice.ID, false, env.org, acct.ID, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "https://bridge.example.com/" + env.org.ID
+	found := false
+	for _, item := range items {
+		if item.FullName != "acme/api" {
+			continue
+		}
+		found = true
+		if !item.Selected || item.WebhookURL != want {
+			t.Fatalf("item = %+v, want selected with webhook %q", item, want)
+		}
+	}
+	if !found {
+		t.Fatal("acme/api missing from the picker")
 	}
 }

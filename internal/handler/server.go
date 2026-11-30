@@ -933,6 +933,7 @@ func (s *Server) registerRoutes(h *server.Hertz) {
 	h.PUT("/api/v1/orgs/:org/environments/:env/secrets", s.handleEnvSecretPut)
 	h.DELETE("/api/v1/orgs/:org/environments/:env/secrets/:name", s.handleEnvSecretDelete)
 	h.POST("/v1/webhooks/:provider/:sourceID", s.handleForgeWebhook)
+	h.POST("/v1/webhooks/github/org/:org", s.handleOrgWebhook)
 	h.GET("/api/v1/orgs/:org/checks", s.handleOrgChecksList)
 	h.GET("/api/v1/checks/runs/:id", s.handleCheckRunGet)
 	h.DELETE("/api/v1/checks/runs/:id", s.handleCheckRunDelete)

@@ -382,8 +382,11 @@ type githubDefaultsResponse struct {
 }
 
 type githubWebhookStateResponse struct {
-	BridgeURL    string `json:"bridge_url"`    // "" = disabled
-	SecretExists bool   `json:"secret_exists"` // true when an org secret is stored
+	BridgeURL       string   `json:"bridge_url"`       // "" = disabled
+	SecretExists    bool     `json:"secret_exists"`    // true when an org secret is stored
+	ChannelTemplate string   `json:"channel_template"` // verbatim template ("" = disabled)
+	ResolvedChannel string   `json:"resolved_channel"` // this org's channel ("" when disabled/invalid)
+	Placeholders    []string `json:"placeholders"`     // allowed template placeholders
 }
 
 // handleGitHubDefaults returns the deployment-global check-trigger defaults so
@@ -412,9 +415,17 @@ func (s *Server) handleGitHubOrgWebhookGet(ctx context.Context, c *app.RequestCo
 		s.writeServiceError(c, err)
 		return
 	}
+	template := s.githubIntegration.WebhookBridgeURL()
+	resolved := ""
+	if template != "" {
+		resolved, _ = domain.ExpandWebhookBridgeURL(template, org.ID, org.Name)
+	}
 	writeJSON(c, githubWebhookStateResponse{
-		BridgeURL:    s.githubIntegration.WebhookBridgeURL(),
-		SecretExists: exists,
+		BridgeURL:       template,
+		SecretExists:    exists,
+		ChannelTemplate: template,
+		ResolvedChannel: resolved,
+		Placeholders:    []string{"{org_id}", "{org}"},
 	})
 }
 

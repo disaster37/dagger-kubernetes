@@ -308,6 +308,8 @@ type (
 		AccountSourceID         string           `json:"account_source_id,omitempty"`
 		TokenCiphertext         string           `json:"token_ciphertext"`
 		WebhookSecretCiphertext string           `json:"webhook_secret_ciphertext"`
+		WebhookID               string           `json:"webhook_id,omitempty"`
+		WebhookCallbackURL      string           `json:"webhook_callback_url,omitempty"`
 		AppID                   string           `json:"app_id,omitempty"`
 		InstallationID          string           `json:"installation_id,omitempty"`
 		PrivateKeyCiphertext    string           `json:"private_key_ciphertext"`
@@ -555,6 +557,8 @@ func cmdForgeSourceFrom(s *domain.ForgeSource) *cmdForgeSource {
 		AccountSourceID:         s.AccountSourceID,
 		TokenCiphertext:         s.TokenCiphertext,
 		WebhookSecretCiphertext: s.WebhookSecretCiphertext,
+		WebhookID:               s.WebhookID,
+		WebhookCallbackURL:      s.WebhookCallbackURL,
 		AppID:                   s.AppID,
 		InstallationID:          s.InstallationID,
 		PrivateKeyCiphertext:    s.PrivateKeyCiphertext,
@@ -579,6 +583,8 @@ func (c *cmdForgeSource) toDomain() *domain.ForgeSource {
 		AccountSourceID:         c.AccountSourceID,
 		TokenCiphertext:         c.TokenCiphertext,
 		WebhookSecretCiphertext: c.WebhookSecretCiphertext,
+		WebhookID:               c.WebhookID,
+		WebhookCallbackURL:      c.WebhookCallbackURL,
 		AppID:                   c.AppID,
 		InstallationID:          c.InstallationID,
 		PrivateKeyCiphertext:    c.PrivateKeyCiphertext,

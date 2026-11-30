@@ -51,6 +51,7 @@ type GitHubClient struct {
 }
 
 var _ domain.GitHubAPIClient = (*GitHubClient)(nil)
+var _ domain.GitHubOrgHookCleaner = (*GitHubClient)(nil)
 
 // NewGitHubClient returns a GitHubClient. A PEM CA bundle is loaded at startup
 // and an unreadable/invalid bundle fails fast.
@@ -366,49 +367,15 @@ type githubOrgHookPayload struct {
 	} `json:"config"`
 }
 
-// RegisterOrgWebhook installs the single org-level bridge webhook (ADR-062).
-// Any org hook already pointing at callbackURL is removed first so the call is
-// idempotent and a rotated secret takes effect on the live hook.
-func (c *GitHubClient) RegisterOrgWebhook(ctx context.Context, apiBaseURL, token, owner, callbackURL, secret string) (string, error) {
+// DeleteOrgHooksByURL removes every org hook whose config URL is callbackURL.
+// It is retained only to clean up hooks left behind by the withdrawn ADR-062
+// org-level-hook model; it needs a credential allowed to manage org hooks.
+func (c *GitHubClient) DeleteOrgHooksByURL(ctx context.Context, apiBaseURL, token, owner, callbackURL string) error {
 	owner, err := pathSegment(owner)
 	if err != nil {
-		return "", err
+		return err
 	}
 	base := c.apiBaseURL(apiBaseURL)
-	if err := c.deleteOrgHooksByURL(ctx, base, token, owner, callbackURL); err != nil {
-		return "", err
-	}
-	body, err := jsonBody(map[string]any{
-		"name":   "web",
-		"active": true,
-		"events": []string{"push", "pull_request", "release"},
-		"config": map[string]string{"url": callbackURL, "content_type": "json", "secret": secret},
-	})
-	if err != nil {
-		return "", err
-	}
-	var out githubOrgHookPayload
-	if err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/orgs/%s/hooks", base, owner), token, body, &out); err != nil {
-		return "", err
-	}
-	return strconv.FormatInt(out.ID, 10), nil
-}
-
-// DeleteOrgWebhook removes one org-level webhook by id.
-func (c *GitHubClient) DeleteOrgWebhook(ctx context.Context, apiBaseURL, token, owner, webhookID string) error {
-	owner, err := pathSegment(owner)
-	if err != nil {
-		return err
-	}
-	hookID, err := pathSegment(webhookID)
-	if err != nil {
-		return err
-	}
-	return c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("%s/orgs/%s/hooks/%s", c.apiBaseURL(apiBaseURL), owner, hookID), token, nil, nil)
-}
-
-// deleteOrgHooksByURL removes every org hook whose config URL is callbackURL.
-func (c *GitHubClient) deleteOrgHooksByURL(ctx context.Context, base, token, owner, callbackURL string) error {
 	var hooks []githubOrgHookPayload
 	if _, err := c.getJSON(ctx, base, token, fmt.Sprintf("/orgs/%s/hooks?per_page=%d", owner, githubPerPage), &hooks); err != nil {
 		return err

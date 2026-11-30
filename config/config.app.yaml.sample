@@ -589,13 +589,15 @@ forge:
       default_branch: true
       pull_request: true
       branch_push: true
-    # Optional org-level GitHub webhook bridge (ADR-062). When url is set, an
-    # Organization account gets ONE org-level webhook pointing at the bridge
-    # instead of one webhook per repository; the org-global secret
-    # (SecretScopeGitHubOrgWebhook) is shared by every repo of the org. The
-    # bridge must forward the original body plus X-Hub-Signature-256 /
-    # X-GitHub-Event to /v1/webhooks/github/<forgeID> — it must NOT re-sign.
-    # Empty url = per-repository webhooks (default).
+    # Optional GitHub org-channel webhook bridge (ADR-062, superseded).
+    # webhook_bridge.url is a TEMPLATE for the org's gohookbridge channel. Only
+    # {org_id} (recommended, e.g. https://bridge.example.com/{org_id}) and {org}
+    # (the org slug) are valid; the expanded URL's last path segment must be a
+    # single [a-zA-Z0-9_-]{1,64} channel (gohookbridge accepts /{channel} only).
+    # In bridge mode every per-repo hook of the org points at this channel with
+    # the org-global secret; the bridge client forwards each channel to
+    # https://<dagger>/v1/webhooks/github/org/<org>. Empty = disabled (per-repo
+    # webhooks direct to the supervisor).
     webhook_bridge:
       url: ""
     # GitHub OAuth App used ONLY to link GitHub repository credentials. It is

@@ -705,7 +705,8 @@ type ForgeGitHubConfig struct {
 	// DefaultEvents are the trigger defaults applied when a repo is newly
 	// enabled for Cloud Checks without explicit flags (materialization path).
 	DefaultEvents RepoTriggerDefaults `mapstructure:"default_events"`
-	// WebhookBridge configures the optional org-level webhook bridge (ADR-062).
+	// WebhookBridge configures the optional org-channel webhook bridge
+	// (ADR-062): per-repo hooks point at one org channel.
 	WebhookBridge ForgeWebhookBridgeConfig `mapstructure:"webhook_bridge"`
 }
 
@@ -717,8 +718,9 @@ type RepoTriggerDefaults struct {
 	BranchPush    bool `mapstructure:"branch_push"`
 }
 
-// ForgeWebhookBridgeConfig points the GitHub org-level webhook at an external
-// bridge (gohookbridge-style) instead of the supervisor's per-repo endpoint.
+// ForgeWebhookBridgeConfig template-expands per-org gohookbridge channel URLs.
+// Only {org_id} and {org} are valid placeholders; the expanded path must be one
+// [a-zA-Z0-9_-]{1,64} channel segment.
 type ForgeWebhookBridgeConfig struct {
 	URL string `mapstructure:"url"` // "" = disabled (per-repo webhooks)
 }

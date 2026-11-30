@@ -53,12 +53,6 @@ func (f *handlerFakeGitHub) ListAccessibleRepos(context.Context, string, string)
 func (f *handlerFakeGitHub) GetRepository(context.Context, string, string, string, string) (*domain.GitHubRemoteRepo, error) {
 	return &domain.GitHubRemoteRepo{ID: 1, Name: "api", FullName: "acme/api", Owner: "acme", Private: true, DefaultBranch: "main", AdminPerm: true}, nil
 }
-func (f *handlerFakeGitHub) RegisterOrgWebhook(context.Context, string, string, string, string, string) (string, error) {
-	return "42", nil
-}
-func (f *handlerFakeGitHub) DeleteOrgWebhook(context.Context, string, string, string, string) error {
-	return nil
-}
 func (f *handlerFakeGitHub) RefreshToken(context.Context, string) (*domain.GitHubTokenResult, error) {
 	return &domain.GitHubTokenResult{AccessToken: "gho_refreshed", Scopes: []string{"repo"}}, nil
 }
@@ -422,7 +416,7 @@ func TestGitHubIntegrationDefaultsEndpoint(t *testing.T) {
 func TestGitHubIntegrationOrgWebhookRoutes(t *testing.T) {
 	env, _ := newGitHubHandlerEnvWithConfig(t, &service.GitHubIntegrationConfig{
 		PublicURL: "https://supv.example.com", DefaultAPIURL: "https://api.github.com",
-		WebhookBridgeURL: "https://bridge.example.com/hooks",
+		WebhookBridgeURL: "https://bridge.example.com/{org_id}",
 	})
 	e := newAuthEngine(env.server)
 	admin := env.loginAsAdmin(t)
@@ -434,8 +428,16 @@ func TestGitHubIntegrationOrgWebhookRoutes(t *testing.T) {
 	}
 	var state map[string]any
 	_ = json.Unmarshal(resp.Result().Body(), &state)
-	if state["bridge_url"] != "https://bridge.example.com/hooks" || state["secret_exists"] != false {
+	wantChannel := "https://bridge.example.com/" + env.orgID
+	if state["bridge_url"] != "https://bridge.example.com/{org_id}" || state["secret_exists"] != false {
 		t.Fatalf("state = %v", state)
+	}
+	if state["channel_template"] != "https://bridge.example.com/{org_id}" || state["resolved_channel"] != wantChannel {
+		t.Fatalf("channel state = %v, want resolved %q", state, wantChannel)
+	}
+	placeholders, _ := state["placeholders"].([]any)
+	if len(placeholders) != 2 || placeholders[0] != "{org_id}" || placeholders[1] != "{org}" {
+		t.Fatalf("placeholders = %v", placeholders)
 	}
 
 	// A non-admin org member cannot read or rotate the secret.

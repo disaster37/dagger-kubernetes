@@ -892,3 +892,77 @@ func TestRecordLoadDescriptors(t *testing.T) {
 		t.Fatalf("legacy load = %+v", legacy)
 	}
 }
+
+// TestChecksServiceHandleOrgWebhook covers the org-channel dispatch endpoint:
+// the URL org selects the secret and lookup namespace, signature precedes parse,
+// and unknown/ambiguous repos never dispatch.
+func TestChecksServiceHandleOrgWebhook(t *testing.T) {
+	validBody := `{"ref":"refs/heads/main","after":"abc123","repository":{"full_name":"acme/repo"}}`
+	cases := []struct {
+		name        string
+		orgID       string
+		body        string
+		orgSecret   string
+		accept      bool
+		extraSource bool
+		wantErr     error
+		wantRuns    int
+		calls       int
+	}{
+		{name: "valid known repo dispatches", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: true, wantRuns: 1, calls: 1},
+		{name: "bad signature rejected", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: false, wantErr: domain.ErrForbidden, calls: 1},
+		{name: "bad signature blocks parse", orgID: "acme", body: `{not-json`, orgSecret: "org-secret", accept: false, wantErr: domain.ErrForbidden, calls: 1},
+		{name: "unknown repo not found", orgID: "acme", body: `{"repository":{"full_name":"acme/other"}}`, orgSecret: "org-secret", accept: true, wantErr: domain.ErrNotFound, calls: 1},
+		{name: "foreign org cannot match", orgID: "other", body: validBody, orgSecret: "other-secret", accept: true, wantErr: domain.ErrNotFound, calls: 1},
+		{name: "org without secret not found", orgID: "acme", body: validBody, accept: true, wantErr: domain.ErrNotFound},
+		{name: "missing repository field", orgID: "acme", body: `{"zen":"hi"}`, orgSecret: "org-secret", accept: true, wantErr: domain.ErrValidation, calls: 1},
+		{name: "ambiguous repo not found", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: true, extraSource: true, wantErr: domain.ErrNotFound, calls: 1},
+		{name: "duplicate delivery dispatches once", orgID: "acme", body: validBody, orgSecret: "org-secret", accept: true, wantRuns: 1, calls: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, provider, store := newChecksServiceWithRecordingProvider(t, "", "", tc.orgSecret)
+			provider.accept = tc.accept
+			ctx := context.Background()
+			if tc.extraSource {
+				tokenCT, _ := svc.secrets.SealRaw(domain.SecretScopeOrg, "acme", "forge-token")
+				extra := &domain.ForgeSource{
+					ID: "src-2", OrgID: "acme", Provider: domain.ForgeGitHub, Repo: "acme/repo",
+					TokenCiphertext: tokenCT,
+				}
+				if err := repository.NewForgeSourceRepo(store).Upsert(ctx, extra); err != nil {
+					t.Fatal(err)
+				}
+			}
+			provider.gotSecret = ""
+			calls := tc.calls
+			if calls == 0 {
+				calls = 1
+			}
+			var err error
+			for i := 0; i < calls; i++ {
+				_, err = svc.HandleOrgWebhook(ctx, domain.ForgeGitHub, tc.orgID, map[string]string{"X-GitHub-Event": "push"}, []byte(tc.body))
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			runner := svc.runner.(*fakeCheckRunner)
+			if len(runner.runs) != tc.wantRuns {
+				t.Fatalf("runs = %d, want %d", len(runner.runs), tc.wantRuns)
+			}
+			if tc.wantRuns > 0 {
+				records, _ := svc.List(ctx, &domain.CheckRunFilter{OrgID: "acme"})
+				if len(records) != 1 || records[0].SourceID != "src-1" {
+					t.Fatalf("records = %+v, want one run for src-1", records)
+				}
+			}
+			if tc.wantErr == nil && tc.orgSecret != "" && provider.gotSecret != tc.orgSecret {
+				t.Fatalf("verified with %q, want the org-global secret", provider.gotSecret)
+			}
+		})
+	}
+}

@@ -327,6 +327,8 @@ func (s *Server) writeServiceError(c *app.RequestContext, err error) {
 		writeError(c, consts.StatusConflict, "no GitHub account is connected; link a GitHub account first")
 	case errors.Is(err, domain.ErrRepoClaimedByOtherOrg):
 		writeError(c, consts.StatusConflict, "repository is already claimed by another organization")
+	case errors.Is(err, domain.ErrGitHubOrgWebhookSecretMissing):
+		writeError(c, consts.StatusConflict, "the GitHub org webhook secret is not generated yet — generate it on the Webhook bridge card before enabling repositories")
 	default:
 		s.logger.WithError(err).Error("handler error")
 		writeError(c, consts.StatusInternalServerError, "internal error")

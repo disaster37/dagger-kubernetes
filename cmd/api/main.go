@@ -272,7 +272,15 @@ func run(c *cli.Context) error {
 	}
 	forgeSvc := service.NewForgeService(forgeSourceRepo, secretSvc, forgeProviders, cfg.Server.PublicURL, logger).
 		WithGitHubSync(githubAccountRepo, repoSettingRepo).
-		WithDefaultGitHubEvents(cfg.Forge.GitHub.DefaultEvents)
+		WithDefaultGitHubEvents(cfg.Forge.GitHub.DefaultEvents).
+		WithWebhookBridge(cfg.Forge.GitHub.WebhookBridge.URL).
+		WithOrgNameResolver(func(ctx context.Context, orgID string) (string, error) {
+			org, err := orgsSvc.Get(ctx, orgID)
+			if err != nil {
+				return "", err
+			}
+			return org.Name, nil
+		})
 	githubClient, err := repository.NewGitHubClient(repository.GitHubClientConfig{
 		ClientID:       cfg.Forge.GitHub.OAuth.ClientID,
 		ClientSecret:   cfg.Forge.GitHub.OAuth.ClientSecret,
@@ -306,7 +314,7 @@ func run(c *cli.Context) error {
 		ForgeSources: forgeSourceRepo, OAuthStates: githubOAuthStateRepo,
 		DeviceSessions: service.NewMemoryGitHubDeviceSessionStore(), Users: userRepo,
 		Orgs: orgsSvc, Projects: projectsSvc, Sealer: secretSvc, Secrets: secretSvc, GitHub: githubClient,
-		ForgeProvider: githubForge, Logger: logger, IsLeader: raftStore.IsLeader, Metrics: metrics,
+		ForgeProvider: githubForge, OrgHookCleaner: githubClient, Logger: logger, IsLeader: raftStore.IsLeader, Metrics: metrics,
 	})
 	var checkRunner domain.CheckJobRunner
 	if cfg.Checks.Enabled && clientset != nil {
@@ -755,6 +763,7 @@ func run(c *cli.Context) error {
 	if cfg.Checks.Enabled {
 		go checksSvc.StartReconciler(ctx, raftStore.IsLeader)
 	}
+	go githubIntegrationSvc.StartWebhookReconciler(ctx)
 	if remoteCacheSvc != nil {
 		go remoteCacheSvc.Start(ctx, raftStore.IsLeader)
 	}

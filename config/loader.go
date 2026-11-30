@@ -1118,7 +1118,14 @@ func validateForgeConfig(cfg *domain.Config) error {
 		}
 	}
 	if b := g.WebhookBridge.URL; b != "" {
-		if err := validateForgeAPIURL(b); err != nil {
+		// The bridge URL is a template for the org's gohookbridge channel. Both
+		// the channel-charset/single-segment rules and the https policy are
+		// enforced at load time so a bad template never reaches the reconciler.
+		expanded, err := domain.ExpandWebhookBridgeURL(b, "org-0123456789abcdef", "acme")
+		if err != nil {
+			return fmt.Errorf("forge.github.webhook_bridge.url: %w", err)
+		}
+		if err := validateForgeAPIURL(expanded); err != nil {
 			return fmt.Errorf("forge.github.webhook_bridge.url: %w", err)
 		}
 	}

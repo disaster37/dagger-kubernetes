@@ -71,6 +71,8 @@ func newAuthEngine(s *Server) *route.Engine {
 	e.GET("/api/v1/github/defaults", s.handleGitHubDefaults)
 	e.GET("/api/v1/orgs/:org/github/webhook", s.handleGitHubOrgWebhookGet)
 	e.POST("/api/v1/orgs/:org/github/webhook", s.handleGitHubOrgWebhookGenerate)
+	e.POST("/v1/webhooks/:provider/:sourceID", s.handleForgeWebhook)
+	e.POST("/v1/webhooks/github/org/:org", s.handleOrgWebhook)
 	e.POST("/api/v1/orgs/:org/github/oauth/start", s.handleGitHubOrgOAuthStart)
 	e.GET("/api/v1/orgs/:org/github/accounts", s.handleGitHubOrgAccountsList)
 	e.POST("/api/v1/orgs/:org/github/accounts", s.handleGitHubOrgAccountCreate)

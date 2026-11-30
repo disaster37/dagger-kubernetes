@@ -308,6 +308,8 @@ data:
           default_branch: {{ .Values.supervisor.config.forge.github.defaultEvents.defaultBranch }}
           pull_request: {{ .Values.supervisor.config.forge.github.defaultEvents.pullRequest }}
           branch_push: {{ .Values.supervisor.config.forge.github.defaultEvents.branchPush }}
+        # Template for the org's gohookbridge channel; only {org_id}/{org} are
+        # valid and the expanded path must be one [a-zA-Z0-9_-]{1,64} segment.
         webhook_bridge:
           url: {{ .Values.supervisor.config.forge.github.webhookBridge.url | quote }}
         oauth:
