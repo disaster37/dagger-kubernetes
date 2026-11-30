@@ -124,6 +124,9 @@
               @update:model-value="(v: boolean | 'indeterminate') => toggleRepo(repo, 'branchPush', v === true)"
             />
           </div>
+          <p v-if="repo.selected && repo.webhook_url" class="mt-2 text-muted">
+            Webhook URL: <code class="select-all break-all">{{ repo.webhook_url }}</code>
+          </p>
         </div>
         <UEmpty
           v-if="!reposLoading && !visibleRepositories.length"
@@ -142,11 +145,34 @@
           </div>
         </template>
         <div class="space-y-3 text-[13px]">
-          <p v-if="webhook?.bridge_url">
-            Organization webhooks are delivered through the bridge at
-            <code class="select-all">{{ webhook.bridge_url }}</code>. The same secret is shared by
-            every repository of this organization.
-          </p>
+          <UAlert
+            v-if="webhook?.bridge_url && !webhook?.secret_exists"
+            color="warning"
+            variant="soft"
+            description="Generate the webhook secret before enabling repositories. Enabling a repository fails until the secret exists."
+          />
+          <template v-if="webhook?.bridge_url">
+            <p>
+              Every repository webhook of this org is registered at
+              <code class="select-all break-all">{{ webhook.resolved_channel }}</code>
+              and signed with this org's webhook secret.
+            </p>
+            <dl class="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
+              <dt class="text-muted">Channel template</dt>
+              <dd><code class="select-all break-all">{{ webhook.channel_template }}</code></dd>
+              <dt class="text-muted">Resolved channel</dt>
+              <dd><code class="select-all break-all">{{ webhook.resolved_channel }}</code></dd>
+              <dt class="text-muted">Allowed placeholders</dt>
+              <dd class="flex flex-wrap gap-1">
+                <code v-for="p in webhook.placeholders ?? []" :key="p" class="rounded bg-elevated px-1">{{ p }}</code>
+              </dd>
+            </dl>
+            <p class="text-muted">
+              Point a gohookbridge client at channel
+              <code class="select-all break-all">{{ webhook.resolved_channel }}</code> and target
+              <code class="select-all break-all">{{ webhookTarget }}</code>.
+            </p>
+          </template>
           <p v-else class="text-muted">
             Webhook bridge not configured (forge.github.webhook_bridge.url). Per-repository webhooks
             are registered instead.
@@ -335,6 +361,11 @@ let expiryTimer: ReturnType<typeof setInterval> | null = null
 const visibleRepositories = computed(() =>
   showEnabledOnly.value ? repositories.value.filter(r => r.selected) : repositories.value,
 )
+
+const webhookTarget = computed(() => {
+  const origin = typeof window === 'undefined' ? '' : window.location.origin
+  return `${origin}/v1/webhooks/github/org/${org.value}`
+})
 
 const countdownLabel = computed(() => {
   const total = Math.max(0, deviceRemaining.value)
@@ -693,6 +724,9 @@ async function rotateWebhookSecret() {
     webhook.value = {
       bridge_url: webhook.value?.bridge_url ?? '',
       secret_exists: true,
+      channel_template: webhook.value?.channel_template ?? '',
+      resolved_channel: webhook.value?.resolved_channel ?? '',
+      placeholders: webhook.value?.placeholders ?? [],
     }
   } catch (e: any) {
     error.value = e?.response?.data?.message ?? 'Failed to rotate the webhook secret'

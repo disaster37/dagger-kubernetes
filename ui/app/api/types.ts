@@ -557,6 +557,8 @@ export interface SourceRepositoryItem {
   selected: boolean
   eligible: boolean
   claimed_by_org_name?: string
+  // Exact callback dagger registers for a claimed repository.
+  webhook_url?: string
 }
 
 export interface RepoSetting {
@@ -599,6 +601,9 @@ export interface GitHubRepoDefaults {
 export interface GitHubWebhookState {
   bridge_url: string
   secret_exists: boolean
+  channel_template: string
+  resolved_channel: string
+  placeholders: string[]
 }
 
 export interface GitHubOAuthCompleteResult {
