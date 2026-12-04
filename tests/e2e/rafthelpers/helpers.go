@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"sigs.k8s.io/yaml"
 )
 
 // Available reports whether the E2E environment is enabled and all required
@@ -89,15 +91,71 @@ func (c *Cluster) Up(ctx context.Context, image string) error {
 			return err
 		}
 	}
-	// The repository does not vendor the subchart tarballs
-	// (deploy/helm/**/charts/*.tgz is gitignored), so a fresh checkout —
-	// e.g. a CI runner — has none and helm refuses to install the chart
-	// until the declared dependencies are fetched.
-	if _, err := c.Run(ctx, "helm", "dependency", "build", c.ChartDir); err != nil {
-		return fmt.Errorf("helm dependency build %s: %w", c.ChartDir, err)
+	if err := c.prepareChartDependencies(ctx); err != nil {
+		return err
 	}
 	_, err := c.Run(ctx, "kubectl", "create", "namespace", c.Namespace)
 	return err
+}
+
+// prepareChartDependencies makes the chart installable on a fresh checkout.
+// The repository does not vendor the subchart tarballs
+// (deploy/helm/**/charts/*.tgz is gitignored) and a clean machine has no
+// chart repositories registered, so the declared dependencies are fetched
+// after registering the repositories named in Chart.yaml itself (no
+// duplicated URL list to keep in sync).
+func (c *Cluster) prepareChartDependencies(ctx context.Context) error {
+	repos, err := chartDependencyRepos(c.ChartDir)
+	if err != nil {
+		return err
+	}
+	for _, repo := range repos {
+		if _, err := c.Run(ctx, "helm", "repo", "add", repo.name, repo.url, "--force-update"); err != nil {
+			return fmt.Errorf("helm repo add %s (%s): %w", repo.name, repo.url, err)
+		}
+	}
+	if _, err := c.Run(ctx, "helm", "dependency", "build", c.ChartDir); err != nil {
+		return fmt.Errorf("helm dependency build %s: %w", c.ChartDir, err)
+	}
+	return nil
+}
+
+// chartRepository is one declared chart repository.
+type chartRepository struct {
+	name string
+	url  string
+}
+
+// chartMeta is the Chart.yaml subset listing dependencies.
+type chartMeta struct {
+	Dependencies []struct {
+		Name       string `yaml:"name"`
+		Repository string `yaml:"repository"`
+	} `yaml:"dependencies"`
+}
+
+// chartDependencyRepos reads Chart.yaml and returns the dependency
+// repositories, deduplicated by URL (several dependencies often share one
+// repository).
+func chartDependencyRepos(chartDir string) ([]chartRepository, error) {
+	raw, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
+	if err != nil {
+		return nil, fmt.Errorf("read Chart.yaml: %w", err)
+	}
+	var meta chartMeta
+	if err := yaml.Unmarshal(raw, &meta); err != nil {
+		return nil, fmt.Errorf("decode Chart.yaml: %w", err)
+	}
+	seen := map[string]bool{}
+	var repos []chartRepository
+	for _, dep := range meta.Dependencies {
+		if dep.Repository == "" || seen[dep.Repository] {
+			continue
+		}
+		seen[dep.Repository] = true
+		repos = append(repos, chartRepository{name: dep.Name, url: dep.Repository})
+	}
+	return repos, nil
 }
 
 // Down deletes the kind cluster.
