@@ -163,6 +163,22 @@ The upstream `helm` module:
 dagger call -m github.com/disaster37/dagger-library-go/helm@2.0.12 --src deploy/helm/dagger-kubernetes lint
 ```
 
+## Raft StatefulSet E2E job
+
+`.github/workflows/ci.yml` also defines a `raft-e2e` job (kind + pinned
+kubectl/Helm, real supervisor image, real chart) that runs
+`go test -tags e2e ./tests/e2e/...`. It is a **required merge gate** and runs
+on every PR: the completion plan (`§2`, Task 7) blocks downstream merge on the
+real-Kubernetes matrix, so the job is unconditional. The harness resolves the
+cluster's real kube-dns ClusterIP (`supervisor.dns.nameserver`) and disables
+unrelated chart dependencies (minio/telemetry/grafana/CLI) so the supervisor
+pods start on any conformant cluster. The E2E test itself skips with an
+explicit reason when `KIND_E2E != 1` (local runs without the toolchain), and
+E2E-7 skips when `E2E_PREVIOUS_CHART_DIR` is absent — enabling it with the
+tagged previous chart is a recorded release-approval precondition, never a
+silent pass. On failure the job exports current and previous pod logs via
+`kind export logs` plus a full `kubectl get pods -A` snapshot as an artifact.
+
 ## Secrets / env
 
 No secrets are required for CI. `publish` needs a registry username/password for GHCR (passed as `--registry-username env:GHCR_USERNAME --registry-password env:GHCR_TOKEN`; a PAT with `write:packages`). An optional `DAGGER_CLOUD_TOKEN` enables Dagger Cloud trace observability.

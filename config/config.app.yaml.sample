@@ -225,11 +225,18 @@ raft:
   snapshot_threshold: 1000
   snapshot_interval: "10m"
   trailing_logs: 256
+  performance_multiplier: 5.0      # scales election/heartbeat/lease timeouts.
+  raft_log_cache_size: 512         # in-memory Raft log cache size.
+  termination_grace_period: "60s"  # pod termination grace; drain reserves >=5s inside it.
+  no_snapshot_restore_on_start: false
   transport_max_pool: 1   # Raft transport connection pool per peer. Smaller = fresher DNS, important when pod IPs change across restarts (StatefulSet rolling update, Cilium eBPF DNS cache).
   tls:
     enabled: false         # binary default (plaintext single-node dev/test). Helm chart sets true.
     dir: ""                # "" = <database.dir>/tls
+    pki_mode: "self-signed"   # "self-signed" (new-install default) | "shared-ca" (legacy upgrades).
     validity: "8760h"      # leaf cert TTL (1y).
+    ca_validity: "262800h" # CA certificate validity (30y).
+    rotation_period: "24h" # how often to rotate TLS material.
     organization: "dagger-kubernetes-raft"
     ca_cert: ""            # manual mode: path to CA cert PEM.
     cert: ""               # manual mode: path to leaf cert PEM.

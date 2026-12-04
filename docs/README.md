@@ -427,7 +427,7 @@ inline comments. The sections below summarise the most important ones.
 |                 | `bind_addr`                               | `:8081`                                                  | Dedicated Raft transport port.                                                                                                                |
 |                 | `advertise_addr`                          | `""` (derived)                                           | Routable `host:port`; empty = derived from `<hostname>.<headless_service>.<namespace>.svc.<cluster_domain>`.                                  |
 |                 | `peers`                                   | `[]` (single-node)                                       | Explicit voter list `[{id, address}]`; empty = DNS discovery.                                                                                 |
-|                 | `replicas`                                | `1`                                                      | Voter count for DNS peer discovery.                                                                                                           |
+|                 | `replicas`                                | `1`                                                      | Bootstrap/static fallback voter count for DNS discovery. In Kubernetes the live StatefulSet `spec.replicas` is authoritative after startup. |
 |                 | `statefulset_name`                        | `""`                                                     | StatefulSet name for DNS discovery.                                                                                                           |
 |                 | `headless_service`                        | `""`                                                     | Headless Service name for stable pod DNS.                                                                                                     |
 |                 | `namespace`                               | `""` (fleet ns)                                          | K8s namespace for pod DNS.                                                                                                                    |
@@ -437,9 +437,15 @@ inline comments. The sections below summarise the most important ones.
 |                 | `snapshot_threshold`                      | `1000`                                                   | Raft log snapshot threshold.                                                                                                                  |
 |                 | `snapshot_interval`                       | `10m`                                                    | Raft snapshot interval.                                                                                                                       |
 |                 | `trailing_logs`                           | `256`                                                    | Raft trailing logs after snapshot.                                                                                                            |
+|                 | `performance_multiplier`                  | `5.0`                                                    | Scales election/heartbeat/lease timeouts.                                                                                                     |
+|                 | `raft_log_cache_size`                     | `512`                                                    | In-memory Raft log cache size.                                                                                                                |
+|                 | `termination_grace_period`                | `60s`                                                    | Pod termination grace. The signal handler reserves at least 5s for HTTP/server cleanup.                                                        |
 |                 | `tls.enabled`                             | `false` (chart: `true`)                                  | mTLS for the Raft transport (recommended for multi-node).                                                                                     |
 |                 | `tls.dir`                                 | `<database.dir>/tls`                                     | Internal raft CA + per-pod leaf cert directory.                                                                                               |
+|                 | `tls.pki_mode`                            | `self-signed`                                            | Transport PKI: `self-signed` (new-install default) or `shared-ca` (legacy upgrades).                                                          |
 |                 | `tls.validity`                            | `8760h`                                                  | Leaf cert TTL.                                                                                                                                |
+|                 | `tls.ca_validity`                         | `262800h`                                                | CA certificate validity (30 years).                                                                                                           |
+|                 | `tls.rotation_period`                     | `24h`                                                    | How often TLS material is rotated.                                                                                                            |
 |                 | `tls.organization`                        | `dagger-kubernetes-raft`                                 | CA/leaf subject organization.                                                                                                                 |
 |                 | `tls.ca_cert` / `tls.cert` / `tls.key`    | `""`                                                     | Manual mode: pre-provisioned CA + leaf PEM paths (all three together).                                                                        |
 |                 | `tls.ca_secret`                           | `""`                                                     | Auto/K8s mode: Secret name for sharing the internal CA.                                                                                       |
@@ -2151,8 +2157,12 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   Outside the chart (bare binary / Docker) set `raft.replicas` + 
   `raft.statefulset_name` + `raft.headless_service` yourself.
 - **Transport TLS:** the Raft transport is **mTLS** when `raft.tls.enabled` is
-  true (the Helm chart default). A self-signed internal CA is generated with
-  `goca` and shared across pods via the `<release>-raft-ca` Kubernetes Secret;
+  true (the Helm chart default). New installations default to `pki_mode:
+  self-signed` (Vault-style keyring verification); existing installations
+  upgrading from the previous release must stay on `pki_mode: shared-ca` for
+  the first rollout, then migrate during a controlled rotation. In SharedCA
+  mode a self-signed internal CA is generated with `goca` and shared across
+  pods via the `<release>-raft-ca` Kubernetes Secret;
   each pod issues itself a per-node leaf certificate (SANs = pod DNS names +
   `127.0.0.1`, no pod IPs — they are not stable). Pod-0 writes the CA Secret;
   the others poll it before issuing their leaf. TLS 1.2+,
@@ -2188,18 +2198,48 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   each pod's own exact FQDN SANs in every TLS-provider mode; cert-manager is
   public-facing only. During an election writes return 503 briefly and clients
   retry; there is no zero-endpoint window.
-- **Scale-up / scale-down:** the leader runs a `joinLoop` that reconciles the
-  cluster membership with the discovered voter list (`raft.AddVoter` /
-  `raft.RemoveServer`). Scale-up: bump the chart's `supervisor.replicaCount`
-  (the voter count follows it) and rolling-restart. Scale-down: shrink it,
-  rolling-restart, then delete the removed pod. A pod that loses its PVC
-  (`<dir>/node-id`) becomes a new node that must re-join.
+- **Scale-up / scale-down (live):** the leader reconciles membership against the
+  live StatefulSet `spec.replicas` on every pass, so a `kubectl scale
+  statefulset` (or a values-only Helm replica change) is authoritative without
+  restarting surviving pods. Scale-up adds the missing ordinals; scale-down
+  removes undesired ordinals highest-first from the leader while quorum still
+  commits. On SIGTERM each pod calls `DrainForShutdown`: a still-desired
+  ordinal only transfers leadership (ordinary restart never changes voters),
+  an undesired ordinal waits for its committed removal and persists a
+  tombstone. Retained PVCs of removed ordinals clean-rejoin automatically from
+  the tombstone and the latest versioned Secret bundle; empty PVCs never
+  bootstrap a second cluster.
+- **Termination / preStop:** preStop only sends `SIGTERM` to PID 1. The
+  application owns the bounded drain, reserving at least 5 seconds inside
+  `raft.termination_grace_period` for HTTP cleanup. There is no `sleep` and no
+  leave command in the hook, and ordinary SIGTERM never calls `LeaveCluster`.
+- **Secret ownership:** the upstream versioned `SecretBootstrapProvider` is the
+  only Raft keyring Secret writer (post-commit STAGED / ACTIVE_DUAL / settled
+  publication). The supervisor's 30s CA loop only synchronizes the separate
+  Minting CA Secret and trust-bundle ConfigMap.
+- **Diagnostics:** `GET /api/v1/status` (authenticated) includes a `raft`
+  snapshot with cluster/node ID, committed servers, desired replicas and
+  generation, leader/indexes, keyring term/index/digest/active/presentation key
+  IDs/phase/install error, and drain/removed/tombstone state. It never exposes
+  keys, sealed material, bootstrap tokens, or Secret contents.
 - **No HPA:** the chart deliberately offers **no** supervisor autoscaling —
   the Raft voter count must equal the pod count exactly, and an HPA cannot
   honor that (scale-down disturbs quorum; scale-out would start independent
   one-voter clusters, i.e. split brain). The HPA concept was removed from the
-  chart; scaling is a manual `supervisor.replicaCount` change + rolling
-  restart (see ADR-016).
+  chart; scaling is a manual `supervisor.replicaCount` / `kubectl scale`
+  change (see ADR-016 and ADR-065).
+- **Lifecycle alerts:** alert on
+  `dagger_kubernetes_raft_leader_present == 0` for 2m,
+  `dagger_kubernetes_raft_ready == 0` for 5m,
+  `dagger_kubernetes_raft_desired_current_voter_mismatch == 1` for 5m,
+  `rate(dagger_kubernetes_raft_drain_timeouts_total[10m]) > 0`,
+  `rate(dagger_kubernetes_raft_keyring_install_failures_total[10m]) > 0`,
+  `max_over_time(dagger_kubernetes_raft_rotation_gate_blockers[5m]) > 0`
+  (servers holding a keyring transition back),
+  repeated `dagger_kubernetes_raft_bootstrap_attempts_total` growth while
+  unstarted, and `increase(dagger_kubernetes_raft_cluster_id_changes_total[5m]) > 0`
+  as **critical** (a changed cluster ID means a replacement cluster, never a
+  normal lifecycle event).
 - **Data directory** `database.dir` holds `raft.db` (bolt log + stable store),
   `snapshots/`, `node-id`, and `tls/` (CA + leaf). Persist it on a per-pod PVC.
 - The bootstrap-admin flow provisions a fresh admin when the user count is 0,
