@@ -167,13 +167,17 @@ dagger call -m github.com/disaster37/dagger-library-go/helm@2.0.12 --src deploy/
 
 `.github/workflows/ci.yml` also defines a `raft-e2e` job (kind + pinned
 kubectl/Helm, real supervisor image, real chart) that runs
-`go test -tags e2e ./tests/e2e/...`. It is disabled unless the repository
-variable `RAFT_E2E_ENABLED` is `"true"`; enable it only after explicit release
-approval, because the matrix creates clusters and depends on Docker-in-Docker
-capacity. When disabled, the job is skipped and the normal Dagger `ci` job
-remains the merge gate. The E2E test itself skips with an explicit reason when
-`KIND_E2E != 1`, and E2E-7 skips when `E2E_PREVIOUS_CHART_DIR` is absent (never
-a silent pass).
+`go test -tags e2e ./tests/e2e/...`. It is a **required merge gate** and runs
+on every PR: the completion plan (`§2`, Task 7) blocks downstream merge on the
+real-Kubernetes matrix, so the job is unconditional. The harness resolves the
+cluster's real kube-dns ClusterIP (`supervisor.dns.nameserver`) and disables
+unrelated chart dependencies (minio/telemetry/grafana/CLI) so the supervisor
+pods start on any conformant cluster. The E2E test itself skips with an
+explicit reason when `KIND_E2E != 1` (local runs without the toolchain), and
+E2E-7 skips when `E2E_PREVIOUS_CHART_DIR` is absent — enabling it with the
+tagged previous chart is a recorded release-approval precondition, never a
+silent pass. On failure the job exports current and previous pod logs via
+`kind export logs` plus a full `kubectl get pods -A` snapshot as an artifact.
 
 ## Secrets / env
 

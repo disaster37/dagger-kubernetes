@@ -64,7 +64,16 @@ readiness. Downstream must wire those contracts, not reimplement them.
 Unit tests cover configuration pass-through and validation, live desired
 peers, API-failure no-shrink, provider interface identity, drain restart and
 scale-down timeout, single-writer Secret behavior, and chart semantics. The
-real-kind E2E matrix (`tests/e2e`) and live shared-cluster rollout require the
-release-approval step in
-`.opencode/plans/complete-raft-statefulset-rollout.md` §5; they are recorded as
+real-kind E2E matrix (`tests/e2e`) was executed end-to-end on the pinned CI
+toolchain (kind v0.26.0, kubectl v1.31.0, Helm v3.16.2, real supervisor
+image, real chart, persistence + RBAC + headless DNS + probes + preStop):
+E2E-1 fresh install, E2E-2 rolling restart, E2E-3 empty follower/ordinal-0 PVC
+replacement, E2E-4 replicas-only 1→3→5→1→3 with retained PVCs, E2E-5 rotation
+and keyring convergence, and E2E-6 SharedCA mode all pass; the job is a
+required GitHub Actions merge gate. E2E-7 (v1.0.0 upgrade fixture) and the
+live shared-cluster rollout remain gated on the release-approval step in
+`.opencode/plans/complete-raft-statefulset-rollout.md` §5: the upgrade fixture
+requires the tagged previous chart (`E2E_PREVIOUS_CHART_DIR`), and the
+remaining forced-leadership/SIGKILL/phase-timed restart scenarios and the
+shared-cluster GitOps rollout run under that approval. They are recorded as
 pending in the implementation PR.

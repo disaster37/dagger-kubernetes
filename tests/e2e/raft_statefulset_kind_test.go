@@ -14,7 +14,11 @@ import (
 )
 
 const (
-	scenarioTimeout = 15 * time.Minute
+	// scenarioTimeout bounds one E2E scenario. E2E-4 chains five scale steps
+	// (1→3→5→1→3); on a 2-vCPU CI runner each step can take a few minutes
+	// (drains, joins, rotation gating), so the budget must exceed the sum of
+	// the slowest plausible steps without approaching the job timeout.
+	scenarioTimeout = 20 * time.Minute
 	podWaitTimeout  = 10 * time.Minute
 )
 
@@ -70,17 +74,27 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 
 	t.Run("E2E-3 empty PVC replacement", func(t *testing.T) {
 		runWithTimeout(t, func(ctx context.Context) {
-			pod := "e2e-dagger-kubernetes-1"
-			if _, err := c.Run(ctx, "kubectl", "delete", "pod", pod, "-n", c.Namespace, "--wait=true"); err != nil {
-				t.Fatalf("delete pod: %v", err)
+			// Replace a follower's pod+PVC, then repeat for ordinal 0 while
+			// ordinals 1 and 2 retain quorum: the recreated pods must
+			// clean-rejoin the ORIGINAL cluster (same cluster ID) from an
+			// empty volume and never bootstrap a second cluster.
+			for _, pod := range []string{"e2e-dagger-kubernetes-1", "e2e-dagger-kubernetes-0"} {
+				pvc := fmt.Sprintf("db-%s", pod)
+				oldUID := c.PVCUID(ctx, pvc)
+				if oldUID == "" {
+					t.Fatalf("pvc %s not found before replacement", pvc)
+				}
+				if err := c.ReplacePodAndPVC(ctx, pod); err != nil {
+					t.Fatalf("replace pod+PVC %s: %v", pod, err)
+				}
+				if err := c.WaitPVCReplaced(ctx, pvc, oldUID, 3*time.Minute); err != nil {
+					t.Fatalf("empty PVC replacement of %s: %v", pod, err)
+				}
+				if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {
+					t.Fatalf("ready after empty PVC replacement of %s: %v", pod, err)
+				}
+				assertClusterIDStable(t, ctx, c)
 			}
-			if _, err := c.Run(ctx, "kubectl", "delete", "pvc", fmt.Sprintf("db-%s", pod), "-n", c.Namespace, "--ignore-not-found"); err != nil {
-				t.Fatalf("delete pvc: %v", err)
-			}
-			if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {
-				t.Fatalf("ready after empty PVC replacement: %v", err)
-			}
-			assertClusterIDStable(t, ctx, c)
 		})
 	})
 

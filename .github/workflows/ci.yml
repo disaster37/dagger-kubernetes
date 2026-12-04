@@ -44,12 +44,14 @@ jobs:
           if-no-files-found: ignore
 
   raft-e2e:
-    # Enable by setting the repository variable RAFT_E2E_ENABLED=true after
-    # explicit release approval. The kind/kubectl/Helm versions below are
-    # pinned; the job builds and loads the real supervisor image, installs the
-    # real chart, and runs the E2E-1..E2E-7 matrix from tests/e2e.
+    # REQUIRED merge gate (completion plan §2/Task 7): the real-Kubernetes
+    # lifecycle matrix runs on every PR. The kind/kubectl/Helm versions below
+    # are pinned; the job builds and loads the real supervisor image, installs
+    # the real chart, and runs the E2E-1..E2E-6 matrix from tests/e2e.
+    # E2E-7 (v1.0.0 upgrade fixture) skips with an explicit reason until
+    # E2E_PREVIOUS_CHART_DIR points at the tagged previous chart — that is a
+    # recorded release-approval precondition, not a silent pass.
     name: Raft StatefulSet E2E (kind)
-    if: vars.RAFT_E2E_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:

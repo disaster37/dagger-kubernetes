@@ -104,6 +104,21 @@ func (c *Cluster) Helm(ctx context.Context, args ...string) (string, error) {
 	return c.Run(ctx, "helm", append(args, base...)...)
 }
 
+// dnsArgs returns the supervisor.dns overrides for this cluster. The chart
+// default nameserver is the k3s kube-dns ClusterIP (10.43.0.10); other
+// clusters (kind/kubeadm) must pass their own CoreDNS ClusterIP, otherwise
+// peer FQDN resolution fails and Raft peers can never join.
+func (c *Cluster) dnsArgs(ctx context.Context) []string {
+	out, err := c.Run(ctx, "kubectl", "-n", "kube-system", "get", "service", "kube-dns",
+		"-o", "jsonpath={.spec.clusterIP}")
+	if err != nil || strings.TrimSpace(out) == "" {
+		// Unknown cluster: fall back to the node resolver rather than a
+		// wrong nameserver.
+		return []string{"--set", "supervisor.dns.enabled=false"}
+	}
+	return []string{"--set", fmt.Sprintf("supervisor.dns.nameserver=%s", strings.TrimSpace(out))}
+}
+
 // Install renders and installs the chart with the supplied extra --set args.
 func (c *Cluster) Install(ctx context.Context, image string, extra ...string) error {
 	args := []string{
@@ -114,12 +129,19 @@ func (c *Cluster) Install(ctx context.Context, image string, extra ...string) er
 		"--set", "supervisor.persistence.enabled=true",
 		"--set", "supervisor.config.raft.tls.rotationPeriod=20s",
 		"--set", "supervisor.config.raft.tls.rotationCheckInterval=1s",
+		// The CLI provisioning addon requires an S3 backend; with minio
+		// disabled there is none, and the supervisor fail-fast config
+		// validation would crash-loop the pods. It is unrelated to the Raft
+		// lifecycle matrix.
+		"--set", "supervisor.config.cli.enabled=false",
 		"--set", "minio.enabled=false",
 		"--set", "opentelemetry-collector.enabled=false",
 		"--set", "tempo.enabled=false",
 		"--set", "loki.enabled=false",
 		"--set", "victoria.enabled=false",
+		"--set", "grafana.enabled=false",
 	}
+	args = append(args, c.dnsArgs(ctx)...)
 	if image != "" {
 		parts := strings.SplitN(image, ":", 2)
 		args = append(args, "--set", fmt.Sprintf("supervisor.image.repository=%s", parts[0]))
@@ -160,6 +182,52 @@ func (c *Cluster) Scale(ctx context.Context, n int) error {
 	_, err := c.Run(ctx, "kubectl", "scale", "statefulset", fmt.Sprintf("%s-dagger-kubernetes", c.Release),
 		"-n", c.Namespace, fmt.Sprintf("--replicas=%d", n))
 	return err
+}
+
+// PVCUID returns the current UID of a PVC, or "" when it does not exist.
+func (c *Cluster) PVCUID(ctx context.Context, name string) string {
+	out, err := c.Run(ctx, "kubectl", "get", "pvc", name, "-n", c.Namespace,
+		"-o", "jsonpath={.metadata.uid}")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// WaitPVCReplaced blocks until the PVC's UID differs from oldUID (deleted and
+// recreated), proving the replacement pod started on a fresh empty volume
+// rather than the terminating one. It fails loudly when the old PVC survives:
+// the StatefulSet's replacement pod then mounted the old volume and the
+// empty-PVC scenario silently did not happen.
+func (c *Cluster) WaitPVCReplaced(ctx context.Context, name, oldUID string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if uid := c.PVCUID(ctx, name); uid != "" && uid != oldUID {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return fmt.Errorf("pvc %s was not replaced within %v; the empty-PVC scenario did not happen (old UID %q still mounted)", name, timeout, oldUID)
+}
+
+// ReplacePodAndPVC deletes a pod and its per-pod PVC non-blockingly so the
+// pvc-protection finalizer clears while the old pod unmounts and the
+// StatefulSet recreates the pod on a freshly created (empty) PVC. Blocking
+// deletes deadlock here: the replacement pod re-mounts the terminating PVC
+// and the deletion can never complete.
+func (c *Cluster) ReplacePodAndPVC(ctx context.Context, pod string) error {
+	pvc := fmt.Sprintf("db-%s", pod)
+	if _, err := c.Run(ctx, "kubectl", "delete", "pod", pod, "-n", c.Namespace, "--wait=false"); err != nil {
+		return fmt.Errorf("delete pod %s: %w", pod, err)
+	}
+	if _, err := c.Run(ctx, "kubectl", "delete", "pvc", pvc, "-n", c.Namespace, "--ignore-not-found", "--wait=false"); err != nil {
+		return fmt.Errorf("delete pvc %s: %w", pvc, err)
+	}
+	return nil
 }
 
 // PodLogs returns current logs for one pod.
