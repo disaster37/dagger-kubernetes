@@ -2234,6 +2234,8 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   `dagger_kubernetes_raft_desired_current_voter_mismatch == 1` for 5m,
   `rate(dagger_kubernetes_raft_drain_timeouts_total[10m]) > 0`,
   `rate(dagger_kubernetes_raft_keyring_install_failures_total[10m]) > 0`,
+  `max_over_time(dagger_kubernetes_raft_rotation_gate_blockers[5m]) > 0`
+  (servers holding a keyring transition back),
   repeated `dagger_kubernetes_raft_bootstrap_attempts_total` growth while
   unstarted, and `increase(dagger_kubernetes_raft_cluster_id_changes_total[5m]) > 0`
   as **critical** (a changed cluster ID means a replacement cluster, never a

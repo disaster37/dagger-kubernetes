@@ -265,7 +265,7 @@ func NewRaftStore(cfg *RaftStoreConfig, logger *logrus.Logger) (*RaftStore, erro
 	rcfg.RecoveryMode = cfg.RecoveryMode
 	// Manual PEM mode is renewed by external tooling (cert-manager); in-band
 	// keyring rotation would fight it, so disable it unless explicitly wanted.
-	if cfg.CACertPath != "" || cfg.CertPath != "" || cfg.KeyPath != "" {
+	if cfg.manualPEMEnabled() {
 		rcfg.TLS.KeyringRotationEnabled = false
 	}
 	if cfg.StorageBackend != "" {
@@ -376,6 +376,13 @@ func buildBootstrapProvider(cfg *RaftStoreConfig, logger *logrus.Logger) pki.Boo
 		CacheDir:     cfg.TLSDir,
 		Logger:       raftobserv.NewLogrusAdapter(logger),
 	})
+}
+
+// manualPEMEnabled reports whether external PEM paths drive the transport
+// identity. In-band keyring rotation would fight external renewal
+// (cert-manager), so NewRaftStore disables it in that case.
+func (cfg *RaftStoreConfig) manualPEMEnabled() bool {
+	return cfg.CACertPath != "" || cfg.CertPath != "" || cfg.KeyPath != ""
 }
 
 // buildDesiredPeerResolver returns the live StatefulSet desired-peer source
@@ -618,6 +625,22 @@ func (s *RaftStore) DrainForShutdown(ctx context.Context) (goraft.ShutdownMode, 
 		return mode, err
 	}
 	return mode, nil
+}
+
+// VoterCount returns the number of voters in the committed configuration, or
+// -1 when the configuration cannot be read.
+func (s *RaftStore) VoterCount() int {
+	cfg, err := s.node.GetConfiguration()
+	if err != nil {
+		return -1
+	}
+	voters := 0
+	for _, srv := range cfg.Servers {
+		if srv.Suffrage == raft.Voter {
+			voters++
+		}
+	}
+	return voters
 }
 
 // DesiredState resolves the live StatefulSet desired membership and records

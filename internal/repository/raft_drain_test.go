@@ -132,3 +132,22 @@ func TestDesiredStateAPIErrorIsReported(t *testing.T) {
 		t.Fatal("diagnostics should record the last desired-read error")
 	}
 }
+
+func TestVoterCount(t *testing.T) {
+	self := discovery.Peer{ID: "node-0", Address: "node-0.example:8081"}
+	desired := &stubDesiredPeers{peers: []discovery.Peer{self}, gen: 1}
+	store := newDrainStore(t, desired)
+
+	if got := store.VoterCount(); got != 1 {
+		t.Fatalf("VoterCount = %d, want 1 (single-node voter)", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := store.DrainForShutdown(ctx); err != nil {
+		t.Fatalf("DrainForShutdown: %v", err)
+	}
+	if got := store.VoterCount(); got != 1 {
+		t.Fatalf("VoterCount after restart drain = %d, want 1 (restart never changes voters)", got)
+	}
+}

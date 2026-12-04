@@ -123,3 +123,27 @@ func TestBuildBootstrapProviderImplementsAllOptionalInterfaces(t *testing.T) {
 		t.Fatal("provider does not implement keyring.RotationPublisher")
 	}
 }
+
+// TestManualPEMDisablesInBandRotation proves the companion plan Task 1 rule:
+// any manual PEM path turns off in-band keyring rotation so external renewal
+// (cert-manager) never races the rotator.
+func TestManualPEMDisablesInBandRotation(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  RaftStoreConfig
+		want bool
+	}{
+		{"no manual paths", RaftStoreConfig{}, false},
+		{"ca only", RaftStoreConfig{CACertPath: "/ca.crt"}, true},
+		{"cert only", RaftStoreConfig{CertPath: "/node.crt"}, true},
+		{"key only", RaftStoreConfig{KeyPath: "/node.key"}, true},
+		{"all three", RaftStoreConfig{CACertPath: "/ca.crt", CertPath: "/node.crt", KeyPath: "/node.key"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.manualPEMEnabled(); got != tc.want {
+				t.Fatalf("manualPEMEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

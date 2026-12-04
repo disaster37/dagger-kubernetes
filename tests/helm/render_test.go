@@ -239,3 +239,43 @@ func TestNoHPA(t *testing.T) {
 		}
 	}
 }
+
+// TestRenderedPersistenceDisabledIsDevOnly proves persistence.enabled=false
+// drops the per-pod volumeClaimTemplates (emptyDir dev-only mode, documented in
+// values.yaml — never a production Raft deployment).
+func TestRenderedPersistenceDisabledIsDevOnly(t *testing.T) {
+	docs := render(t, "--set", "supervisor.persistence.enabled=false")
+	sts := findSupervisorStatefulSet(t, docs)
+	spec, _ := sts["spec"].(map[string]any)
+	if pvcs, _ := spec["volumeClaimTemplates"].([]any); len(pvcs) != 0 {
+		t.Fatalf("persistence disabled must not render volumeClaimTemplates, got %d", len(pvcs))
+	}
+}
+
+// TestRenderedGraceKubeletAndAppAgree proves a non-default grace value reaches
+// BOTH the kubelet (terminationGracePeriodSeconds) and the application config
+// (raft.termination_grace_period), so the drain bound and the SIGKILL deadline
+// can never diverge (companion plan Task 5: kubelet and application grace
+// durations agree).
+func TestRenderedGraceKubeletAndAppAgree(t *testing.T) {
+	docs := render(t, "--set", "supervisor.config.raft.terminationGracePeriodSeconds=45")
+
+	sts := findSupervisorStatefulSet(t, docs)
+	spec, _ := sts["spec"].(map[string]any)
+	template, _ := spec["template"].(map[string]any)
+	podSpec, _ := template["spec"].(map[string]any)
+	if grace, _ := podSpec["terminationGracePeriodSeconds"].(float64); grace != 45 {
+		t.Fatalf("kubelet terminationGracePeriodSeconds = %v, want 45", podSpec["terminationGracePeriodSeconds"])
+	}
+
+	cm := findSupervisorConfigMap(t, docs)
+	data, _ := cm["data"].(map[string]any)
+	raw, _ := data["config.app.yaml"].(string)
+	var cfg map[string]any
+	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("decode config.app.yaml: %v", err)
+	}
+	if got := nested(cfg, "raft", "termination_grace_period"); got != "45s" {
+		t.Fatalf("app raft.termination_grace_period = %#v, want \"45s\"", got)
+	}
+}

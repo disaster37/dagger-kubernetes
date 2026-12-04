@@ -294,3 +294,62 @@ func TestRollup(t *testing.T) {
 		})
 	}
 }
+
+// stubRaftDiagnostics is a RaftCleanState that also implements the optional
+// domain.RaftDiagnosticsProvider, like the real RaftStore.
+type stubRaftDiagnostics struct {
+	stubRaftCleanState
+	diag *domain.RaftDiagnostics
+	err  error
+}
+
+func (s *stubRaftDiagnostics) RaftDiagnostics(context.Context) (*domain.RaftDiagnostics, error) {
+	return s.diag, s.err
+}
+
+func TestStatusAttachesRaftDiagnostics(t *testing.T) {
+	diag := &domain.RaftDiagnostics{
+		NodeID:          "supervisor-0",
+		ClusterID:       "cluster-1",
+		DesiredReplicas: 3,
+		Voter:           true,
+		Started:         true,
+		Clean:           true,
+	}
+	svc := newStatusServiceWithRaft(t, &domain.Config{}, &stubRaftDiagnostics{stubRaftCleanState{clean: true}, diag, nil})
+
+	status, err := svc.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.Raft == nil {
+		t.Fatal("status must attach the Raft diagnostics snapshot")
+	}
+	if status.Raft.NodeID != "supervisor-0" || status.Raft.ClusterID != "cluster-1" || status.Raft.DesiredReplicas != 3 {
+		t.Fatalf("attached diagnostics = %+v", status.Raft)
+	}
+}
+
+func TestStatusRaftDiagnosticsErrorOmitted(t *testing.T) {
+	svc := newStatusServiceWithRaft(t, &domain.Config{}, &stubRaftDiagnostics{stubRaftCleanState{clean: true}, nil, errors.New("boom")})
+
+	status, err := svc.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.Raft != nil {
+		t.Fatalf("diagnostics probe failure must omit the snapshot, got %+v", status.Raft)
+	}
+}
+
+func TestStatusNoDiagnosticsProviderOmitted(t *testing.T) {
+	svc := newStatusServiceWithRaft(t, &domain.Config{}, &stubRaftCleanState{clean: true})
+
+	status, err := svc.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.Raft != nil {
+		t.Fatalf("a clean-state provider without diagnostics must omit the snapshot, got %+v", status.Raft)
+	}
+}

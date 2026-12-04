@@ -20,6 +20,7 @@ import (
 	"time"
 
 	goauthjwt "github.com/disaster37/go-auth/jwt"
+	goraft "github.com/disaster37/go-raft"
 	"github.com/disaster37/go-raft/discovery"
 	raftk8s "github.com/disaster37/go-raft/k8s"
 	rafttransport "github.com/disaster37/go-raft/transport"
@@ -186,7 +187,7 @@ func run(c *cli.Context) error {
 	var raftStore *repository.RaftStore
 	var jwtSecret, tokenEncKey []byte
 	for attempt := 0; attempt < raftInitMaxRetries; attempt++ {
-		raftStore, jwtSecret, tokenEncKey, err = initRaftStore(ctx, cfg, clientset, sessions, metaHook, logger)
+		raftStore, jwtSecret, tokenEncKey, err = initRaftStore(ctx, cfg, clientset, sessions, metaHook, metrics, logger)
 		if err == nil {
 			break
 		}
@@ -811,18 +812,8 @@ func run(c *cli.Context) error {
 
 	// Bounded drain: ordinary restarts only transfer leadership; scale-down
 	// removals are committed leader-side. Never call LeaveCluster here.
-	grace := cfg.Raft.TerminationGracePeriod
-	if grace <= 0 {
-		grace = 60 * time.Second
-	}
-	drainTimeout := grace - 5*time.Second
-	if drainTimeout <= 0 {
-		drainTimeout = grace / 2
-	}
-	if drainTimeout <= 0 {
-		drainTimeout = 5 * time.Second
-	}
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeoutForGrace(cfg.Raft.TerminationGracePeriod))
+	votersBefore := raftStore.VoterCount()
 	mode, drainErr := raftStore.DrainForShutdown(drainCtx)
 	drainCancel()
 	if drainErr != nil {
@@ -830,6 +821,15 @@ func run(c *cli.Context) error {
 		logger.WithError(drainErr).WithField("drain_mode", string(mode)).Warn("raft drain for shutdown did not complete cleanly; not retrying a membership operation")
 	} else {
 		logger.WithField("drain_mode", string(mode)).Info("raft drained for shutdown")
+		if mode == goraft.ShutdownRestart {
+			// Task 4: an ordinary restart must never change the voter set.
+			if before, after := votersBefore, raftStore.VoterCount(); before >= 0 && before != after {
+				logger.WithFields(logrus.Fields{
+					"voters_before": before,
+					"voters_after":  after,
+				}).Error("ordinary restart drain changed the voter configuration")
+			}
+		}
 	}
 
 	// Cancel pending disconnect-grace timers before the Raft store closes so
@@ -847,12 +847,30 @@ func run(c *cli.Context) error {
 	return nil
 }
 
+// drainTimeoutForGrace bounds the membership drain below the pod's termination
+// grace so kubelet never SIGKILLs the process mid-drain: at least 5 seconds
+// stay reserved for HTTP/server cleanup. The configured grace (never a
+// hardcoded constant) is the actual bound used by the signal handler.
+func drainTimeoutForGrace(grace time.Duration) time.Duration {
+	if grace <= 0 {
+		grace = 60 * time.Second
+	}
+	timeout := grace - 5*time.Second
+	if timeout <= 0 {
+		timeout = grace / 2
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	return timeout
+}
+
 // initRaftStore validates the raft config, builds the peer resolver + TLS
 // transport, opens the Raft store, waits for a leader, starts the
 // leadership/membership goroutines, and resolves the JWT secret +
 // token-encryption key (the leader provisions, followers wait for replication —
 // ADR-016 D5/D6). The caller owns closing the returned store.
-func initRaftStore(ctx context.Context, cfg *domain.Config, clientset kubernetes.Interface, sessions domain.SessionStateSink, metaHook func(key, value string), logger *logrus.Logger) (store *repository.RaftStore, jwtSecret, tokenEncKey []byte, err error) {
+func initRaftStore(ctx context.Context, cfg *domain.Config, clientset kubernetes.Interface, sessions domain.SessionStateSink, metaHook func(key, value string), metrics *observ.Metrics, logger *logrus.Logger) (store *repository.RaftStore, jwtSecret, tokenEncKey []byte, err error) {
 	if err := validateRaftConfig(cfg, clientset); err != nil {
 		return nil, nil, nil, fmt.Errorf("validate raft config: %w", err)
 	}
@@ -937,6 +955,9 @@ func initRaftStore(ctx context.Context, cfg *domain.Config, clientset kubernetes
 		MinQuorum:                cfg.Raft.Autopilot.MinQuorum,
 		Clientset:                clientset,
 		MetaHook:                 metaHook,
+		// Bridge the go-raft rotation-gate-blocker signal into the downstream
+		// Prometheus metrics; the diagnostics poller covers the rest.
+		Metrics: observ.NewRaftMetricsBridge(metrics),
 	}, logger)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("open database: %w", err)
