@@ -89,6 +89,13 @@ func (c *Cluster) Up(ctx context.Context, image string) error {
 			return err
 		}
 	}
+	// The repository does not vendor the subchart tarballs
+	// (deploy/helm/**/charts/*.tgz is gitignored), so a fresh checkout —
+	// e.g. a CI runner — has none and helm refuses to install the chart
+	// until the declared dependencies are fetched.
+	if _, err := c.Run(ctx, "helm", "dependency", "build", c.ChartDir); err != nil {
+		return fmt.Errorf("helm dependency build %s: %w", c.ChartDir, err)
+	}
 	_, err := c.Run(ctx, "kubectl", "create", "namespace", c.Namespace)
 	return err
 }
@@ -233,6 +240,15 @@ func (c *Cluster) ReplacePodAndPVC(ctx context.Context, pod string) error {
 // PodLogs returns current logs for one pod.
 func (c *Cluster) PodLogs(ctx context.Context, pod string) string {
 	out, _ := c.Run(ctx, "kubectl", "logs", "-n", c.Namespace, pod, "--tail=500")
+	return out
+}
+
+// PodLogsSince returns only the logs emitted within the last `since`
+// duration for one pod, used to separate persistent TLS verification
+// failures from bounded phase-switch blips.
+func (c *Cluster) PodLogsSince(ctx context.Context, pod string, since time.Duration) string {
+	out, _ := c.Run(ctx, "kubectl", "logs", "-n", c.Namespace, pod,
+		"--since", since.Round(time.Second).String(), "--tail=1000")
 	return out
 }
 
