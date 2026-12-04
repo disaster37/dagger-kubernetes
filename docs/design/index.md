@@ -72,3 +72,4 @@ the decision.
 | 062  | [GitHub org-channel webhook bridge (per-repo hooks)](ADR-062-github-org-webhook-bridge.md) |
 | 063  | [Cloud Checks and Workflows stay separate views](ADR-063-checks-workflows-view-separation.md) |
 | 064  | [Server-side check → trace correlation](ADR-064-check-trace-correlation.md) |
+| 065  | [StatefulSet lifecycle rollout for the shared go-raft library](ADR-065-raft-statefulset-lifecycle-rollout.md) |

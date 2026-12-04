@@ -163,6 +163,18 @@ The upstream `helm` module:
 dagger call -m github.com/disaster37/dagger-library-go/helm@2.0.12 --src deploy/helm/dagger-kubernetes lint
 ```
 
+## Raft StatefulSet E2E job
+
+`.github/workflows/ci.yml` also defines a `raft-e2e` job (kind + pinned
+kubectl/Helm, real supervisor image, real chart) that runs
+`go test -tags e2e ./tests/e2e/...`. It is disabled unless the repository
+variable `RAFT_E2E_ENABLED` is `"true"`; enable it only after explicit release
+approval, because the matrix creates clusters and depends on Docker-in-Docker
+capacity. When disabled, the job is skipped and the normal Dagger `ci` job
+remains the merge gate. The E2E test itself skips with an explicit reason when
+`KIND_E2E != 1`, and E2E-7 skips when `E2E_PREVIOUS_CHART_DIR` is absent (never
+a silent pass).
+
 ## Secrets / env
 
 No secrets are required for CI. `publish` needs a registry username/password for GHCR (passed as `--registry-username env:GHCR_USERNAME --registry-password env:GHCR_TOKEN`; a PAT with `write:packages`). An optional `DAGGER_CLOUD_TOKEN` enables Dagger Cloud trace observability.
