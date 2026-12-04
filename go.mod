@@ -1,13 +1,13 @@
 module github.com/disaster/dagger-kubernetes
 
-go 1.27.0
+go 1.27.4
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/cloudwego/hertz v0.10.5
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/disaster37/go-auth v1.0.0
-	github.com/disaster37/go-raft v1.0.0
+	github.com/disaster37/go-raft v1.0.1
 	github.com/disaster37/go-secguard v1.0.0
 	github.com/expr-lang/expr v1.17.6
 	github.com/go-jose/go-jose/v4 v4.1.4
@@ -36,6 +36,7 @@ require (
 	k8s.io/api v0.29.13
 	k8s.io/apimachinery v0.29.13
 	k8s.io/client-go v0.29.13
+	sigs.k8s.io/yaml v1.3.0
 )
 
 require (
@@ -123,6 +124,5 @@ require (
 	k8s.io/utils v0.0.0-20230726121419-3b25d923346b // indirect
 	sigs.k8s.io/json v0.0.0-20221116044647-bc3834ca7abd // indirect
 	sigs.k8s.io/structured-merge-diff/v4 v4.4.1 // indirect
-	sigs.k8s.io/yaml v1.3.0 // indirect
 	software.sslmate.com/src/go-pkcs12 v0.6.0 // indirect
 )

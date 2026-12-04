@@ -57,8 +57,8 @@ github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/disaster37/go-auth v1.0.0 h1:bCdCrWjDHJivSF/6LjiuuhgebkP7WULMcDIpe/sxKCQ=
 github.com/disaster37/go-auth v1.0.0/go.mod h1:yEvqFbZuPl0fXSPgKIUSYvo71oLFmHf0AM0olio+BYI=
-github.com/disaster37/go-raft v1.0.0 h1:DdlJ/g/8O/87RGCXo3gFhYMgwAVLwfLDQOTt1aqalgA=
-github.com/disaster37/go-raft v1.0.0/go.mod h1:5f9ZbiBF3ChSxSCxYF1HKYsPs7jqnnohAecvLXlbPzc=
+github.com/disaster37/go-raft v1.0.1 h1:fUgVQVtmgymSHOQYf0sWptWLz1uHSfIF8kBsSCgW80s=
+github.com/disaster37/go-raft v1.0.1/go.mod h1:PK25XDEH+gN0k8749XIGpsOHGe12QqQaXBJf9mQ3G40=
 github.com/disaster37/go-secguard v1.0.0 h1:1BCs7nRAz9PnfCPSI2EZvSKE3e6jXrW4c7szwtec+K8=
 github.com/disaster37/go-secguard v1.0.0/go.mod h1:4ZsVIZXDsLDkR/vlHXRTuAT0M8ptHGblwGPhywXf1E4=
 github.com/disaster37/goca v1.0.7 h1:7JQ6iFm6tp+4OpyC2Vah1byKoWygb5SAQB6sDGH8//M=
