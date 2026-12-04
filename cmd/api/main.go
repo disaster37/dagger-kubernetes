@@ -604,6 +604,7 @@ func run(c *cli.Context) error {
 	historyPurgeSvc := service.NewHistoryPurgeService(traceMetaRepo, logsClient, metricsClient, cfg.History.GC, logger, metrics)
 	historyPurgeSvc.SetOTLPArchive(otlpArchive)
 	statusSvc := service.NewStatusService(cfg, fleetManager, logger, raftStore)
+	go startRaftDiagnosticsMetrics(ctx, raftStore, metrics, logger)
 	connectSvc := service.NewConnectService(cfg, versionResolver, tokensSvc, logger).WithOrgService(orgsSvc)
 
 	// Local image cache: admin list/prune of the configured Zot mirrors over
@@ -804,18 +805,32 @@ func run(c *cli.Context) error {
 	sig := <-sigCh
 	logger.WithField("signal", sig.String()).Info("received signal, shutting down")
 
-	// Graceful Raft leave: transfer leadership, remove self, wait commit.
-	shutdownTimeout := cfg.Raft.TerminationGracePeriod
-	if shutdownTimeout == 0 {
-		shutdownTimeout = 60 * time.Second
-	}
-	leaveCtx, leaveCancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	if err := raftStore.LeaveCluster(leaveCtx, shutdownTimeout); err != nil {
-		logger.WithError(err).Warn("failed to leave Raft cluster gracefully")
-	}
-	leaveCancel()
-
+	// Stop new application lifecycle work before draining membership. Raft and
+	// Kubernetes access stay up until the drain completes.
 	cancel()
+
+	// Bounded drain: ordinary restarts only transfer leadership; scale-down
+	// removals are committed leader-side. Never call LeaveCluster here.
+	grace := cfg.Raft.TerminationGracePeriod
+	if grace <= 0 {
+		grace = 60 * time.Second
+	}
+	drainTimeout := grace - 5*time.Second
+	if drainTimeout <= 0 {
+		drainTimeout = grace / 2
+	}
+	if drainTimeout <= 0 {
+		drainTimeout = 5 * time.Second
+	}
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
+	mode, drainErr := raftStore.DrainForShutdown(drainCtx)
+	drainCancel()
+	if drainErr != nil {
+		metrics.RaftDrainTimeoutsTotal.Inc()
+		logger.WithError(drainErr).WithField("drain_mode", string(mode)).Warn("raft drain for shutdown did not complete cleanly; not retrying a membership operation")
+	} else {
+		logger.WithField("drain_mode", string(mode)).Info("raft drained for shutdown")
+	}
 
 	// Cancel pending disconnect-grace timers before the Raft store closes so
 	// late callbacks do not issue applies against a closed store.
@@ -899,7 +914,9 @@ func initRaftStore(ctx context.Context, cfg *domain.Config, clientset kubernetes
 		SessionSink:              sessions,
 		TLSEnabled:               cfg.Raft.TLS.Enabled,
 		TLSDir:                   tlsDir,
+		PKIMode:                  cfg.Raft.TLS.PKIMode,
 		TLSValidity:              cfg.Raft.TLS.Validity,
+		CAValidity:               cfg.Raft.TLS.CAValidity,
 		TLSOrganization:          cfg.Raft.TLS.Organization,
 		CACertPath:               cfg.Raft.TLS.CACertPath,
 		CertPath:                 cfg.Raft.TLS.CertPath,
@@ -912,6 +929,8 @@ func initRaftStore(ctx context.Context, cfg *domain.Config, clientset kubernetes
 		RotationPeriod:           cfg.Raft.TLS.RotationPeriod,
 		RotationCheckInterval:    cfg.Raft.TLS.RotationCheckInterval,
 		SafetyMargin:             cfg.Raft.TLS.SafetyMargin,
+		ReloadPollInterval:       cfg.Raft.TLS.ReloadPollInterval,
+		TerminationGracePeriod:   cfg.Raft.TerminationGracePeriod,
 		EncryptionKey:            cfg.Auth.Token.EncryptionKey,
 		AutopilotEnabled:         cfg.Raft.Autopilot.Enabled,
 		CleanupDeadServers:       cfg.Raft.Autopilot.CleanupDeadServers,
@@ -1372,16 +1391,114 @@ func raftCABootstrap(cfg *domain.Config, hostname string) bool {
 	return strings.HasSuffix(hostname, "-0")
 }
 
-// syncCASecretLoop (leader-only) writes every settled active CA back to its
-// Kubernetes Secret so future scale-up or empty-PVC pods bootstrap with the
-// current CA rather than a retired one. It syncs both the Raft CA
-// (<release>-raft-ca) and the Minting CA (<release>-minting-ca), and keeps the
-// public Minting CA trust-bundle ConfigMap (<fullname>-minting-ca-bundle) in
-// sync for Gateway API BackendTLSPolicy. It runs one pass immediately (so the
-// bundle is populated as soon as initRaftStore completes on the leader), wakes
-// on every keyring install via caSyncNotify (so phased-rotation terms update
-// within milliseconds), and keeps the 30s ticker for leadership handoff and
-// drift self-healing.
+// startRaftDiagnosticsMetrics periodically projects the read-only Raft
+// lifecycle snapshot into Prometheus. It covers the downstream-specific signals
+// not already emitted by go-raft: leader/readiness duration, desired/current
+// voter mismatch, repeated bootstrap attempts, keyring install failures, and
+// cluster-ID changes.
+func startRaftDiagnosticsMetrics(ctx context.Context, store *repository.RaftStore, metrics *observ.Metrics, logger *logrus.Logger) {
+	if store == nil || metrics == nil {
+		return
+	}
+	var lastClusterID string
+	var lastKeyringError string
+	var noLeaderSince time.Time
+	bootstrapStreak := false
+	wasTombstoned := false
+
+	update := func() {
+		diag, err := store.RaftDiagnostics(ctx)
+		if err != nil {
+			return
+		}
+		leaderPresent := diag.LeaderID != "" || diag.LeaderAddress != ""
+		if leaderPresent {
+			metrics.RaftLeaderPresent.Set(1)
+			metrics.RaftNoLeaderSeconds.Set(0)
+			noLeaderSince = time.Time{}
+		} else {
+			metrics.RaftLeaderPresent.Set(0)
+			if noLeaderSince.IsZero() {
+				noLeaderSince = time.Now()
+			}
+			metrics.RaftNoLeaderSeconds.Set(time.Since(noLeaderSince).Seconds())
+		}
+		if diag.Clean {
+			metrics.RaftReadiness.Set(1)
+		} else {
+			metrics.RaftReadiness.Set(0)
+		}
+
+		voters := 0
+		for _, srv := range diag.Servers {
+			if srv.Suffrage == "voter" {
+				voters++
+			}
+		}
+		if diag.DesiredReplicas > 0 && voters != diag.DesiredReplicas {
+			metrics.RaftDesiredCurrentMismatch.Set(1)
+		} else {
+			metrics.RaftDesiredCurrentMismatch.Set(0)
+		}
+
+		if diag.KeyringInstallError != "" && diag.KeyringInstallError != lastKeyringError {
+			metrics.RaftKeyringInstallFailuresTotal.Inc()
+			metrics.RaftSecretPublicationFailuresTotal.Inc()
+			logger.WithField("error", diag.KeyringInstallError).Warn("raft keyring installation failed")
+		}
+		lastKeyringError = diag.KeyringInstallError
+
+		if diag.ClusterID != "" {
+			if lastClusterID != "" && lastClusterID != diag.ClusterID {
+				metrics.RaftClusterIDChangesTotal.Inc()
+				logger.WithFields(logrus.Fields{
+					"previous_cluster_id": lastClusterID,
+					"cluster_id":          diag.ClusterID,
+				}).Error("raft cluster ID changed")
+			}
+			lastClusterID = diag.ClusterID
+		}
+
+		if !diag.Started && diag.DesiredReplicas > 0 {
+			if !bootstrapStreak {
+				metrics.RaftBootstrapAttemptsTotal.Inc()
+				bootstrapStreak = true
+			}
+		} else {
+			bootstrapStreak = false
+		}
+
+		if wasTombstoned && !diag.Tombstoned && diag.Started {
+			metrics.RaftCleanRejoinsTotal.Inc()
+		}
+		wasTombstoned = diag.Tombstoned
+	}
+
+	update()
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			update()
+		}
+	}
+}
+
+// syncCASecretLoop (leader-only) synchronizes the separate Minting CA
+// subsystems: it writes every settled active Minting CA back to its Kubernetes
+// Secret so future scale-up or empty-PVC pods bootstrap with the current CA
+// rather than a retired one, and keeps the public Minting CA trust-bundle
+// ConfigMap (<fullname>-minting-ca-bundle) in sync for Gateway API
+// BackendTLSPolicy. The Raft transport keyring is deliberately NOT written
+// here: the upstream versioned SecretBootstrapProvider is its only writer.
+// It runs one pass immediately (so the bundle is populated as soon as
+// initRaftStore completes on the leader), wakes on every Minting keyring
+// install via caSyncNotify (so phased-rotation terms update within
+// milliseconds), and keeps the 30s ticker for leadership handoff and drift
+// self-healing.
 func syncCASecretLoop(ctx context.Context, cfg *domain.Config, clientset kubernetes.Interface, raftStore *repository.RaftStore, dynamicCA *repository.DynamicMintingCA, notify <-chan struct{}, logger *logrus.Logger) {
 	if clientset == nil {
 		return
@@ -1397,7 +1514,6 @@ func syncCASecretLoop(ctx context.Context, cfg *domain.Config, clientset kuberne
 		// Bound each pass so an unresponsive API server cannot stall the loop.
 		syncCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		syncRaftCASecret(syncCtx, clientset, namespace, cfg.Raft.TLS.CASecret, raftStore, logger)
 		syncMintingCASecret(syncCtx, clientset, namespace, cfg.CA.MintingCASecret, dynamicCA, logger)
 		syncMintingCAConfigMap(syncCtx, clientset, namespace, cfg.CA.MintingCAConfigMap, dynamicCA, logger)
 	}
@@ -1416,28 +1532,6 @@ func syncCASecretLoop(ctx context.Context, cfg *domain.Config, clientset kuberne
 			runLeaderCASync()
 		}
 	}
-}
-
-// syncRaftCASecret writes the settled Raft CA (Term >= 3, single key) to the
-// Raft CA Secret.
-func syncRaftCASecret(ctx context.Context, clientset kubernetes.Interface, namespace, secretName string, raftStore *repository.RaftStore, logger *logrus.Logger) {
-	if secretName == "" {
-		return
-	}
-	km := raftStore.KeyringManager()
-	if km == nil {
-		return
-	}
-	kr := km.CurrentKeyring()
-	if kr == nil || kr.Term < 3 || len(kr.Keys) != 1 {
-		return
-	}
-	keyID, _, certPEM, keyPEM, err := raftStore.ActiveCAPEM()
-	if err != nil {
-		logger.WithError(err).Warn("sync raft CA secret: read active CA failed")
-		return
-	}
-	updateCASecret(ctx, clientset, namespace, secretName, certPEM, keyPEM, keyID, logger)
 }
 
 // syncMintingCASecret writes the settled Minting CA (Term >= 3) to the Minting

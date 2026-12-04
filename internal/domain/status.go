@@ -27,11 +27,65 @@ type PlatformStatus struct {
 	State     ServiceState    `json:"state"` // rollup: down if any down; degraded if any degraded & none down; else ok
 	Services  []ServiceStatus `json:"services"`
 	CheckedAt string          `json:"checked_at"`
+	// Raft carries authenticated, non-sensitive lifecycle diagnostics. It
+	// never includes private keys, sealed material, bootstrap tokens, or
+	// Secret contents.
+	Raft *RaftDiagnostics `json:"raft,omitempty"`
+}
+
+// RaftServerDiagnostic is one committed Raft server entry.
+type RaftServerDiagnostic struct {
+	ID       string `json:"id"`
+	Address  string `json:"address"`
+	Suffrage string `json:"suffrage"`
+}
+
+// RaftDiagnostics is the read-only lifecycle snapshot exposed through the
+// authenticated platform status endpoint.
+type RaftDiagnostics struct {
+	ClusterID  string `json:"cluster_id,omitempty"`
+	NodeID     string `json:"node_id"`
+	Generation uint64 `json:"generation,omitempty"`
+
+	Servers []RaftServerDiagnostic `json:"servers"`
+
+	DesiredReplicas   int    `json:"desired_replicas"`
+	DesiredGeneration int64  `json:"desired_generation"`
+	DesiredLastReadAt string `json:"desired_last_read_at,omitempty"`
+	DesiredLastError  string `json:"desired_last_error,omitempty"`
+
+	LeaderID      string `json:"leader_id,omitempty"`
+	LeaderAddress string `json:"leader_address,omitempty"`
+	AppliedIndex  uint64 `json:"applied_index"`
+	CommitIndex   uint64 `json:"commit_index"`
+
+	KeyringTerm         uint64 `json:"keyring_term,omitempty"`
+	KeyringIndex        uint64 `json:"keyring_index,omitempty"`
+	KeyringDigest       string `json:"keyring_digest,omitempty"`
+	ActiveKeyID         string `json:"active_key_id,omitempty"`
+	PresentationKeyID   string `json:"presentation_key_id,omitempty"`
+	KeyCount            int    `json:"key_count"`
+	RotationPhase       string `json:"rotation_phase,omitempty"`
+	KeyringInstallError string `json:"keyring_install_error,omitempty"`
+	RecoverySource      string `json:"recovery_source,omitempty"`
+
+	Draining   bool `json:"draining"`
+	Removed    bool `json:"removed"`
+	Tombstoned bool `json:"tombstoned"`
+	Clean      bool `json:"clean"`
+	Started    bool `json:"started"`
+	Voter      bool `json:"voter"`
 }
 
 // StatusProvider aggregates platform service health.
 type StatusProvider interface {
 	Status(ctx context.Context) (*PlatformStatus, error)
+}
+
+// RaftDiagnosticsProvider optionally augments PlatformStatus with a read-only
+// Raft lifecycle snapshot.
+type RaftDiagnosticsProvider interface {
+	RaftDiagnostics(ctx context.Context) (*RaftDiagnostics, error)
 }
 
 // RaftCleanState reports whether the Raft consensus layer is in a clean state

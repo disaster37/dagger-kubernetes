@@ -6,6 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	goraft "github.com/disaster37/go-raft"
@@ -28,22 +32,39 @@ import (
 // are serialized through the node's Apply. The node owns storage, transport,
 // discovery, TLS, autopilot, and in-band keyring rotation.
 type RaftStore struct {
-	node   *goraft.Node
-	fsm    *FSM
-	logger *logrus.Logger
-	sealer storage.Sealer
+	node     *goraft.Node
+	fsm      *FSM
+	logger   *logrus.Logger
+	provider pki.BootstrapProvider
+	desired  discovery.DesiredPeerSource
+	dir      string
+	tlsDir   string
+
+	draining atomic.Bool
+
+	diagMu                sync.Mutex
+	lastDesiredRead       time.Time
+	lastDesiredReplicas   int
+	lastDesiredGeneration int64
+	lastDesiredErr        string
 }
 
 // RaftStoreConfig configures NewRaftStore. It mirrors the Raft-relevant subset
 // of the supervisor configuration and is mapped onto go-raft's config via
 // raftconfig.FromDaggerKubernetes.
 type RaftStoreConfig struct {
-	Dir                      string
-	NodeID                   string
-	BindAddr                 string
-	AdvertiseAddr            string
-	Peers                    []discovery.Peer
-	Resolver                 discovery.PeerResolver
+	Dir           string
+	NodeID        string
+	BindAddr      string
+	AdvertiseAddr string
+	Peers         []discovery.Peer
+	// Resolver is the static peer resolver fallback used when no live
+	// StatefulSet desired-peer source is available.
+	Resolver discovery.PeerResolver
+	// DesiredPeers overrides the live desired-peer source (tests/custom
+	// deployments). When nil, it is derived from the StatefulSet coordinates
+	// and clientset.
+	DesiredPeers             discovery.DesiredPeerSource
 	Replicas                 int
 	StatefulSetName          string
 	HeadlessService          string
@@ -73,7 +94,9 @@ type RaftStoreConfig struct {
 	// TLS configures the Raft transport mTLS + in-band keyring.
 	TLSEnabled             bool
 	TLSDir                 string
+	PKIMode                string
 	TLSValidity            time.Duration
+	CAValidity             time.Duration
 	TLSOrganization        string
 	CACertPath             string
 	CertPath               string
@@ -87,6 +110,14 @@ type RaftStoreConfig struct {
 	RotationCheckInterval  time.Duration
 	SafetyMargin           time.Duration
 	ReloadPollInterval     time.Duration
+
+	// TerminationGracePeriod bounds the graceful drain on SIGTERM. The signal
+	// handler reserves at least 5s of it for HTTP/server cleanup.
+	TerminationGracePeriod time.Duration
+
+	// OnKeyringInstalled is a nonblocking observation hook invoked with the
+	// installed keyring. It must not perform Raft/Secret work.
+	OnKeyringInstalled func(*keyring.TLSKeyring)
 
 	// EncryptionKey enables at-rest sealing of the replicated keyring private
 	// keys (HKDF-SHA256-derived AES-256-GCM).
@@ -154,6 +185,12 @@ func withDefaults(cfg *RaftStoreConfig) {
 	if cfg.TLSValidity == 0 {
 		cfg.TLSValidity = 8760 * time.Hour
 	}
+	if cfg.CAValidity == 0 {
+		cfg.CAValidity = 262800 * time.Hour
+	}
+	if cfg.TerminationGracePeriod == 0 {
+		cfg.TerminationGracePeriod = 60 * time.Second
+	}
 	if cfg.TLSOrganization == "" {
 		cfg.TLSOrganization = "dagger-kubernetes-raft"
 	}
@@ -178,53 +215,54 @@ func NewRaftStore(cfg *RaftStoreConfig, logger *logrus.Logger) (*RaftStore, erro
 	withDefaults(cfg)
 
 	rcfg := raftconfig.FromDaggerKubernetes(raftconfig.DaggerKubernetesConfig{
-		Dir:                   cfg.Dir,
-		NodeID:                cfg.NodeID,
-		BindAddr:              cfg.BindAddr,
-		AdvertiseAddr:         cfg.AdvertiseAddr,
-		Peers:                 toPeerConfigs(cfg.Peers),
-		Replicas:              cfg.Replicas,
-		StatefulSetName:       cfg.StatefulSetName,
-		HeadlessService:       cfg.HeadlessService,
-		Namespace:             cfg.Namespace,
-		ClusterDomain:         cfg.ClusterDomain,
-		RaftPort:              cfg.RaftPort,
-		ApplyTimeout:          cfg.ApplyTimeout,
-		LeaderWaitTimeout:     cfg.LeaderWaitTimeout,
-		SnapshotThreshold:     cfg.SnapshotThreshold,
-		SnapshotInterval:      cfg.SnapshotInterval,
-		TrailingLogs:          cfg.TrailingLogs,
-		PerformanceMultiplier: cfg.PerformanceMultiplier,
-		RaftLogCacheSize:      cfg.RaftLogCacheSize,
-		TransportMaxPool:      cfg.TransportMaxPool,
-		TLSEnabled:            cfg.TLSEnabled,
-		TLSDir:                cfg.TLSDir,
-		TLSValidity:           cfg.TLSValidity,
-		TLSOrganization:       cfg.TLSOrganization,
-		CACertPath:            cfg.CACertPath,
-		CertPath:              cfg.CertPath,
-		KeyPath:               cfg.KeyPath,
-		CASecret:              cfg.CASecret,
-		CABootstrap:           cfg.CABootstrap,
-		ClientAuth:            cfg.ClientAuth,
-		SecretPollTimeout:     cfg.SecretPollTimeout,
-		EncryptionKey:         cfg.EncryptionKey,
-		AutopilotEnabled:      cfg.AutopilotEnabled,
-		CleanupDeadServers:    cfg.CleanupDeadServers,
-		MinQuorum:             cfg.MinQuorum,
+		Dir:                    cfg.Dir,
+		NodeID:                 cfg.NodeID,
+		BindAddr:               cfg.BindAddr,
+		AdvertiseAddr:          cfg.AdvertiseAddr,
+		Peers:                  toPeerConfigs(cfg.Peers),
+		Replicas:               cfg.Replicas,
+		StatefulSetName:        cfg.StatefulSetName,
+		HeadlessService:        cfg.HeadlessService,
+		Namespace:              cfg.Namespace,
+		ClusterDomain:          cfg.ClusterDomain,
+		RaftPort:               cfg.RaftPort,
+		ApplyTimeout:           cfg.ApplyTimeout,
+		LeaderWaitTimeout:      cfg.LeaderWaitTimeout,
+		SnapshotThreshold:      cfg.SnapshotThreshold,
+		SnapshotInterval:       cfg.SnapshotInterval,
+		TrailingLogs:           cfg.TrailingLogs,
+		PerformanceMultiplier:  cfg.PerformanceMultiplier,
+		RaftLogCacheSize:       cfg.RaftLogCacheSize,
+		TransportMaxPool:       cfg.TransportMaxPool,
+		TLSEnabled:             cfg.TLSEnabled,
+		TLSDir:                 cfg.TLSDir,
+		PKIMode:                raftconfig.PKIMode(cfg.PKIMode),
+		TLSValidity:            cfg.TLSValidity,
+		CAValidity:             cfg.CAValidity,
+		SafetyMargin:           cfg.SafetyMargin,
+		TLSOrganization:        cfg.TLSOrganization,
+		CACertPath:             cfg.CACertPath,
+		CertPath:               cfg.CertPath,
+		KeyPath:                cfg.KeyPath,
+		CASecret:               cfg.CASecret,
+		CABootstrap:            cfg.CABootstrap,
+		ClientAuth:             cfg.ClientAuth,
+		SecretPollTimeout:      cfg.SecretPollTimeout,
+		ReloadPollInterval:     cfg.ReloadPollInterval,
+		KeyringRotationEnabled: &cfg.KeyringRotationEnabled,
+		RotationPeriod:         cfg.RotationPeriod,
+		RotationCheckInterval:  cfg.RotationCheckInterval,
+		TerminationGracePeriod: cfg.TerminationGracePeriod,
+		EncryptionKey:          cfg.EncryptionKey,
+		AutopilotEnabled:       cfg.AutopilotEnabled,
+		CleanupDeadServers:     cfg.CleanupDeadServers,
+		MinQuorum:              cfg.MinQuorum,
 	})
 
 	// Overrides not covered by FromDaggerKubernetes.
 	rcfg.AllowInsecureMultiNode = cfg.AllowInsecureMultiNode || !cfg.TLSEnabled
 	rcfg.NoSnapshotRestoreOnStart = cfg.NoSnapshotRestoreOnStart
 	rcfg.RecoveryMode = cfg.RecoveryMode
-	rcfg.TLS.KeyringRotationEnabled = cfg.KeyringRotationEnabled
-	rcfg.TLS.RotationPeriod = cfg.RotationPeriod
-	rcfg.TLS.RotationCheckInterval = cfg.RotationCheckInterval
-	rcfg.TLS.SafetyMargin = cfg.SafetyMargin
-	if cfg.ReloadPollInterval > 0 {
-		rcfg.TLS.ReloadPollInterval = cfg.ReloadPollInterval
-	}
 	// Manual PEM mode is renewed by external tooling (cert-manager); in-band
 	// keyring rotation would fight it, so disable it unless explicitly wanted.
 	if cfg.CACertPath != "" || cfg.CertPath != "" || cfg.KeyPath != "" {
@@ -257,6 +295,16 @@ func NewRaftStore(cfg *RaftStoreConfig, logger *logrus.Logger) (*RaftStore, erro
 		bootstrapProvider = buildBootstrapProvider(cfg, logger)
 	}
 	genFencer, replicaReader := buildK8sHooks(cfg)
+	desiredPeers := buildDesiredPeerResolver(cfg)
+	if desiredPeers != nil && cfg.NodeID != "" {
+		// The live desired resolver derives IDs from the StatefulSet name;
+		// the pod hostname (node ID) must match so self-in-peers validation
+		// is meaningful.
+		logger.WithFields(logrus.Fields{
+			"node_id":     cfg.NodeID,
+			"statefulset": cfg.StatefulSetName,
+		}).Debug("using live StatefulSet desired-peer membership")
+	}
 
 	metrics := cfg.Metrics
 	if metrics == nil {
@@ -269,9 +317,11 @@ func NewRaftStore(cfg *RaftStoreConfig, logger *logrus.Logger) (*RaftStore, erro
 		BootstrapProvider:      bootstrapProvider,
 		GenerationFencer:       genFencer,
 		ReplicaCountAuthorizer: replicaReader,
+		DesiredPeers:           desiredPeers,
 		Sealer:                 sealer,
 		Logger:                 raftobserv.NewLogrusAdapter(logger),
 		Metrics:                metrics,
+		OnKeyringInstalled:     cfg.OnKeyringInstalled,
 		CustomListener:         cfg.CustomListener,
 	})
 	if err != nil {
@@ -283,10 +333,13 @@ func NewRaftStore(cfg *RaftStoreConfig, logger *logrus.Logger) (*RaftStore, erro
 	}
 
 	return &RaftStore{
-		node:   node,
-		fsm:    fsm,
-		logger: logger,
-		sealer: sealer,
+		node:     node,
+		fsm:      fsm,
+		logger:   logger,
+		provider: bootstrapProvider,
+		desired:  desiredPeers,
+		dir:      cfg.Dir,
+		tlsDir:   cfg.TLSDir,
 	}, nil
 }
 
@@ -317,11 +370,32 @@ func buildBootstrapProvider(cfg *RaftStoreConfig, logger *logrus.Logger) pki.Boo
 		CABootstrap:  cfg.CABootstrap,
 		CACommonName: "dagger-kubernetes-raft-ca",
 		Organization: cfg.TLSOrganization,
-		CAValidity:   10 * 365 * 24 * time.Hour,
+		CAValidity:   cfg.CAValidity,
+		PKIMode:      raftconfig.PKIMode(cfg.PKIMode),
 		PollTimeout:  cfg.SecretPollTimeout,
 		CacheDir:     cfg.TLSDir,
 		Logger:       raftobserv.NewLogrusAdapter(logger),
 	})
+}
+
+// buildDesiredPeerResolver returns the live StatefulSet desired-peer source
+// when a clientset and StatefulSet coordinates are available. The static
+// resolver remains the fallback for non-StatefulSet/test deployments.
+func buildDesiredPeerResolver(cfg *RaftStoreConfig) discovery.DesiredPeerSource {
+	if cfg.DesiredPeers != nil {
+		return cfg.DesiredPeers
+	}
+	if cfg.Clientset == nil || cfg.StatefulSetName == "" || cfg.HeadlessService == "" || cfg.Namespace == "" || cfg.RaftPort <= 0 {
+		return nil
+	}
+	return raftk8s.NewDesiredPeerResolver(
+		cfg.Clientset,
+		cfg.Namespace,
+		cfg.StatefulSetName,
+		cfg.HeadlessService,
+		cfg.ClusterDomain,
+		cfg.RaftPort,
+	)
 }
 
 // buildK8sHooks returns the generation fencer and replica-count authorizer when
@@ -527,8 +601,178 @@ func (s *RaftStore) TransferLeadership(ctx context.Context, timeout time.Duratio
 }
 
 // LeaveCluster removes this node from the voter configuration gracefully.
+// It is an explicit administrative operation only; termination uses
+// DrainForShutdown.
 func (s *RaftStore) LeaveCluster(ctx context.Context, timeout time.Duration) error {
 	return s.node.LeaveCluster(ctx, timeout)
+}
+
+// DrainForShutdown performs lifecycle-aware shutdown. If the ordinal is still
+// desired it only transfers leadership; if it is undesired it waits for a
+// committed removal and persists a tombstone. Drain is terminal until Close.
+func (s *RaftStore) DrainForShutdown(ctx context.Context) (goraft.ShutdownMode, error) {
+	s.draining.Store(true)
+	mode, err := s.node.DrainForShutdown(ctx)
+	if err != nil {
+		s.logger.WithError(err).WithField("mode", string(mode)).Warn("raft drain for shutdown failed")
+		return mode, err
+	}
+	return mode, nil
+}
+
+// DesiredState resolves the live StatefulSet desired membership and records
+// the outcome for diagnostics. API errors are returned, never treated as zero
+// replicas.
+func (s *RaftStore) DesiredState(ctx context.Context) (replicas int, generation int64, peers []discovery.Peer, err error) {
+	if s.desired == nil {
+		return 0, 0, nil, fmt.Errorf("desired peer source unavailable")
+	}
+	peers, generation, err = s.desired.ResolveDesiredPeers(ctx)
+	s.diagMu.Lock()
+	if err != nil {
+		s.lastDesiredErr = err.Error()
+	} else {
+		s.lastDesiredErr = ""
+		s.lastDesiredRead = time.Now()
+		s.lastDesiredReplicas = len(peers)
+		s.lastDesiredGeneration = generation
+	}
+	s.diagMu.Unlock()
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return len(peers), generation, peers, nil
+}
+
+// RaftDiagnostics returns the authenticated, non-sensitive lifecycle snapshot.
+// It never includes private keys, sealed material, bootstrap tokens, or Secret
+// contents.
+func (s *RaftStore) RaftDiagnostics(ctx context.Context) (*domain.RaftDiagnostics, error) {
+	diag := &domain.RaftDiagnostics{
+		NodeID:       s.node.NodeID(),
+		AppliedIndex: s.node.AppliedIndex(),
+		CommitIndex:  s.node.CommittedIndex(),
+		Draining:     s.draining.Load() || s.node.IsRemoved(),
+		Removed:      s.node.IsRemoved(),
+		Clean:        s.node.IsCleanState(),
+		Started:      s.node.IsStarted(),
+		Voter:        s.node.IsVoter(),
+	}
+	diag.LeaderAddress, diag.LeaderID = s.node.LeaderWithID()
+
+	if cfg, err := s.node.GetConfiguration(); err == nil {
+		diag.Servers = make([]domain.RaftServerDiagnostic, 0, len(cfg.Servers))
+		for _, srv := range cfg.Servers {
+			suffrage := "nonvoter"
+			if srv.Suffrage == raft.Voter {
+				suffrage = "voter"
+			}
+			diag.Servers = append(diag.Servers, domain.RaftServerDiagnostic{
+				ID:       string(srv.ID),
+				Address:  string(srv.Address),
+				Suffrage: suffrage,
+			})
+		}
+	}
+
+	s.populateClusterIdentity(ctx, diag)
+	s.populateDesired(ctx, diag)
+	s.populateKeyring(diag)
+	diag.Tombstoned = s.tombstoneExists()
+
+	return diag, nil
+}
+
+// populateClusterIdentity reads the stable cluster ID and generation from the
+// versioned Secret (preferred) with a local-file fallback.
+func (s *RaftStore) populateClusterIdentity(ctx context.Context, diag *domain.RaftDiagnostics) {
+	if store, ok := s.provider.(keyring.Store); ok {
+		if _, identity, err := store.LoadKeyring(ctx); err == nil {
+			diag.ClusterID = identity.ClusterID
+			diag.Generation = identity.Generation
+		}
+	}
+	if diag.ClusterID == "" && s.dir != "" {
+		// #nosec G304 -- fixed cluster-id file under the configured data dir.
+		if raw, err := os.ReadFile(filepath.Join(s.dir, "cluster-id")); err == nil {
+			diag.ClusterID = string(raw)
+		}
+	}
+}
+
+// populateDesired resolves the live desired membership with a bounded context
+// and records the last successful read/error.
+func (s *RaftStore) populateDesired(ctx context.Context, diag *domain.RaftDiagnostics) {
+	if s.desired != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		peers, generation, err := s.desired.ResolveDesiredPeers(probeCtx)
+		s.diagMu.Lock()
+		if err != nil {
+			s.lastDesiredErr = err.Error()
+		} else {
+			s.lastDesiredErr = ""
+			s.lastDesiredRead = time.Now()
+			s.lastDesiredReplicas = len(peers)
+			s.lastDesiredGeneration = generation
+		}
+		s.diagMu.Unlock()
+	}
+	s.diagMu.Lock()
+	diag.DesiredReplicas = s.lastDesiredReplicas
+	diag.DesiredGeneration = s.lastDesiredGeneration
+	diag.DesiredLastError = s.lastDesiredErr
+	if !s.lastDesiredRead.IsZero() {
+		diag.DesiredLastReadAt = s.lastDesiredRead.UTC().Format(time.RFC3339)
+	}
+	s.diagMu.Unlock()
+}
+
+// populateKeyring copies the versioned keyring summary without any key
+// material.
+func (s *RaftStore) populateKeyring(diag *domain.RaftDiagnostics) {
+	km := s.node.KeyringManager()
+	if km == nil {
+		diag.RecoverySource = s.recoverySource()
+		return
+	}
+	diag.KeyringInstallError = km.InstallError()
+	diag.KeyringDigest = km.InstalledDigest()
+	kr := km.CurrentKeyring()
+	if kr != nil {
+		diag.KeyringTerm = kr.Term
+		diag.KeyringIndex = kr.AppliedIndex
+		diag.ActiveKeyID = kr.ActiveKeyID
+		diag.KeyCount = len(kr.Keys)
+		diag.RotationPhase = string(kr.Phase())
+		if presentation := kr.PresentationKey(); presentation != nil {
+			diag.PresentationKeyID = presentation.ID
+		}
+	}
+	diag.RecoverySource = s.recoverySource()
+}
+
+// recoverySource reports which durable source supplied the current keyring.
+func (s *RaftStore) recoverySource() string {
+	if s.tlsDir == "" {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(s.tlsDir, keyring.CacheFileName)); err == nil {
+		return "local-cache"
+	}
+	if s.provider != nil {
+		return "secret"
+	}
+	return ""
+}
+
+// tombstoneExists reports whether a removal tombstone is present.
+func (s *RaftStore) tombstoneExists() bool {
+	if s.dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(s.dir, "removed.json"))
+	return err == nil
 }
 
 // MinFollowerAppliedIndex returns the minimum applied index across followers.
@@ -554,43 +798,4 @@ func (s *RaftStore) TLSProvider() *rafttransport.DynamicTLSProvider {
 // KeyringManager returns the in-band TLS keyring manager.
 func (s *RaftStore) KeyringManager() *keyring.Manager {
 	return s.node.KeyringManager()
-}
-
-// ActiveCAPEM returns the settled active CA (key ID, keyring term, cert PEM,
-// unsealed key PEM) from the replicated keyring, or an error when no keyring is
-// available yet.
-func (s *RaftStore) ActiveCAPEM() (keyID string, term uint64, certPEM, keyPEM []byte, err error) {
-	km := s.node.KeyringManager()
-	if km == nil {
-		return "", 0, nil, nil, fmt.Errorf("keyring manager unavailable")
-	}
-	kr := km.CurrentKeyring()
-	if kr == nil {
-		return "", 0, nil, nil, fmt.Errorf("keyring unavailable")
-	}
-	active := kr.GetActive()
-	if active == nil {
-		return "", 0, nil, nil, fmt.Errorf("keyring has no active key")
-	}
-	keyPEM, err = s.unseal(active.KeyPEM)
-	if err != nil {
-		return "", 0, nil, nil, err
-	}
-	return active.ID, kr.Term, active.CertPEM, keyPEM, nil
-}
-
-// unseal opens a stored keyring private key, or returns it unchanged when no
-// sealer is configured.
-func (s *RaftStore) unseal(stored string) ([]byte, error) {
-	if stored == "" {
-		return nil, nil
-	}
-	if s.sealer == nil {
-		return []byte(stored), nil
-	}
-	plain, err := s.sealer.OpenString(stored)
-	if err != nil {
-		return nil, fmt.Errorf("unseal keyring private key: %w", err)
-	}
-	return []byte(plain), nil
 }
