@@ -129,41 +129,32 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 	t.Run("E2E-5 rotation and keyring convergence", func(t *testing.T) {
 		runWithTimeout(t, func(ctx context.Context) {
 			// rotationPeriod=20s / check=1s: observe at least two full
-			// three-phase rotations, then require (a) at least one observed
-			// keyring installation, (b) every pod's LAST installed
+			// three-phase rotations, then require (a) a keyring install
+			// observed on every pod, (b) every pod's LAST installed
 			// keyring term and digest to be identical (the convergence
 			// failure signature of a split keyring), and (c) no TLS
 			// verification failures in the most recent window: transient
 			// handshake blips around a phase switch are bounded in time,
 			// while a genuine verification split fails every dial
 			// continuously and can never produce a clean recent window.
+			// A pod sampled mid-window can be one rotation behind its
+			// peers on a slow runner, so one bounded re-sample after a
+			// full rotation window tolerates that asynchrony while
+			// still failing persistent divergence.
 			time.Sleep(45 * time.Second)
 			pods, err := c.SupervisorPods(ctx)
 			if err != nil {
 				t.Fatalf("list pods: %v", err)
 			}
-			installed := false
-			wantTerm, wantDigest := uint64(0), ""
-			for _, pod := range pods {
-				logs := c.PodLogs(ctx, pod)
-				if strings.Contains(logs, "tls keyring installed") {
-					installed = true
+			if why := keyringConvergence(ctx, c, pods); why != "" {
+				time.Sleep(25 * time.Second)
+				pods, err = c.SupervisorPods(ctx)
+				if err != nil {
+					t.Fatalf("list pods: %v", err)
 				}
-				term, digest, ok := lastInstall(logs)
-				if !ok {
-					continue
+				if why := keyringConvergence(ctx, c, pods); why != "" {
+					t.Fatalf("keyring did not converge (re-sampled after one rotation window): %s", why)
 				}
-				if wantTerm == 0 {
-					wantTerm, wantDigest = term, digest
-					continue
-				}
-				if term != wantTerm || digest != wantDigest {
-					t.Fatalf("keyring did not converge: %s at term %d digest %s, %s at term %d digest %s",
-						pods[0], wantTerm, wantDigest, pod, term, digest)
-				}
-			}
-			if !installed {
-				t.Fatal("no keyring installation observed during the rotation window")
 			}
 			time.Sleep(10 * time.Second)
 			for _, pod := range pods {
@@ -176,12 +167,16 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 	})
 
 	t.Run("E2E-6 SharedCA mode", func(t *testing.T) {
-		runWithTimeout(t, func(ctx context.Context) {
+		// A 2-vCPU CI runner under 20s-rotation thrash needs a larger
+		// rollout budget than the fast scenarios: the ordered rolling
+		// update restarts every pod, and each one must drain, rejoin,
+		// catch up, and install the keyring before the next starts.
+		runWithTimeoutBudget(t, 30*time.Minute, func(ctx context.Context) {
 			if err := c.Install(ctx, image, "--set", "supervisor.config.raft.tls.pkiMode=shared-ca"); err != nil {
 				t.Fatalf("upgrade to shared-ca: %v", err)
 			}
 			if _, err := c.Run(ctx, "kubectl", "rollout", "status", "statefulset/e2e-dagger-kubernetes",
-				"-n", c.Namespace, "--timeout=10m"); err != nil {
+				"-n", c.Namespace, "--timeout=15m"); err != nil {
 				t.Fatalf("rollout status: %v", err)
 			}
 			if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {
@@ -251,9 +246,36 @@ func lastInstall(logs string) (term uint64, digest string, ok bool) {
 	return parsed.Term, parsed.Digest, true
 }
 
+// keyringConvergence verifies every pod installed the same (current)
+// keyring: identical term and digest of each pod's last installed line. It
+// returns a human-readable reason when the cluster has not converged.
+func keyringConvergence(ctx context.Context, c *rafthelpers.Cluster, pods []string) string {
+	wantTerm, wantDigest := uint64(0), ""
+	for _, pod := range pods {
+		term, digest, ok := lastInstall(c.PodLogs(ctx, pod))
+		if !ok {
+			return fmt.Sprintf("%s has no installed keyring log line", pod)
+		}
+		if wantTerm == 0 {
+			wantTerm, wantDigest = term, digest
+			continue
+		}
+		if term != wantTerm || digest != wantDigest {
+			return fmt.Sprintf("%s at term %d digest %s, %s at term %d digest %s",
+				pods[0], wantTerm, wantDigest, pod, term, digest)
+		}
+	}
+	return ""
+}
+
 func runWithTimeout(t *testing.T, fn func(context.Context)) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), scenarioTimeout)
+	runWithTimeoutBudget(t, scenarioTimeout, fn)
+}
+
+func runWithTimeoutBudget(t *testing.T, budget time.Duration, fn func(context.Context)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	fn(ctx)
 }
