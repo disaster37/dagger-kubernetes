@@ -214,8 +214,14 @@ supervisor:
       tls:
         enabled: true
         clientAuth: true
+## @param supervisor.config.raft.tls.pkiMode Transport PKI model: `self-signed` (new-install default; Vault-style keyring verification) or `shared-ca` (legacy goca CA with per-pod FQDN leaves). Existing installations upgrading from v1.0.0 must keep `shared-ca` for the first rollout.
+        pkiMode: "self-signed"
 ## @param supervisor.config.raft.tls.rotationPeriod How often to rotate TLS certificates. Default: 24h.
         rotationPeriod: "24h"
+## @param supervisor.config.raft.tls.rotationCheckInterval How often the leader checks whether a rotation is due. Default: 30s.
+        rotationCheckInterval: "30s"
+## @param supervisor.config.raft.tls.keyringRotationEnabled Enable in-band phased CA/leaf auto-renewal. Default: true. Manual PEM mode disables it.
+        keyringRotationEnabled: true
 ## @param supervisor.config.raft.tls.caValidity CA certificate validity period. Default: 262800h (30 years).
         caValidity: "262800h"
 ## @param supervisor.config.raft.performanceMultiplier Scales election/heartbeat/lease timeouts. Higher values reduce false-positive leader elections at the cost of slower failure detection. Default: 5.0.

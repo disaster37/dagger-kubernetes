@@ -153,7 +153,6 @@ spec:
                   - -c
                   - |
                     kill -TERM 1
-                    sleep 2
           volumeMounts:
             - name: config
               mountPath: /etc/dagger-kubernetes/config.app.yaml
