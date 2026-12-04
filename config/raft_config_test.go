@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,7 @@ import (
 func writeRaftConfig(t *testing.T, body string) (string, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.app.yaml")
-	content := "raft:\n  tls:\n" + body
+	content := fmt.Sprintf("raft:\n  tls:\n%s", body)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -105,7 +106,7 @@ func TestRaftTLSExplicitValues(t *testing.T) {
 }
 
 func TestRaftTLSRejectsInvalidPKIMode(t *testing.T) {
-	_, err := writeRaftConfig(t, `    pki_mode: "bogus-mode"`+"\n")
+	_, err := writeRaftConfig(t, "    pki_mode: \"bogus-mode\"\n")
 	if err == nil {
 		t.Fatal("invalid pki_mode must fail startup")
 	}

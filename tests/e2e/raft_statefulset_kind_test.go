@@ -74,7 +74,7 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 			if _, err := c.Run(ctx, "kubectl", "delete", "pod", pod, "-n", c.Namespace, "--wait=true"); err != nil {
 				t.Fatalf("delete pod: %v", err)
 			}
-			if _, err := c.Run(ctx, "kubectl", "delete", "pvc", "db-"+pod, "-n", c.Namespace, "--ignore-not-found"); err != nil {
+			if _, err := c.Run(ctx, "kubectl", "delete", "pvc", fmt.Sprintf("db-%s", pod), "-n", c.Namespace, "--ignore-not-found"); err != nil {
 				t.Fatalf("delete pvc: %v", err)
 			}
 			if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {

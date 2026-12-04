@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -58,7 +59,7 @@ func NewCluster(t *testing.T, name string) *Cluster {
 	dir := t.TempDir()
 	return &Cluster{
 		Name:       name,
-		Kubeconfig: dir + "/kubeconfig",
+		Kubeconfig: filepath.Join(dir, "kubeconfig"),
 		ChartDir:   "../../deploy/helm/dagger-kubernetes",
 		Release:    "e2e",
 		Namespace:  "e2e",
@@ -68,7 +69,7 @@ func NewCluster(t *testing.T, name string) *Cluster {
 // Run executes a command with the cluster kubeconfig and returns stdout.
 func (c *Cluster) Run(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = append(os.Environ(), "KUBECONFIG="+c.Kubeconfig)
+	cmd.Env = append(os.Environ(), fmt.Sprintf("KUBECONFIG=%s", c.Kubeconfig))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -121,9 +122,9 @@ func (c *Cluster) Install(ctx context.Context, image string, extra ...string) er
 	}
 	if image != "" {
 		parts := strings.SplitN(image, ":", 2)
-		args = append(args, "--set", "supervisor.image.repository="+parts[0])
+		args = append(args, "--set", fmt.Sprintf("supervisor.image.repository=%s", parts[0]))
 		if len(parts) == 2 {
-			args = append(args, "--set", "supervisor.image.tag="+parts[1])
+			args = append(args, "--set", fmt.Sprintf("supervisor.image.tag=%s", parts[1]))
 		}
 	}
 	args = append(args, extra...)
@@ -156,7 +157,7 @@ func (c *Cluster) WaitReady(ctx context.Context, n int, timeout time.Duration) e
 
 // Scale sets the live StatefulSet replica count (never a Helm values change).
 func (c *Cluster) Scale(ctx context.Context, n int) error {
-	_, err := c.Run(ctx, "kubectl", "scale", "statefulset", c.Release+"-dagger-kubernetes",
+	_, err := c.Run(ctx, "kubectl", "scale", "statefulset", fmt.Sprintf("%s-dagger-kubernetes", c.Release),
 		"-n", c.Namespace, fmt.Sprintf("--replicas=%d", n))
 	return err
 }

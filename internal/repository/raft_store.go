@@ -652,7 +652,7 @@ func (s *RaftStore) RaftDiagnostics(ctx context.Context) (*domain.RaftDiagnostic
 		NodeID:       s.node.NodeID(),
 		AppliedIndex: s.node.AppliedIndex(),
 		CommitIndex:  s.node.CommittedIndex(),
-		Draining:     s.draining.Load() || s.node.IsRemoved(),
+		Draining:     s.draining.Load(),
 		Removed:      s.node.IsRemoved(),
 		Clean:        s.node.IsCleanState(),
 		Started:      s.node.IsStarted(),
