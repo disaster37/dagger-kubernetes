@@ -529,6 +529,7 @@ grafana:
 | `supervisor.image.tag` | Image tag (defaults to `Chart.appVersion`) | `""` |
 | `supervisor.replicaCount` | Supervisor pods = Raft voters (single source of truth) | `3` |
 | `supervisor.persistence.enabled` | Enable per-pod PVC for the Raft data directory (StatefulSet volumeClaimTemplate) | `true` |
+| `supervisor.persistence.labels` | Extra labels on the Raft PVC template (new PVCs only; existing PVCs need `kubectl label pvc`) | `{}` |
 | `supervisor.resources` | Supervisor container resources | see `values.yaml` |
 | `supervisor.serviceAccount.annotations` | ServiceAccount annotations | `{}` |
 | `supervisor.serviceAccount.clusterScope` | Use ClusterRole instead of namespaced Role | `false` |
@@ -817,6 +818,7 @@ subchart values.
 | `supervisor.persistence.enabled` | bool | `true` | Enable a per-pod PVC for the Raft data directory (StatefulSet volumeClaimTemplate). disabled = emptyDir (dev only). |
 | `supervisor.persistence.storageClass` | string | `""` | StorageClass for the supervisor PVC (empty = cluster default). |
 | `supervisor.persistence.size` | string | `2Gi` | PVC size for each supervisor pod's Raft data directory. |
+| `supervisor.persistence.labels` | object | `{}` | Extra labels added to the per-pod `db` volumeClaimTemplate, and therefore to every Raft PVC created from it (the chart selector labels are reserved; a collision fails the render). Keys may contain dots (e.g. `recurring-job-group.longhorn.io/nobackup`) and are preserved verbatim. Existing PVCs are NOT relabeled: apply the same labels out-of-band with `kubectl label pvc`. |
 | `supervisor.podAnnotations` | object | `{}` | Annotations added to the supervisor pod. |
 | `supervisor.podSecurityContext.runAsNonRoot` | bool | `true` | Run supervisor container as non-root. |
 | `supervisor.podSecurityContext.runAsUser` | int | `10001` | User ID for the supervisor container. |

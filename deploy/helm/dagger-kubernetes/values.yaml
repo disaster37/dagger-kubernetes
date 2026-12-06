@@ -72,10 +72,12 @@ supervisor:
 ## @param supervisor.persistence.enabled Enable a per-pod PVC for the Raft data directory (StatefulSet volumeClaimTemplate). disabled = emptyDir (dev only).
 ## @param supervisor.persistence.storageClass StorageClass for the supervisor PVC (empty = cluster default).
 ## @param supervisor.persistence.size PVC size for each supervisor pod's Raft data directory.
+## @param supervisor.persistence.labels [object] Extra labels added to the per-pod `db` volumeClaimTemplate, and therefore to every Raft PVC created from it (the chart selector labels are reserved; a collision fails the render). Keys may contain dots (e.g. `recurring-job-group.longhorn.io/nobackup`) and are preserved verbatim. Existing PVCs are NOT relabeled when this map changes: apply the same labels out-of-band with `kubectl label pvc`.
   persistence:
     enabled: true
     storageClass: ""
     size: 2Gi
+    labels: {}
 ## @param supervisor.podAnnotations [object] Annotations added to the supervisor pod.
   podAnnotations: {}
 ## @param supervisor.podSecurityContext.runAsNonRoot Run supervisor container as non-root.
@@ -323,7 +325,7 @@ supervisor:
 ## @param supervisor.config.fleet.engineImageRegistry Engine container image registry.
 ## @param supervisor.config.fleet.engineStorageClass StorageClass for engine PVCs (empty = cluster default).
 ## @param supervisor.config.fleet.engineStorageSize PVC size for each engine.
-## @param supervisor.config.fleet.enginePvcLabels [object] Extra labels added to engine PVCs (merged with managed labels app/version, which take precedence). Keys may contain dots (e.g. `recurring-job-group.longhorn.io/nobackup`) and are preserved verbatim.
+## @param supervisor.config.fleet.enginePvcLabels [object] Extra labels added to engine PVCs (merged with managed labels app/version, which take precedence). Keys may contain dots (e.g. `recurring-job-group.longhorn.io/nobackup`) and are preserved verbatim. Same mechanism as `supervisor.persistence.labels` for the Raft PVCs; existing engine PVCs must be labeled out-of-band with `kubectl label pvc`.
 ## @param supervisor.config.fleet.engineCPURequest Engine CPU request.
 ## @param supervisor.config.fleet.engineCPULimit Engine CPU limit.
 ## @param supervisor.config.fleet.engineMemoryRequest Engine memory request.

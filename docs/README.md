@@ -3394,6 +3394,19 @@ What the platform does **not** do (by design): set `disableDaggerInDagger`
   Ready. While the Raft state is not clean, the status API and the UI
   Services view report the supervisor as `down` ("raft consensus not clean"),
   never green.
+- **Labels on the Raft PVCs (Longhorn recurring jobs):** the chart exposes
+  `supervisor.persistence.labels` to attach arbitrary labels to the `db`
+  `volumeClaimTemplate`, so every newly created Raft PVC inherits them. On
+  Longhorn, a recurring job needs **both**
+  `recurring-job.longhorn.io/source: enabled` (marks the volume as a recurring
+  job target) and `recurring-job-group.longhorn.io/nobackup: enabled` (selects
+  the job group) on the PVC. Set them in your values file, e.g.
+  `supervisor.persistence.labels: {recurring-job.longhorn.io/source: enabled,
+  recurring-job-group.longhorn.io/nobackup: enabled}`. StatefulSet template
+  changes do **not** retroactively label existing PVCs: after enabling the
+  map, label the already-bound PVCs out-of-band (by name, or with
+  `kubectl label pvc -l app.kubernetes.io/name=dagger-kubernetes,app.kubernetes.io/instance=<release>`);
+  engine PVCs use the equivalent `supervisor.config.fleet.enginePvcLabels`.
 - **Backups:** the cache store and telemetry backends use persistent
   volumes. Back up the following PVCs:
   - MinIO PV (S3 cache, image cache, CLI cache)

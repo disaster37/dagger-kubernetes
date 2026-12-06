@@ -257,6 +257,52 @@ func TestRenderedPersistenceDisabledIsDevOnly(t *testing.T) {
 // (raft.termination_grace_period), so the drain bound and the SIGKILL deadline
 // can never diverge (companion plan Task 5: kubelet and application grace
 // durations agree).
+// TestRenderedPersistenceLabels proves supervisor.persistence.labels is merged
+// into the db volumeClaimTemplate (and therefore every new Raft PVC) alongside
+// the chart selector labels, and stays absent from the default render. Keys
+// with dots (Longhorn recurring-job labels) must survive verbatim.
+func TestRenderedPersistenceLabels(t *testing.T) {
+	t.Parallel()
+
+	const labelsJSON = `{"recurring-job-group.longhorn.io/nobackup":"enabled","recurring-job.longhorn.io/source":"enabled"}`
+	docs := render(t, "--set-json", "supervisor.persistence.labels="+labelsJSON)
+	sts := findSupervisorStatefulSet(t, docs)
+	spec, _ := sts["spec"].(map[string]any)
+	pvcs, _ := spec["volumeClaimTemplates"].([]any)
+	if len(pvcs) == 0 {
+		t.Fatal("persistence must render per-pod volumeClaimTemplates")
+	}
+	pvc, _ := pvcs[0].(map[string]any)
+	labels, _ := nested(pvc, "metadata", "labels").(map[string]any)
+
+	want := map[string]string{
+		"app.kubernetes.io/name":                   "dagger-kubernetes",
+		"app.kubernetes.io/instance":               "test-release",
+		"recurring-job-group.longhorn.io/nobackup": "enabled",
+		"recurring-job.longhorn.io/source":         "enabled",
+	}
+	for key, value := range want {
+		if got, _ := labels[key].(string); got != value {
+			t.Fatalf("volumeClaimTemplates[0].metadata.labels[%q] = %#v, want %q (labels: %#v)", key, labels[key], value, labels)
+		}
+	}
+
+	defaultDocs := render(t)
+	defaultSTS := findSupervisorStatefulSet(t, defaultDocs)
+	defaultSpec, _ := defaultSTS["spec"].(map[string]any)
+	defaultPVCs, _ := defaultSpec["volumeClaimTemplates"].([]any)
+	if len(defaultPVCs) == 0 {
+		t.Fatal("persistence must render per-pod volumeClaimTemplates")
+	}
+	defaultPVC, _ := defaultPVCs[0].(map[string]any)
+	defaultLabels, _ := nested(defaultPVC, "metadata", "labels").(map[string]any)
+	for _, key := range []string{"recurring-job-group.longhorn.io/nobackup", "recurring-job.longhorn.io/source"} {
+		if _, ok := defaultLabels[key]; ok {
+			t.Fatalf("default render must not carry %q, got %#v", key, defaultLabels)
+		}
+	}
+}
+
 func TestRenderedGraceKubeletAndAppAgree(t *testing.T) {
 	docs := render(t, "--set", "supervisor.config.raft.terminationGracePeriodSeconds=45")
 
