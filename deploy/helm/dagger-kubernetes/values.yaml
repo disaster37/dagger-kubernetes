@@ -72,7 +72,7 @@ supervisor:
 ## @param supervisor.persistence.enabled Enable a per-pod PVC for the Raft data directory (StatefulSet volumeClaimTemplate). disabled = emptyDir (dev only).
 ## @param supervisor.persistence.storageClass StorageClass for the supervisor PVC (empty = cluster default).
 ## @param supervisor.persistence.size PVC size for each supervisor pod's Raft data directory.
-## @param supervisor.persistence.labels [object] Extra labels added to the per-pod `db` volumeClaimTemplate, and therefore to every Raft PVC created from it (the chart selector labels are reserved; a collision fails the render). Keys may contain dots (e.g. `recurring-job-group.longhorn.io/nobackup`) and are preserved verbatim. Existing PVCs are NOT relabeled when this map changes: apply the same labels out-of-band with `kubectl label pvc`.
+## @param supervisor.persistence.labels [object] Extra labels added to the per-pod `db` volumeClaimTemplate, and therefore to every Raft PVC created from it (the chart selector labels are reserved; a collision fails the render). Keys may contain dots (e.g. `recurring-job-group.longhorn.io/nobackup`) and are preserved verbatim. This is an install-time setting: changing it on an existing release rewrites `volumeClaimTemplates`, which Kubernetes forbids patching on a live StatefulSet (the upgrade is rejected with `updates to statefulset spec for fields other than 'replicas','ordinals','template',... are forbidden`). Existing PVCs are NOT relabeled when this map changes either: apply the same labels out-of-band with `kubectl label pvc`. Enabling it later requires recreating the StatefulSet (`kubectl delete sts <name> --cascade=orphan`, then `helm upgrade`) or a fresh install.
   persistence:
     enabled: true
     storageClass: ""

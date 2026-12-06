@@ -3402,11 +3402,18 @@ What the platform does **not** do (by design): set `disableDaggerInDagger`
   job target) and `recurring-job-group.longhorn.io/nobackup: enabled` (selects
   the job group) on the PVC. Set them in your values file, e.g.
   `supervisor.persistence.labels: {recurring-job.longhorn.io/source: enabled,
-  recurring-job-group.longhorn.io/nobackup: enabled}`. StatefulSet template
-  changes do **not** retroactively label existing PVCs: after enabling the
-  map, label the already-bound PVCs out-of-band (by name, or with
+  recurring-job-group.longhorn.io/nobackup: enabled}`. This is an
+  **install-time setting**: the labels live in `volumeClaimTemplates`, which
+  Kubernetes treats as immutable, so enabling or changing the map on an
+  **existing** release is rejected by the API server
+  (`updates to statefulset spec for fields other than 'replicas', ... are
+  forbidden`) and the `helm upgrade` fails. For a live release, label the
+  already-bound PVCs out-of-band instead (by name, or with
   `kubectl label pvc -l app.kubernetes.io/name=dagger-kubernetes,app.kubernetes.io/instance=<release>`);
-  engine PVCs use the equivalent `supervisor.config.fleet.enginePvcLabels`.
+  to apply the template labels going forward, recreate the StatefulSet
+  (`kubectl delete sts <name> --cascade=orphan`, then `helm upgrade`) or do a
+  fresh install. Engine PVCs use the equivalent
+  `supervisor.config.fleet.enginePvcLabels`.
 - **Backups:** the cache store and telemetry backends use persistent
   volumes. Back up the following PVCs:
   - MinIO PV (S3 cache, image cache, CLI cache)
