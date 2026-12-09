@@ -2823,7 +2823,10 @@ Features:
   in the details table; while a pipeline or step is `running`, the displayed
   duration ticks live every 250ms (Details) / 1s (list) from the
   server-provided `start_time`/`started_at` absolute timestamp, and freezes at
-  the final server `duration_ms` once the run finishes. The
+  the final server `duration_ms` once the run finishes. A step that is still
+  marked `running` in a finished pipeline is frozen at its subtree wall-clock
+  duration instead of ticking: the Dagger CLI does not export a finish record for
+  steps that were in flight when it exited. The
   `/api/v1/traces/:id` response returns `duration_ms` in milliseconds (matching
   the list endpoint), with the raw value available as `duration_ns`
 - **Log viewer** — log lines correlated by span ID (the collector promotes
@@ -2870,7 +2873,7 @@ Features:
 |---|---|
 | `GET /api/v1/traces` | Scoped pipeline list. Optional filters: `group_id` (admin, repeatable, `unassigned` keyword), `ci_repo` (case-insensitive substring on `ci_repo`/`project_name`), `user` (case-insensitive substring on `username`), `limit`. |
 | `GET /api/v1/traces/live` | SSE re-fetch signal stream for the pipeline list (`{"type":"pipelines_update"}`; header or `?token=` auth, no payload data). |
-| `GET /api/v1/traces/:id` | Reconstructed span tree + status/duration/owner. |
+| `GET /api/v1/traces/:id` | Reconstructed span tree + status/duration/owner. A finished trace (success / failed) reports no `running` span: spans whose Dagger CLI finish record never arrived are closed with the trace status and their duration is backfilled from the trace window. |
 | `GET /api/v1/traces/:id/logs` | Per-span logs (Loki). |
 | `GET /api/v1/traces/:id/search` | Subtree-scoped, text-filtered, paginated log search (`span_id`, `q`, `mode=contains\|regex`, `limit`, `cursor`). The first page also returns per-span matching `counts`. |
 | `GET /api/v1/traces/:id/live` | SSE re-fetch signal stream. |

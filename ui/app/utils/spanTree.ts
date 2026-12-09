@@ -286,10 +286,28 @@ export function subtreeDuration(node: SpanNode): number {
   return Math.round(maxEnd - minStart)
 }
 
+// isTerminalTraceStatus reports whether a trace status means the run finished.
+// Mirrors internal/service isTerminalStatus (success|failed): a terminal trace
+// has no span left in flight, whatever an individual span record claims.
+export function isTerminalTraceStatus(status: string | null | undefined): status is 'success' | 'failed' {
+  return status === 'success' || status === 'failed'
+}
+
+// displayStatus is the status to render for a span. A span still marked
+// "running" in a terminal trace shows the trace status, because the Dagger CLI
+// never exported its finish record (see liveSpanDuration).
+export function displayStatus(node: SpanNode, traceStatus?: string): string {
+  if (node.status === 'running' && isTerminalTraceStatus(traceStatus)) return traceStatus
+  return node.status
+}
+
 // liveSpanDuration ticks upward for a running span (now − start_time) and
-// freezes at the stored subtree wall-clock once finished. Returns ms.
-export function liveSpanDuration(node: SpanNode, now: number): number {
-  if (node.status !== 'running') return subtreeDuration(node)
+// freezes at the stored subtree wall-clock once finished. A span still marked
+// "running" in a terminal trace is frozen too: its finish record never arrived,
+// so there is nothing to animate. traceStatus is optional; omitting it keeps the
+// live behaviour for callers that have no trace at hand. Returns ms.
+export function liveSpanDuration(node: SpanNode, now: number, traceStatus?: string): number {
+  if (node.status !== 'running' || isTerminalTraceStatus(traceStatus)) return subtreeDuration(node)
   const start = spanStartMs(node)
   if (!start) return node.duration_ms || 0
   return Math.max(0, now - start)

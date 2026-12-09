@@ -66,5 +66,8 @@ out/
 /ci
 .opencode
 
+# Local agent scratch state (internal plans/notes; never published)
+.agents/
+
 # Playwright MCP session captures (local test artifacts)
 .playwright-mcp/

@@ -123,11 +123,12 @@ func (s *Server) handleTracesDetail(ctx context.Context, c *app.RequestContext) 
 		trace.URL = u
 	}
 
-	// Enforce the root-span invariant: a terminal trace status is mirrored onto
-	// its root span (never a stale "running"), with the root duration backfilled
-	// from the trace duration; a terminal root span is never downgraded by a
-	// stale trace_meta "running".
-	promoteRootSpanStatus(trace)
+	// Enforce the terminal-status invariant: a finished trace reports no
+	// "running" span. The root span is promoted to the trace status (never a
+	// stale "running") and every descendant that never received a Dagger CLI
+	// finish record is closed the same way, with its duration backfilled from the
+	// trace window.
+	service.FinalizeSpanStatuses(trace)
 
 	// Derive the per-span exec view-model (command/args/env/exit/kind) from the
 	// flattened span attributes + events. Additive: non-exec spans stay nil.
@@ -138,32 +139,6 @@ func (s *Server) handleTracesDetail(ctx context.Context, c *app.RequestContext) 
 	trace.Tests = service.DeriveTests(trace.RootSpan)
 
 	writeJSON(c, trace)
-}
-
-// promoteRootSpanStatus keeps trace.Status and trace.RootSpan.Status consistent
-// for a finished trace: a terminal trace status is promoted onto a running/empty
-// root span (and a zero root duration is backfilled from the trace duration so
-// the UI freezes liveSpanDuration at the final value), while a terminal root
-// span is never downgraded by a stale trace_meta "running".
-func promoteRootSpanStatus(trace *domain.TraceInfo) {
-	if trace == nil || trace.RootSpan == nil {
-		return
-	}
-	root := trace.RootSpan
-	rootTerminal := root.Status == "success" || root.Status == "failed"
-	if rootTerminal && (trace.Status == "running" || trace.Status == "") {
-		trace.Status = root.Status
-	}
-	if trace.Status != "success" && trace.Status != "failed" {
-		return
-	}
-	if root.Status == "running" || root.Status == "" {
-		root.Status = trace.Status
-	}
-	if root.DurationMS == 0 && trace.DurationMS > 0 {
-		root.DurationMS = trace.DurationMS
-		root.Duration = time.Duration(trace.DurationMS) * time.Millisecond
-	}
 }
 
 // handleTracesLogs returns a trace's logs (Loki). Gated by authorizeTrace.

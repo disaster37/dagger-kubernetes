@@ -411,4 +411,7 @@ func TestTerminalTraceIgnoresLateNestedSpan(t *testing.T) {
 	if len(body.RootSpan.Children) != 1 || body.RootSpan.Children[0].Name != "nested-run" {
 		t.Fatalf("late nested span lost: %+v", body.RootSpan.Children)
 	}
+	if body.RootSpan.Children[0].Status != "failed" {
+		t.Fatalf("nested span status = %q, want failed", body.RootSpan.Children[0].Status)
+	}
 }

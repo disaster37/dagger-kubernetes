@@ -39,13 +39,13 @@
         <UCollapsible v-model:open="svc.expanded">
           <div class="service-row">
             <UIcon :name="svc.expanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" class="text-muted" />
-            <span :class="['dot', svc.running ? 'dot-running' : `dot-${svc.span.status}`]"></span>
+            <span :class="['dot', `dot-${displayStatus(svc.span, trace.status)}`]"></span>
             <span class="service-name">{{ svc.span.name }}</span>
             <UBadge v-if="svc.running" color="info" variant="soft">running</UBadge>
             <span v-if="svc.port != null" class="service-port">:{{ svc.port }}</span>
             <span v-if="svc.url" class="service-url">{{ svc.url }}</span>
             <span v-else-if="!svc.running && svc.port == null" class="service-noport">no port</span>
-            <span class="service-duration">{{ formatDuration(liveSpanDuration(svc.span, now)) }}</span>
+            <span class="service-duration">{{ formatDuration(liveSpanDuration(svc.span, now, trace.status)) }}</span>
           </div>
           <template #content>
             <div class="service-detail">
@@ -54,7 +54,7 @@
                 <span v-if="svc.port != null"><strong>Port:</strong> {{ svc.port }}</span>
                 <span v-if="svc.protocol"><strong>Protocol:</strong> {{ svc.protocol }}</span>
                 <span v-if="svc.description"><strong>Tunnel:</strong> {{ svc.description }}</span>
-                <span><strong>Status:</strong> {{ svc.running ? 'running' : svc.span.status }}</span>
+                <span><strong>Status:</strong> {{ displayStatus(svc.span, trace.status) }}</span>
                 <span><strong>Span:</strong> <code>{{ svc.span.span_id }}</code></span>
               </div>
               <div v-follow-logs class="logs">
@@ -108,7 +108,7 @@
 <script setup lang="ts">
 import { fetchTrace, fetchTraceLogs, fetchTraceMetrics, connectLiveTrace } from '~/api/client'
 import type { ServiceInfo, SpanNode, TraceDetail, TraceLogEntry, TraceMetrics } from '~/api/types'
-import { formatDuration, isInternalSpan, isTransparentSpan, liveSpanDuration, logText, spanStartMs } from '~/utils/spanTree'
+import { displayStatus, formatDuration, isInternalSpan, isTransparentSpan, isTerminalTraceStatus, liveSpanDuration, logText, spanStartMs } from '~/utils/spanTree'
 
 const route = useRoute()
 const traceId = route.params.id as string
@@ -461,7 +461,7 @@ function computeServices(root: SpanNode | null, logsBySpan: Map<string, TraceLog
       const meta = extractServiceMeta(svcLogs)
       rows.push({
         span: n,
-        running: n.status === 'running',
+        running: n.status === 'running' && !isTerminalTraceStatus(trace.value.status),
         ...meta,
         logs: svcLogs,
         expanded: false,
