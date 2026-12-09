@@ -42,3 +42,56 @@ jobs:
           name: coverage
           path: out/coverage.out
           if-no-files-found: ignore
+
+  raft-e2e:
+    # REQUIRED merge gate (completion plan §2/Task 7): the real-Kubernetes
+    # lifecycle matrix runs on every PR. The kind/kubectl/Helm versions below
+    # are pinned; the job builds and loads the real supervisor image, installs
+    # the real chart, and runs the E2E-1..E2E-6 matrix from tests/e2e.
+    # E2E-7 (v1.0.0 upgrade fixture) skips with an explicit reason until
+    # E2E_PREVIOUS_CHART_DIR points at the tagged previous chart — that is a
+    # recorded release-approval precondition, not a silent pass.
+    name: Raft StatefulSet E2E (kind)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      KIND_VERSION: v0.26.0
+      KUBECTL_VERSION: v1.31.0
+      HELM_VERSION: v3.16.2
+      KIND_E2E: "1"
+      E2E_SUPERVISOR_IMAGE: dagger-kubernetes-e2e:ci
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install kind
+        run: |
+          curl -fsSLo /tmp/kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+      - name: Install kubectl
+        run: |
+          curl -fsSLo /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+      - name: Install Helm
+        run: |
+          curl -fsSLo /tmp/helm.tar.gz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          tar -xzf /tmp/helm.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+      - name: Build supervisor image
+        run: docker build -t "${E2E_SUPERVISOR_IMAGE}" .
+      - name: Run kind E2E matrix
+        run: go test -tags e2e ./tests/e2e/... -count=1 -v -timeout 90m
+      - name: Export pod logs on failure
+        if: failure()
+        run: |
+          kind export logs /tmp/kind-logs --name raft-e2e || true
+          kubectl get pods -A || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: kind-logs
+          path: /tmp/kind-logs
+          if-no-files-found: ignore

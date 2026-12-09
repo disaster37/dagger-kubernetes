@@ -31,6 +31,21 @@ type Metrics struct {
 	OrgQuotaHardRejectedTotal     *prometheus.CounterVec
 	WebhookSignatureInvalid       *prometheus.CounterVec
 	GitHubTokenRefreshTotal       *prometheus.CounterVec
+
+	// Raft lifecycle health (Task 6): leader/readiness, desired/current
+	// voter mismatch, drain timeouts, keyring/Secret publication failures,
+	// repeated bootstrap attempts, and cluster-ID changes.
+	RaftLeaderPresent                  prometheus.Gauge
+	RaftNoLeaderSeconds                prometheus.Gauge
+	RaftReadiness                      prometheus.Gauge
+	RaftDesiredCurrentMismatch         prometheus.Gauge
+	RaftDrainTimeoutsTotal             prometheus.Counter
+	RaftKeyringInstallFailuresTotal    prometheus.Counter
+	RaftSecretPublicationFailuresTotal prometheus.Counter
+	RaftBootstrapAttemptsTotal         prometheus.Counter
+	RaftCleanRejoinsTotal              prometheus.Counter
+	RaftClusterIDChangesTotal          prometheus.Counter
+	RaftRotationGateBlockers           prometheus.Gauge
 }
 
 // DeleteOrgSeries removes every Prometheus series labelled with org (and the
@@ -165,6 +180,51 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "dagger_kubernetes_github_token_refresh_total",
 			Help: "Total GitHub OAuth token refresh attempts by scope and result",
 		}, []string{"scope", "result"}),
+
+		RaftLeaderPresent: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "dagger_kubernetes_raft_leader_present",
+			Help: "1 when this Raft node knows a leader, 0 otherwise",
+		}),
+		RaftNoLeaderSeconds: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "dagger_kubernetes_raft_no_leader_seconds",
+			Help: "Seconds since this node last knew a Raft leader (0 when a leader is present)",
+		}),
+		RaftReadiness: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "dagger_kubernetes_raft_ready",
+			Help: "1 when the Raft node reports a clean, membership-aware ready state",
+		}),
+		RaftDesiredCurrentMismatch: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "dagger_kubernetes_raft_desired_current_voter_mismatch",
+			Help: "1 when the live desired replica count differs from the committed voter count",
+		}),
+		RaftDrainTimeoutsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_drain_timeouts_total",
+			Help: "Total graceful drain operations that timed out or failed",
+		}),
+		RaftKeyringInstallFailuresTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_keyring_install_failures_total",
+			Help: "Total Raft keyring installation failures observed by this node",
+		}),
+		RaftSecretPublicationFailuresTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_secret_publication_failures_total",
+			Help: "Total failed Raft Secret/keyring publication-or-install operations observed by this node",
+		}),
+		RaftBootstrapAttemptsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_bootstrap_attempts_total",
+			Help: "Total observed attempts to bootstrap a fresh Raft cluster",
+		}),
+		RaftCleanRejoinsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_clean_rejoins_total",
+			Help: "Total automatic clean rejoins from a removal tombstone",
+		}),
+		RaftClusterIDChangesTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_cluster_id_changes_total",
+			Help: "Total observed changes of the stable Raft cluster ID (critical)",
+		}),
+		RaftRotationGateBlockers: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "dagger_kubernetes_raft_rotation_gate_blockers",
+			Help: "Number of servers currently blocking a keyring rotation gate",
+		}),
 	}
 
 	if reg != nil {
@@ -192,6 +252,17 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.OrgQuotaLimit,
 			m.OrgQuotaSoftExceededTotal,
 			m.OrgQuotaHardRejectedTotal,
+			m.RaftLeaderPresent,
+			m.RaftNoLeaderSeconds,
+			m.RaftReadiness,
+			m.RaftDesiredCurrentMismatch,
+			m.RaftDrainTimeoutsTotal,
+			m.RaftKeyringInstallFailuresTotal,
+			m.RaftSecretPublicationFailuresTotal,
+			m.RaftBootstrapAttemptsTotal,
+			m.RaftCleanRejoinsTotal,
+			m.RaftClusterIDChangesTotal,
+			m.RaftRotationGateBlockers,
 		)
 	}
 

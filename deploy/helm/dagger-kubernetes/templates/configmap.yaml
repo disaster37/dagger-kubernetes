@@ -114,12 +114,20 @@ data:
       snapshot_threshold: 1000
       snapshot_interval: "10m"
       trailing_logs: 256
+      performance_multiplier: {{ .Values.supervisor.config.raft.performanceMultiplier }}
+      raft_log_cache_size: {{ .Values.supervisor.config.raft.raftLogCacheSize }}
+      termination_grace_period: {{ printf "%ds" (.Values.supervisor.config.raft.terminationGracePeriodSeconds | int) | quote }}
       no_snapshot_restore_on_start: {{ .Values.supervisor.config.raft.noSnapshotRestoreOnStart }}
       transport_max_pool: {{ .Values.supervisor.config.raft.transportMaxPool }}
       tls:
         enabled: {{ .Values.supervisor.config.raft.tls.enabled }}
         dir: ""
+        pki_mode: {{ .Values.supervisor.config.raft.tls.pkiMode | quote }}
         validity: "8760h"
+        ca_validity: {{ .Values.supervisor.config.raft.tls.caValidity | quote }}
+        rotation_period: {{ .Values.supervisor.config.raft.tls.rotationPeriod | quote }}
+        rotation_check_interval: {{ .Values.supervisor.config.raft.tls.rotationCheckInterval | quote }}
+        keyring_rotation_enabled: {{ .Values.supervisor.config.raft.tls.keyringRotationEnabled }}
         organization: "dagger-kubernetes-raft"
         ca_cert: ""
         cert: ""

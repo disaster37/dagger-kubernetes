@@ -26,7 +26,8 @@ type StatusService struct {
 	fleetManager *Manager // may be nil
 	logger       *logrus.Logger
 
-	raftCleanState domain.RaftCleanState // nil when raft is not in use (single-node, tests)
+	raftCleanState  domain.RaftCleanState          // nil when raft is not in use (single-node, tests)
+	raftDiagnostics domain.RaftDiagnosticsProvider // optional
 
 	mu       sync.Mutex
 	cached   *domain.PlatformStatus
@@ -34,12 +35,16 @@ type StatusService struct {
 }
 
 func NewStatusService(cfg *domain.Config, fleet *Manager, logger *logrus.Logger, raftCleanState domain.RaftCleanState) *StatusService {
-	return &StatusService{
+	s := &StatusService{
 		cfg:            cfg,
 		fleetManager:   fleet,
 		logger:         logger,
 		raftCleanState: raftCleanState,
 	}
+	if diag, ok := raftCleanState.(domain.RaftDiagnosticsProvider); ok {
+		s.raftDiagnostics = diag
+	}
+	return s
 }
 
 // Status implements domain.StatusProvider. It never returns an error unless
@@ -86,7 +91,21 @@ func (s *StatusService) probe(ctx context.Context) *domain.PlatformStatus {
 		State:     rollup(services),
 		Services:  services,
 		CheckedAt: rfc3339(time.Now()),
+		Raft:      s.probeRaftDiagnostics(ctx),
 	}
+}
+
+// probeRaftDiagnostics returns the optional Raft lifecycle snapshot. Probe
+// failures never fail the status request; they simply omit the snapshot.
+func (s *StatusService) probeRaftDiagnostics(ctx context.Context) *domain.RaftDiagnostics {
+	if s.raftDiagnostics == nil {
+		return nil
+	}
+	diag, err := s.raftDiagnostics.RaftDiagnostics(ctx)
+	if err != nil {
+		return nil
+	}
+	return diag
 }
 
 // rfc3339 formats t as a UTC RFC3339 timestamp.

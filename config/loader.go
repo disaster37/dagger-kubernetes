@@ -33,6 +33,7 @@ var supervisorValidations = []validation{
 	{wrap: "validate auth config", fn: validateAuthConfig},
 	{wrap: "validate security config", fn: validateSecurityConfig},
 	{wrap: "validate ca config", fn: validateCAConfig},
+	{wrap: "validate raft tls config", fn: validateRaftTLSConfig},
 	{wrap: "validate oauth revalidation config", fn: validateOAuthRevalidation},
 	{wrap: "validate group mappings", fn: validateGroupMappings},
 	{wrap: "validate project mappings", fn: validateProjectMappings},
@@ -203,6 +204,7 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("raft.tls.ca_secret", "")
 	v.SetDefault("raft.tls.ca_bootstrap", false)
 	v.SetDefault("raft.tls.client_auth", true)
+	v.SetDefault("raft.tls.pki_mode", "self-signed")
 	v.SetDefault("raft.tls.keyring_rotation_enabled", true)
 	v.SetDefault("raft.tls.rotation_check_interval", 30*time.Second)
 	v.SetDefault("raft.tls.reload_poll_interval", 5*time.Second)
@@ -713,6 +715,28 @@ func validateCAConfig(cfg *domain.Config) error {
 	}
 	if cfg.CA.RotationPeriod < 2*cfg.CA.ClientCertTTL {
 		return fmt.Errorf("ca.rotation_period (%s) must be >= 2 * ca.client_cert_ttl (%s) when ca.keyring_rotation_enabled is true", cfg.CA.RotationPeriod, 2*cfg.CA.ClientCertTTL)
+	}
+	return nil
+}
+
+// validRaftPKIModes is the accepted raft.tls.pki_mode set. It is kept as
+// plain strings so the stdlib-only domain package never imports go-raft.
+var validRaftPKIModes = map[string]bool{
+	"self-signed": true,
+	"shared-ca":   true,
+}
+
+// validateRaftTLSConfig rejects an unknown transport PKI mode at startup
+// instead of surfacing it deep inside the Raft node. An empty value is
+// accepted and keeps the upstream shared-ca compatibility semantics for
+// existing installations.
+func validateRaftTLSConfig(cfg *domain.Config) error {
+	mode := cfg.Raft.TLS.PKIMode
+	if mode == "" {
+		return nil
+	}
+	if !validRaftPKIModes[mode] {
+		return fmt.Errorf("raft.tls.pki_mode %q must be \"self-signed\" or \"shared-ca\"", mode)
 	}
 	return nil
 }

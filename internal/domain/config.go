@@ -322,6 +322,12 @@ type RaftTLSConfig struct {
 	CABootstrap  bool          `mapstructure:"ca_bootstrap"`
 	ClientAuth   bool          `mapstructure:"client_auth"`
 
+	// PKIMode selects the transport PKI model: "self-signed" (new-install
+	// default; Vault-style keyring verification) or "shared-ca" (legacy
+	// goca CA with per-pod FQDN leaves). Empty keeps the upstream adapter's
+	// shared-ca compatibility semantics for existing installations.
+	PKIMode string `mapstructure:"pki_mode"`
+
 	// RotationPeriod is how often to rotate TLS certificates. Default: 24h.
 	RotationPeriod time.Duration `mapstructure:"rotation_period"`
 	// CAValidity is the CA certificate validity period. Default: 262800h (30 years).

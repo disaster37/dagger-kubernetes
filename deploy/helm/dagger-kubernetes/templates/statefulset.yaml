@@ -153,7 +153,6 @@ spec:
                   - -c
                   - |
                     kill -TERM 1
-                    sleep 2
           volumeMounts:
             - name: config
               mountPath: /etc/dagger-kubernetes/config.app.yaml
@@ -262,11 +261,20 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
   {{- if .Values.supervisor.persistence.enabled }}
+  {{- $pvcSelectorLabels := include "dagger-kubernetes.selectorLabels" . | fromYaml }}
+  {{- range $key, $_ := .Values.supervisor.persistence.labels }}
+  {{- if hasKey $pvcSelectorLabels $key }}
+  {{- fail (printf "supervisor.persistence.labels must not override the chart selector label %q" $key) }}
+  {{- end }}
+  {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: db
         labels:
           {{- include "dagger-kubernetes.selectorLabels" . | nindent 10 }}
+          {{- with .Values.supervisor.persistence.labels }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
       spec:
         accessModes:
           - ReadWriteOnce

@@ -630,15 +630,15 @@ func TestRaftStoreStartupReissuesExpiringNodeCert(t *testing.T) {
 	}
 	defer func() { _ = store.Close() }()
 
-	newCertPEM, err := os.ReadFile(filepath.Join(tlsDir, "node.crt"))
+	newCertPEM, err := os.ReadFile(filepath.Join(tlsDir, pki.LeafFileName))
 	if err != nil {
-		t.Fatalf("read node.crt: %v", err)
+		t.Fatalf("read derived leaf: %v", err)
 	}
 	newCert, err := pki.ParsePEMCert(newCertPEM)
 	if err != nil {
 		t.Fatalf("ParsePEMCert: %v", err)
 	}
 	if newCert.SerialNumber.Cmp(oldCert.SerialNumber) == 0 {
-		t.Fatal("expiring node cert was not re-issued at startup")
+		t.Fatal("expiring legacy node cert was not re-issued as a derived leaf at startup")
 	}
 }

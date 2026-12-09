@@ -1365,3 +1365,36 @@ func TestRemoteCacheBaseURL(t *testing.T) {
 		}
 	}
 }
+
+// TestDrainTimeoutForGrace proves the signal handler's drain bound derives
+// from the configured termination grace, stays below it, and reserves at
+// least 5 seconds for HTTP/server cleanup (companion plan Task 4).
+func TestDrainTimeoutForGrace(t *testing.T) {
+	tests := []struct {
+		name  string
+		grace time.Duration
+		want  time.Duration
+	}{
+		{"default grace", 60 * time.Second, 55 * time.Second},
+		{"explicit grace", 45 * time.Second, 40 * time.Second},
+		{"unset grace falls back to 60s", 0, 55 * time.Second},
+		{"negative grace falls back to 60s", -1 * time.Second, 55 * time.Second},
+		{"grace below 5s splits in half", 3 * time.Second, 1500 * time.Millisecond},
+		{"grace exactly 10s reserves 5s", 10 * time.Second, 5 * time.Second},
+		{"grace exactly 5s splits in half", 5 * time.Second, 2500 * time.Millisecond},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := drainTimeoutForGrace(tc.grace)
+			if got != tc.want {
+				t.Fatalf("drainTimeoutForGrace(%v) = %v, want %v", tc.grace, got, tc.want)
+			}
+			if tc.grace > 5*time.Second && got >= tc.grace {
+				t.Fatalf("drain timeout %v must stay below grace %v", got, tc.grace)
+			}
+			if got <= 0 {
+				t.Fatalf("drain timeout must be positive, got %v", got)
+			}
+		})
+	}
+}
