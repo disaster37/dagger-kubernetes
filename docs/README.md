@@ -2715,7 +2715,15 @@ Features:
   internal transport spans (`POST /query`, `GET /blobs`, `connect`, …) are
   folded away by the same name rules the CI step builder uses
   (`internalSpanPrefixes`/`internalSpanExact`, ADR-024) so they never surface
-  as levels or sub-spans.
+  as levels or sub-spans. `dagger.io/ui.encapsulate` (hide the **children** of
+  the span, never promote them) is honoured alongside
+  `ui.encapsulated`/`ui.passthrough`: the children of an encapsulate span are
+  hidden/collapsed and counted in the row's "hidden" badge, so a late `filesync`
+  span can never appear as a top-level step (click the step's name to zoom in
+  and inspect its subtree explicitly). Collapsing is a tree concern only: the
+  log panel still aggregates the whole subtree, because log scoping excludes
+  internal spans and nothing else. See
+  [ADR-067](design/ADR-067-trace-log-leak-encapsulate-duration.md).
   The trace viewer header shows an `@username` chip (or `anonymous` for
   legacy/anonymous runs) next to the status badge, and the Details table
   includes a "User" row — so the pipeline owner is always visible on the
@@ -2760,7 +2768,15 @@ Features:
   [ADR-047](design/ADR-047-pipeline-exec-view.md).
 - **Aggregated logs per level** — the step tree shows a log panel for the
   currently focused level, aggregating the logs of that node **and all its
-  descendants** (internal-span logs are dropped as noise). The panel is
+  descendants** (internal-span logs are dropped as noise). The filter is applied
+  server-side at **every** focus level, including the root: a root-focus search
+  returns only non-internal spans' logs (previously only non-root focus was
+  filtered, which leaked engine-internal log lines into the panel as
+  `unattributed` rows — see
+  [ADR-067](design/ADR-067-trace-log-leak-encapsulate-duration.md)). Dagger
+  verbose records (`dagger.io/logs.verbose=true`, i.e. `-v` output) are hidden
+  by default; the panel's **verbose** toggle
+  (`?verbose=1` on the search endpoint) reveals them. The panel is
   dedicated to the focus: it sits directly under a focused-step header (status
   dot, name, live duration, "logs for this step and its descendants" subtitle)
   and above the child rows, and the header's chevron collapses it. The panel
@@ -2776,7 +2792,10 @@ Features:
   RE2-safe) and results are highlighted with `<mark>` (never `v-html`); a
   "Load more" button pages through further results. The first page also returns
   per-span matching `counts` that drive the step-row count badges. An invalid
-  regex is reported inline without calling the API.
+  regex is reported inline without calling the API. The `verbose` query param
+  (`?verbose=1|true|yes|on`, case-insensitive) includes
+  `dagger.io/logs.verbose=true` records, which are hidden by default (the panel
+  exposes the same switch as a **verbose** toggle).
 - **Services** — a summary card above the steps lists host-tunnel services
   (`dagger.Up()` / `service.Up()` / `--up`). Detection is robust: a span is a
   service when its name matches the tunable `SERVICE_SPAN_NAMES` set
@@ -2828,7 +2847,14 @@ Features:
   duration instead of ticking: the Dagger CLI does not export a finish record for
   steps that were in flight when it exited. The
   `/api/v1/traces/:id` response returns `duration_ms` in milliseconds (matching
-  the list endpoint), with the raw value available as `duration_ns`
+  the list endpoint), with the raw value available as `duration_ns`. For a
+  finished pipeline that value is the authoritative `trace_meta` duration
+  (captured from the root finish record at ingest) when Tempo's span-derived
+  duration is smaller — Tempo's trace-by-ID response can lack the root finish
+  record — and the root span's duration is backfilled to match, so the root
+  row, the header and the pipeline list always agree. The root row of a
+  terminal trace therefore renders `trace.duration_ms`, never a subtree
+  maximum, and a start-only span contributes no synthetic duration (ADR-067).
 - **Log viewer** — log lines correlated by span ID (the collector promotes
   `trace_id` to a Loki label; the span ID rides inside the JSON log line and
   the supervisor extracts it per entry) and rendered inline under the step
@@ -2873,9 +2899,9 @@ Features:
 |---|---|
 | `GET /api/v1/traces` | Scoped pipeline list. Optional filters: `group_id` (admin, repeatable, `unassigned` keyword), `ci_repo` (case-insensitive substring on `ci_repo`/`project_name`), `user` (case-insensitive substring on `username`), `limit`. |
 | `GET /api/v1/traces/live` | SSE re-fetch signal stream for the pipeline list (`{"type":"pipelines_update"}`; header or `?token=` auth, no payload data). |
-| `GET /api/v1/traces/:id` | Reconstructed span tree + status/duration/owner. A finished trace (success / failed) reports no `running` span: spans whose Dagger CLI finish record never arrived are closed with the trace status and their duration is backfilled from the trace window. |
+| `GET /api/v1/traces/:id` | Reconstructed span tree + status/duration/owner. A finished trace (success / failed) reports no `running` span: spans whose Dagger CLI finish record never arrived are closed with the trace status and their duration is backfilled from the trace window. For a terminal trace `duration_ms` prefers the larger `trace_meta` value over the Tempo-derived duration (and the root span's duration is backfilled to match). |
 | `GET /api/v1/traces/:id/logs` | Per-span logs (Loki). |
-| `GET /api/v1/traces/:id/search` | Subtree-scoped, text-filtered, paginated log search (`span_id`, `q`, `mode=contains\|regex`, `limit`, `cursor`). The first page also returns per-span matching `counts`. |
+| `GET /api/v1/traces/:id/search` | Subtree-scoped, text-filtered, paginated log search (`span_id`, `q`, `mode=contains\|regex`, `limit`, `cursor`, `verbose`). `verbose` (`1\|true\|yes\|on`) includes `dagger.io/logs.verbose=true` records (hidden by default). The first page also returns per-span matching `counts`. |
 | `GET /api/v1/traces/:id/live` | SSE re-fetch signal stream. |
 | `GET /api/v1/traces/:id/url` | Self-hosted pipeline-view URL. |
 | `GET /api/v1/traces/:id/metrics` | Trace-scoped engine resource metrics (cAdvisor). |

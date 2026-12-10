@@ -90,6 +90,10 @@ type LogEntry struct {
 	Timestamp time.Time `json:"timestamp"`
 	Line      string    `json:"line"`
 	SpanID    string    `json:"span_id,omitempty"`
+	// Verbose is true when the Loki record carries
+	// attributes["dagger.io/logs.verbose"] == "true" (Dagger -v output); such
+	// records are hidden from search results unless IncludeVerbose is set.
+	Verbose bool `json:"verbose,omitempty"`
 }
 
 type MetricResult struct {
@@ -178,7 +182,7 @@ const (
 
 // LogSearchRequest is a subtree-scoped, text-filtered, paginated log query.
 type LogSearchRequest struct {
-	SpanIDs       []string      // descendant span IDs (base64) to include; nil/empty = all spans
+	SpanIDs       []string      // nil = no span filter; non-nil (even empty) = only these spans' logs
 	Query         string        // text to match; empty = no text filter
 	Mode          LogSearchMode // LogSearchContains | LogSearchRegex
 	Start         time.Time     // inclusive window start (handler defaults to last 24h)
@@ -186,6 +190,9 @@ type LogSearchRequest struct {
 	Limit         int           // max matching entries to return this page
 	Cursor        int64         // unix nanos; return entries strictly after this timestamp
 	IncludeCounts bool          // compute per-span matching counts (first page only)
+	// IncludeVerbose keeps dagger.io/logs.verbose=true records; default false
+	// hides them (opt-in via ?verbose=1 on GET /api/v1/traces/:id/search).
+	IncludeVerbose bool
 }
 
 // LogSearchPage is one page of subtree-scoped search results.

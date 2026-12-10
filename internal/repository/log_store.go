@@ -26,6 +26,9 @@ const (
 	logSearchMaxScan = 5000
 )
 
+// logVerboseAttr is the Loki record attribute Dagger sets on -v output.
+const logVerboseAttr = "dagger.io/logs.verbose"
+
 type LogsClient struct {
 	lokiURL    string
 	httpClient *http.Client
@@ -83,15 +86,9 @@ func (c *LogsClient) QueryTraceLogs(traceID string, start, end time.Time, limit 
 	var entries []domain.LogEntry
 	for _, stream := range result.Data.Result {
 		for _, v := range stream.Values {
-			ts, err := parseNanos(v.Timestamp)
-			if err != nil {
-				continue
+			if e, ok := entryFromValue(stream.Stream, v); ok {
+				entries = append(entries, e)
 			}
-			entries = append(entries, domain.LogEntry{
-				Timestamp: ts,
-				Line:      v.Line,
-				SpanID:    spanIDOf(stream.Stream, v),
-			})
 		}
 	}
 
@@ -201,10 +198,15 @@ type searchScanState struct {
 func (st *searchScanState) scanBatch(raw []domain.LogEntry, spanSet map[string]struct{}, req *domain.LogSearchRequest, re *regexp.Regexp, limit int) (stop bool) {
 	for _, entry := range raw {
 		st.lastRawTs = entry.Timestamp.UnixNano()
-		if len(spanSet) > 0 {
+		if req.SpanIDs != nil {
+			// Non-nil (even empty) = explicit span filter: only listed spans match.
 			if _, ok := spanSet[entry.SpanID]; !ok {
 				continue
 			}
+		}
+		if entry.Verbose && !req.IncludeVerbose {
+			// Dagger -v output: hidden unless the caller opted in (?verbose=1).
+			continue
 		}
 		if !matchLogLine(entry.Line, req.Query, req.Mode, re) {
 			continue
@@ -263,18 +265,27 @@ func (c *LogsClient) queryRawLogs(ctx context.Context, traceID string, startNano
 	var entries []domain.LogEntry
 	for _, stream := range result.Data.Result {
 		for _, v := range stream.Values {
-			ts, err := parseNanos(v.Timestamp)
-			if err != nil {
-				continue
+			if e, ok := entryFromValue(stream.Stream, v); ok {
+				entries = append(entries, e)
 			}
-			entries = append(entries, domain.LogEntry{
-				Timestamp: ts,
-				Line:      v.Line,
-				SpanID:    spanIDOf(stream.Stream, v),
-			})
 		}
 	}
 	return entries, nil
+}
+
+// entryFromValue decodes one Loki value into a LogEntry; ok=false when the
+// timestamp is unparseable (the entry is skipped, as before).
+func entryFromValue(stream map[string]string, v lokiLogValue) (domain.LogEntry, bool) {
+	ts, err := parseNanos(v.Timestamp)
+	if err != nil {
+		return domain.LogEntry{}, false
+	}
+	return domain.LogEntry{
+		Timestamp: ts,
+		Line:      v.Line,
+		SpanID:    spanIDOf(stream, v),
+		Verbose:   verboseFromLine(v.Line),
+	}, true
 }
 
 // lokiResult mirrors the Loki query_range / query response payload.
@@ -352,6 +363,38 @@ func spanIDFromLine(line string) string {
 		return ""
 	}
 	return rec.SpanID
+}
+
+// verboseFromLine reports whether a Loki JSON log line carries
+// attributes["dagger.io/logs.verbose"] == true. Non-JSON lines and records
+// without the attribute are never verbose.
+func verboseFromLine(line string) bool {
+	var rec struct {
+		Attributes map[string]interface{} `json:"attributes"`
+	}
+	if err := json.Unmarshal([]byte(line), &rec); err != nil {
+		return false
+	}
+	return attrBoolValue(rec.Attributes[logVerboseAttr])
+}
+
+// attrBoolValue accepts a flat bool/string attribute or an OTLP AnyValue
+// object ({boolValue: true} / {stringValue: "true"}).
+func attrBoolValue(v interface{}) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		return t == "true"
+	case map[string]interface{}:
+		if bv, ok := t["boolValue"].(bool); ok {
+			return bv
+		}
+		if sv, ok := t["stringValue"].(string); ok {
+			return sv == "true"
+		}
+	}
+	return false
 }
 
 // matchLogLine reports whether line matches query under mode. re is precompiled

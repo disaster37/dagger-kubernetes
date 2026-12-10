@@ -99,10 +99,12 @@ func (s *Server) handleTracesDetail(ctx context.Context, c *app.RequestContext) 
 		if (trace.Status == "running" || trace.Status == "") && (meta.Status == "success" || meta.Status == "failed") {
 			trace.Status = meta.Status
 		}
-		if trace.DurationMS == 0 && meta.DurationMS != 0 {
-			trace.DurationMS = meta.DurationMS
-			trace.Duration = time.Duration(meta.DurationMS) * time.Millisecond
-		}
+		// Duration truth: for a terminal trace, trace_meta.DurationMS (captured
+		// from the OTLP root finish record at ingest) is authoritative when
+		// Tempo's span-derived duration is smaller. The legacy case
+		// trace.DurationMS == 0 still adopts the meta value for any status.
+		adoptMetaDuration(trace, meta)
+
 		// User attribution: UserID from trace_meta, Username joined best-effort
 		// from the users table (empty for legacy/anonymous or deleted users).
 		trace.UserID = meta.UserID
@@ -139,6 +141,27 @@ func (s *Server) handleTracesDetail(ctx context.Context, c *app.RequestContext) 
 	trace.Tests = service.DeriveTests(trace.RootSpan)
 
 	writeJSON(c, trace)
+}
+
+// adoptMetaDuration applies the trace_meta duration to trace when it is
+// authoritative: always for the legacy zero-duration case, and for a terminal
+// trace (after the meta status merge) when Tempo's span-derived duration is
+// smaller — Tempo's trace-by-ID response can lack the root finish record. The
+// root span's duration is backfilled too: a SpanNode carries start + duration,
+// so setting it IS the root end. It must run BEFORE
+// service.FinalizeSpanStatuses, so the finalizer's trace window is the
+// corrected one (ADR-067).
+func adoptMetaDuration(trace *domain.TraceInfo, meta *domain.TraceMeta) {
+	terminal := trace.Status == "success" || trace.Status == "failed"
+	if meta.DurationMS <= trace.DurationMS || (trace.DurationMS != 0 && !terminal) {
+		return
+	}
+	trace.DurationMS = meta.DurationMS
+	trace.Duration = time.Duration(meta.DurationMS) * time.Millisecond
+	if trace.RootSpan != nil && trace.RootSpan.Duration == 0 && trace.RootSpan.DurationMS == 0 {
+		trace.RootSpan.Duration = trace.Duration
+		trace.RootSpan.DurationMS = meta.DurationMS
+	}
 }
 
 // handleTracesLogs returns a trace's logs (Loki). Gated by authorizeTrace.

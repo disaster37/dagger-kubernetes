@@ -20,7 +20,7 @@
       <div class="flex items-center gap-2.5 px-2 pt-2.5 pb-1">
         <span :class="['dot', `dot-${focusStatus}`]"></span>
         <span class="focus-name">{{ focus?.name || focus?.span_id }}</span>
-        <span class="focus-duration">{{ focus ? formatDuration(liveSpanDuration(focus, now, trace.status)) : '' }}</span>
+        <span class="focus-duration">{{ focus ? formatDuration(focusDuration) : '' }}</span>
         <span class="focus-sub">logs for this step and its descendants</span>
         <UButton
           variant="ghost"
@@ -76,8 +76,10 @@
         :total-shown="entries.length"
         :attribution="attribution"
         :new-count="newCount"
+        :verbose="verbose"
         @update:query="onQueryChange"
         @update:mode="onModeChange"
+        @update:verbose="onVerboseChange"
         @load-more="loadMore"
         @retry="resetAndLoad"
         @select-span="selectSpan"
@@ -174,6 +176,7 @@ import {
   hasMeaningfulExec,
   liveSpanDuration,
   maxEntryTimestampNanos,
+  traceDurationMs,
   visibleChildren,
 } from '~/utils/spanTree'
 
@@ -194,6 +197,7 @@ const userCollapsed = ref<Set<string>>(new Set())
 
 const query = ref('')
 const mode = ref<LogSearchMode>('contains')
+const verbose = ref(false)
 const entries = ref<TraceLogEntry[]>([])
 const nextCursor = ref<number | null>(null)
 const loading = ref(false)
@@ -233,6 +237,16 @@ const focusExec = computed(() => focus.value?.exec ?? null)
 // focusCommand is the formatted command line; empty for exec-like spans that
 // carry no argv (e.g. a publish operation), which hides the copy affordance.
 const focusCommand = computed(() => (focusExec.value ? formatArgv(focusExec.value) : ''))
+
+// The root row of a terminal trace renders the authoritative trace duration
+// (matches the header and the pipeline list), not a subtree maximum.
+const focusDuration = computed(() => {
+  if (!focus.value) return 0
+  if (root.value && focus.value.span_id === root.value.span_id) {
+    return traceDurationMs(props.trace, now.value)
+  }
+  return liveSpanDuration(focus.value, now.value, props.trace.status)
+})
 
 // exitBadgeColor maps the exec exit-code tone to a UBadge color.
 function exitBadgeColor(code: number | null | undefined): 'success' | 'error' | 'neutral' {
@@ -498,6 +512,11 @@ function onModeChange(value: LogSearchMode) {
   void resetAndLoad()
 }
 
+function onVerboseChange(value: boolean) {
+  verbose.value = value
+  void resetAndLoad()
+}
+
 function onPinnedChange(p: boolean) {
   pinned.value = p
   if (p && !searchActive.value) newCount.value = 0
@@ -593,6 +612,7 @@ function searchPage(cursor: number | undefined) {
     mode: mode.value,
     limit: PAGE_SIZE,
     cursor,
+    verbose: verbose.value || undefined,
   })
 }
 

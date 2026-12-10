@@ -74,3 +74,4 @@ the decision.
 | 064  | [Server-side check → trace correlation](ADR-064-check-trace-correlation.md) |
 | 065  | [StatefulSet lifecycle rollout for the shared go-raft library](ADR-065-raft-statefulset-lifecycle-rollout.md) |
 | 066  | [A terminal trace status closes still-running spans](ADR-066-terminal-trace-closes-running-spans.md) |
+| 067  | [Trace log scoping, verbose records, `ui.encapsulate`, and duration truth](ADR-067-trace-log-leak-encapsulate-duration.md) |

@@ -34,6 +34,14 @@ export function isTransparentSpan(n: SpanNode): boolean {
   return attrBool(n, 'dagger.io/ui.passthrough') || attrBool(n, 'dagger.io/ui.encapsulated')
 }
 
+// A span carrying dagger.io/ui.encapsulate hides its CHILDREN by default:
+// they are never promoted to this level (contrast ui.encapsulated, which
+// hides the span itself but still promotes its children, and
+// ui.passthrough, which promotes them).
+export function isEncapsulateSpan(n: SpanNode): boolean {
+  return attrBool(n, 'dagger.io/ui.encapsulate')
+}
+
 export interface DisplaySpan {
   node: SpanNode
   depth: number
@@ -49,6 +57,12 @@ export interface DisplaySpan {
 export function visibleChildren(nodes: SpanNode[]): SpanNode[] {
   const out: SpanNode[] = []
   for (const n of nodes) {
+    if (isEncapsulateSpan(n)) {
+      // Children of an encapsulate span are hidden by default and must never be
+      // promoted to this level (a filesync child must not become a top-level row).
+      if (!isHiddenSpan(n)) out.push(n)
+      continue
+    }
     if (attrBool(n, 'dagger.io/ui.passthrough') || isInternalSpan(n)) {
       const promoted = visibleChildren(n.children)
       if (hasMeaningfulExec(n)) {
@@ -99,13 +113,16 @@ function sameCommand(a: ExecInfo | null | undefined, b: ExecInfo | null | undefi
 // rules (internal first, then transparent), except that a non-transparent span
 // which is not itself a visible row (a deeper descendant) rolls its logs up to
 // the nearest visible row instead of owning them: the row is the only thing on
-// screen, so its badge/count must cover the whole subtree.
+// screen, so its badge/count must cover the whole subtree. A collapsed
+// (dagger.io/ui.encapsulate) row participates as a normal row, so its hidden
+// descendants inherit its owner rather than rendering "unattributed".
 export function computeRowOwners(focus: SpanNode): Map<string, string> {
   const map = new Map<string, string>()
   map.set(focus.span_id, focus.span_id)
   const rowIDs = new Set(visibleChildren(focus.children).map((r) => r.span_id))
   const assign = (n: SpanNode, rowOwner: string) => {
     if (isInternalSpan(n)) {
+      // Internal noise: no ownership entry of its own, its subtree rolls up.
       for (const c of n.children) assign(c, rowOwner)
       return
     }
@@ -114,6 +131,12 @@ export function computeRowOwners(focus: SpanNode): Map<string, string> {
       for (const c of n.children) assign(c, rowOwner)
       return
     }
+    // A non-transparent span owns its row when it is one (visibleChildren keeps
+    // an encapsulate span visible and collapses only its children), so the whole
+    // subtree inherits this owner. Attribution deliberately ignores
+    // dagger.io/ui.encapsulate: collapsing hides rows, never log lines, so a
+    // descendant of a collapsed span still shows that row's badge instead of
+    // "unattributed" (issue #87).
     const owner = rowIDs.has(n.span_id) ? n.span_id : rowOwner
     map.set(n.span_id, owner)
     for (const c of n.children) assign(c, owner)
@@ -183,6 +206,18 @@ export function findSpanByID(node: SpanNode | null, spanID: string): SpanNode | 
 // (so the failed command + exit code survive), and promoted children whose exec
 // command duplicates the node's are filtered out.
 export function flattenVisible(node: SpanNode, depth: number): { spans: DisplaySpan[]; hidden: number } {
+  if (isEncapsulateSpan(node)) {
+    // Children hidden/collapsed, never promoted; count the whole subtree hidden.
+    const hidden = countSubtree(node.children ?? [])
+    if (isHiddenSpan(node) || attrBool(node, 'dagger.io/ui.passthrough')) {
+      if (hasMeaningfulExec(node)) {
+        const hiddenSelf = isHiddenSpan(node) && !attrBool(node, 'dagger.io/ui.passthrough') ? 1 : 0
+        return { spans: [{ node, depth } as DisplaySpan], hidden: hidden + hiddenSelf }
+      }
+      return { spans: [], hidden: hidden + (isHiddenSpan(node) ? 1 : 0) }
+    }
+    return { spans: [{ node, depth } as DisplaySpan], hidden }
+  }
   if (attrBool(node, 'dagger.io/ui.passthrough') || isHiddenSpan(node)) {
     const promoted: DisplaySpan[] = []
     let hidden = 0
@@ -208,6 +243,20 @@ export function flattenVisible(node: SpanNode, depth: number): { spans: DisplayS
     result.hidden += r.hidden
   }
   return result
+}
+
+// countSubtree returns the number of spans in a subtree (used to count the
+// hidden children of an encapsulate span).
+function countSubtree(nodes: SpanNode[]): number {
+  let n = 0
+  const walk = (list: SpanNode[]) => {
+    for (const c of list) {
+      n++
+      walk(c.children ?? [])
+    }
+  }
+  walk(nodes)
+  return n
 }
 
 // --- Exec view-model helpers ----------------------------------------------
@@ -265,25 +314,44 @@ export function spanStartMs(n: SpanNode): number {
 export function spanEndMs(n: SpanNode): number {
   const start = spanStartMs(n)
   const duration = n.duration_ms || (n.duration_ns ? n.duration_ns / 1e6 : 0)
-  return start ? start + duration : 0
+  if (!start || duration <= 0) return 0 // start-only span: no synthetic end
+  return start + duration
 }
 
 // subtreeDuration measures the wall-clock time spanned by a node and all of
 // its descendants (some Dagger spans, e.g. "connect", have no end time but
-// their children do).
+// their children do). Start-only spans contribute no window at all, and the
+// children of an encapsulate span are excluded (they are hidden).
 export function subtreeDuration(node: SpanNode): number {
   let minStart = Infinity
   let maxEnd = 0
   const walk = (n: SpanNode) => {
-    const s = spanStartMs(n)
-    if (s) minStart = Math.min(minStart, s)
     const e = spanEndMs(n)
-    if (e) maxEnd = Math.max(maxEnd, e)
-    for (const c of n.children) walk(c)
+    if (e) {
+      // Start-only spans contribute no window (no synthetic end).
+      const s = spanStartMs(n)
+      if (s) minStart = Math.min(minStart, s)
+      maxEnd = Math.max(maxEnd, e)
+    }
+    const kids = isEncapsulateSpan(n) ? [] : (n.children ?? [])
+    for (const c of kids) walk(c)
   }
   walk(node)
   if (minStart === Infinity || maxEnd <= minStart) return node.duration_ms || 0
   return Math.round(maxEnd - minStart)
+}
+
+// traceDurationMs is the duration to render for a trace's ROOT row: the
+// authoritative trace duration for a finished trace (never a subtree max, which
+// can include late hidden spans), ticking live while running.
+export function traceDurationMs(
+  trace: { status: string; start_time: string; duration_ms: number },
+  now: number,
+): number {
+  if (trace.status !== 'running') return trace.duration_ms || 0
+  const start = Date.parse(trace.start_time)
+  if (Number.isNaN(start)) return trace.duration_ms || 0
+  return Math.max(0, now - start)
 }
 
 // isTerminalTraceStatus reports whether a trace status means the run finished.

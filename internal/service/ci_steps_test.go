@@ -1134,3 +1134,84 @@ func TestProgressSpansDoNotPolluteParent(t *testing.T) {
 		t.Fatalf("parent state = %v", got)
 	}
 }
+
+// TestFlattenTraceEncapsulate proves dagger.io/ui.encapsulate children are
+// folded into the encapsulate node (never emitted as steps), mirroring the UI's
+// hide-children rule. A name-internal encapsulate span is already folded by the
+// internal-name rule; the new rule must only affect non-internal nodes.
+func TestFlattenTraceEncapsulate(t *testing.T) {
+	filesync := span("filesync", "parsing", "filesync", "running", nil,
+		span("fs-child", "filesync", "Host.directory", "running", nil))
+	parsing := span("parsing", "root", "parsing command line arguments", "running",
+		map[string]string{"dagger.io/ui.encapsulate": "true"}, filesync)
+	childA := span("childA", "mc", "childA", "success", nil)
+	childB := span("childB", "mc", "childB", "success", nil)
+	moduleCall := span("mc", "root", "moduleCall", "success",
+		map[string]string{"dagger.io/ui.encapsulate": "true"}, childA, childB)
+	load := span("load", "root", "load workspace: .", "success", nil)
+	root := span("root", "", "dagger call ci", "success", nil, load, parsing, moduleCall)
+
+	flat, attribution := flattenTrace(root, 0)
+
+	ids := make([]string, 0, len(flat))
+	for _, fn := range flat {
+		ids = append(ids, fn.node.SpanID)
+	}
+	want := []string{"root", "load", "mc"}
+	if !reflect.DeepEqual(ids, want) {
+		t.Fatalf("flat ids = %v, want %v", ids, want)
+	}
+
+	// The name-internal encapsulate node folds wholesale into its owner.
+	if got := attribution["filesync"]; got != "root" {
+		t.Fatalf("attribution[filesync] = %q, want root (folded with the internal span)", got)
+	}
+	// The non-internal encapsulate node stays emitted and owns its subtree.
+	if got := attribution["mc"]; got != "mc" {
+		t.Fatalf("attribution[mc] = %q, want mc", got)
+	}
+	for _, id := range []string{"childA", "childB"} {
+		if got := attribution[id]; got != "mc" {
+			t.Fatalf("attribution[%s] = %q, want mc", id, got)
+		}
+	}
+
+	// Logs on a hidden encapsulate child are attributed to the encapsulate node
+	// in the emitted event stream.
+	b := NewStepEventBuilder(0)
+	ts := time.Unix(100, 0)
+	events, err := b.Advance(tr(root, "success"), []domain.LogEntry{
+		logEntry(ts, "childA", "hidden child log"),
+	})
+	if err != nil {
+		t.Fatalf("Advance: %v", err)
+	}
+	assertEvents(t, events, []string{
+		"started:root:running::0",
+		"started:load:running:root:1",
+		"finished:load:succeeded:",
+		"started:mc:running:root:1",
+		"log:mc:[hidden child log]",
+		"finished:mc:succeeded:",
+		"finished:root:succeeded:",
+		"done:success:",
+	})
+}
+
+// TestFlattenTraceEncapsulateDepthCap proves the fold terminates on an
+// encapsulate subtree deeper than the absolute cap (CWE-674).
+func TestFlattenTraceEncapsulateDepthCap(t *testing.T) {
+	leaf := span("leaf", "n", "leaf", "running", nil)
+	node := leaf
+	for i := 0; i < ciMaxAbsoluteDepth+10; i++ {
+		node = span("n", "n", "n", "running", nil, node)
+	}
+	encap := span("encap", "root", "moduleCall", "running",
+		map[string]string{"dagger.io/ui.encapsulate": "true"}, node)
+	root := span("root", "", "dagger call ci", "running", nil, encap)
+
+	flat, _ := flattenTrace(root, 0)
+	if len(flat) != 2 {
+		t.Fatalf("flat = %d nodes, want 2 (root + encap)", len(flat))
+	}
+}
