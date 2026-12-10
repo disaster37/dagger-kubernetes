@@ -73,3 +73,4 @@ the decision.
 | 063  | [Cloud Checks and Workflows stay separate views](ADR-063-checks-workflows-view-separation.md) |
 | 064  | [Server-side check → trace correlation](ADR-064-check-trace-correlation.md) |
 | 065  | [StatefulSet lifecycle rollout for the shared go-raft library](ADR-065-raft-statefulset-lifecycle-rollout.md) |
+| 066  | [A terminal trace status closes still-running spans](ADR-066-terminal-trace-closes-running-spans.md) |

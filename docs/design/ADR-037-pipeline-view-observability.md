@@ -159,3 +159,5 @@ collector's `max_request_body_size` to match. The control-API cap is unchanged.
 
 - ADR-048 — records the trace-scoped engine metrics during the run so the card
   survives engine scale-down and short trace windows.
+- ADR-066 — a finished trace's span tree is closed read-time, so the pipeline view
+  never animates a finished run.

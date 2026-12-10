@@ -18,9 +18,9 @@
       </UBreadcrumb>
 
       <div class="flex items-center gap-2.5 px-2 pt-2.5 pb-1">
-        <span :class="['dot', `dot-${focus?.status ?? 'unset'}`]"></span>
+        <span :class="['dot', `dot-${focusStatus}`]"></span>
         <span class="focus-name">{{ focus?.name || focus?.span_id }}</span>
-        <span class="focus-duration">{{ focus ? formatDuration(liveSpanDuration(focus, now)) : '' }}</span>
+        <span class="focus-duration">{{ focus ? formatDuration(liveSpanDuration(focus, now, trace.status)) : '' }}</span>
         <span class="focus-sub">logs for this step and its descendants</span>
         <UButton
           variant="ghost"
@@ -47,7 +47,7 @@
             exit {{ focusExec.exit_code }}
           </UBadge>
           <UBadge
-            v-else-if="focus?.status === 'running'"
+            v-else-if="focusStatus === 'running'"
             color="neutral"
             variant="soft"
           >
@@ -104,7 +104,7 @@
             @click.stop="toggleExpanded(row.node.span_id)"
           />
           <span v-else class="w-3.5"></span>
-          <span :class="['dot', `dot-${row.node.status}`]"></span>
+          <span :class="['dot', `dot-${displayStatus(row.node, trace.status)}`]"></span>
           <UButton variant="link" color="neutral" class="step-name" @click="zoomIn(row.node)">
             {{ row.node.name || row.node.span_id }}
           </UButton>
@@ -117,7 +117,7 @@
             variant="soft"
             class="step-exit"
           >{{ exitLabel(row.node) }}</UBadge>
-          <span class="step-duration">{{ formatDuration(liveSpanDuration(row.node, now)) }}</span>
+          <span class="step-duration">{{ formatDuration(liveSpanDuration(row.node, now, trace.status)) }}</span>
           <UBadge
             v-if="rowCounts.get(row.node.span_id)"
             color="info"
@@ -138,7 +138,7 @@
             :title="`Zoom into ${child.node.name || child.node.span_id}`"
             @click="zoomInSubspan(row.node, child.node)"
           >
-            <span :class="['dot', `dot-${child.node.status}`]"></span>
+            <span :class="['dot', `dot-${displayStatus(child.node, trace.status)}`]"></span>
             <span class="subspan-name">{{ child.node.name || child.node.span_id }}</span>
             <span v-if="inlineDetail(child.node)" class="subspan-exec" :title="inlineDetailTitle(child.node)">
               <code>{{ inlineDetail(child.node) }}</code>
@@ -148,7 +148,7 @@
               :color="exitBadgeColor(child.node.exec?.exit_code)"
               variant="soft"
             >{{ exitLabel(child.node) }}</UBadge>
-            <span class="subspan-duration">{{ formatDuration(liveSpanDuration(child.node, now)) }}</span>
+            <span class="subspan-duration">{{ formatDuration(liveSpanDuration(child.node, now, trace.status)) }}</span>
           </div>
         </div>
       </div>
@@ -161,6 +161,7 @@ import { fetchTraceSearch } from '~/api/client'
 import type { LogSearchMode, SpanNode, TraceDetail, TraceLogEntry } from '~/api/types'
 import {
   computeRowOwners,
+  displayStatus,
   entryKey,
   exitCodeTone,
   findSpanByID,
@@ -225,6 +226,9 @@ const now = ref<number>(Date.now())
 let nowTimer: number | undefined
 
 const focus = computed<SpanNode | null>(() => focusPath.value[focusPath.value.length - 1] ?? null)
+// focusStatus is the focus's rendered status: a finished trace never shows a
+// stale "running" step (the CLI exports no finish record for in-flight spans).
+const focusStatus = computed(() => (focus.value ? displayStatus(focus.value, props.trace.status) : 'unset'))
 const focusExec = computed(() => focus.value?.exec ?? null)
 // focusCommand is the formatted command line; empty for exec-like spans that
 // carry no argv (e.g. a publish operation), which hides the copy affordance.
@@ -241,7 +245,7 @@ function exitBadgeColor(code: number | null | undefined): 'success' | 'error' | 
 // with no exit code shows nothing (the badge is hidden by the caller).
 function exitLabel(node: SpanNode): string {
   const code = node.exec?.exit_code
-  if (code === null || code === undefined) return node.status === 'running' ? 'running' : ''
+  if (code === null || code === undefined) return displayStatus(node, props.trace.status) === 'running' ? 'running' : ''
   return `exit ${code}`
 }
 

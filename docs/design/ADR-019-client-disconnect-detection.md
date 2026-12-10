@@ -122,3 +122,6 @@ viewers re-fetch immediately (the 5s poll fallback remains). A new
 - **Rendering** `failure_reason` in the UI is a frontend change; the field is
   already returned by the trace API (the merged `TraceMeta`). A follow-up UI
   task can render the reason badge.
+- A trace failed this way carries no root-span finish record, so its span tree is
+  closed read-time (ADR-066): the pipeline view shows the failed run with no step
+  stuck in `running`.
