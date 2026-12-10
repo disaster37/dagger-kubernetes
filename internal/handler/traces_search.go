@@ -44,31 +44,33 @@ func (s *Server) handleTracesSearch(ctx context.Context, c *app.RequestContext) 
 	}
 
 	focus := strings.TrimSpace(c.Query("span_id"))
-	var spanIDs []string
-	if focus != "" {
-		trace, err := s.traces.GetTrace(traceID)
-		if err != nil {
-			writeError(c, consts.StatusNotFound, "trace not found")
-			return
-		}
-		ids, found := service.LevelSpanIDs(trace.RootSpan, focus)
-		if !found {
-			writeError(c, consts.StatusNotFound, "span not found")
-			return
-		}
-		spanIDs = ids
+	// The span set is always resolved (empty focus = root focus = all
+	// non-internal spans), so internal-span logs are filtered out at every
+	// focus level. When Tempo cannot reconstruct the tree the search 404s:
+	// without the tree the panel cannot attribute logs, and returning
+	// unfiltered logs is the leak being fixed.
+	trace, err := s.traces.GetTrace(traceID)
+	if err != nil {
+		writeError(c, consts.StatusNotFound, "trace not found")
+		return
+	}
+	spanIDs, found := service.LevelSpanIDs(trace.RootSpan, focus)
+	if !found {
+		writeError(c, consts.StatusNotFound, "span not found")
+		return
 	}
 
 	start, end := searchWindow(c)
 	page, err := s.logs.SearchTraceLogs(ctx, traceID, domain.LogSearchRequest{
-		SpanIDs:       spanIDs,
-		Query:         c.Query("q"),
-		Mode:          mode,
-		Start:         start,
-		End:           end,
-		Limit:         clampSearchLimit(c.Query("limit")),
-		Cursor:        cursor,
-		IncludeCounts: cursor == 0,
+		SpanIDs:        spanIDs,
+		Query:          c.Query("q"),
+		Mode:           mode,
+		Start:          start,
+		End:            end,
+		Limit:          clampSearchLimit(c.Query("limit")),
+		Cursor:         cursor,
+		IncludeCounts:  cursor == 0,
+		IncludeVerbose: parseBoolParam(c.Query("verbose")),
 	})
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidRegex) {
@@ -110,6 +112,16 @@ func parseSearchCursor(raw string) (int64, error) {
 		return 0, fmt.Errorf("cursor must not be negative")
 	}
 	return n, nil
+}
+
+// parseBoolParam parses a truthy query param ("1"|"true"|"yes"|"on",
+// case-insensitive); anything else (including absent) is false.
+func parseBoolParam(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // searchWindow returns the inclusive [start, end] window for a search request,

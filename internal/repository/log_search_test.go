@@ -501,3 +501,143 @@ func TestSearchTraceLogsLokiError(t *testing.T) {
 		t.Fatalf("err = %v, want status 500", err)
 	}
 }
+
+// TestVerboseFromLine proves the dagger.io/logs.verbose attribute is decoded in
+// every shape Dagger/the collector can emit it in.
+func TestVerboseFromLine(t *testing.T) {
+	tests := []struct {
+		name string
+		line string
+		want bool
+	}{
+		{"string true", `{"attributes":{"dagger.io/logs.verbose":"true"}}`, true},
+		{"json bool true", `{"attributes":{"dagger.io/logs.verbose":true}}`, true},
+		{"anyvalue bool", `{"attributes":{"dagger.io/logs.verbose":{"boolValue":true}}}`, true},
+		{"anyvalue string", `{"attributes":{"dagger.io/logs.verbose":{"stringValue":"true"}}}`, true},
+		{"string false", `{"attributes":{"dagger.io/logs.verbose":"false"}}`, false},
+		{"json bool false", `{"attributes":{"dagger.io/logs.verbose":false}}`, false},
+		{"anyvalue bool false", `{"attributes":{"dagger.io/logs.verbose":{"boolValue":false}}}`, false},
+		{"attribute absent", `{"attributes":{"other":"true"}}`, false},
+		{"no attributes", `{"body":"x"}`, false},
+		{"not json", `true`, false},
+		{"empty line", ``, false},
+		{"unexpected type", `{"attributes":{"dagger.io/logs.verbose":42}}`, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := verboseFromLine(tc.line); got != tc.want {
+				t.Fatalf("verboseFromLine(%q) = %v, want %v", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSearchTraceLogsVerboseFilter proves verbose records are hidden unless the
+// request opts in, and never count toward the per-span counts.
+func TestSearchTraceLogsVerboseFilter(t *testing.T) {
+	base := time.Now().Add(-time.Hour).UnixNano()
+	records := []searchRecord{
+		{ts: base + 100, spanID: "span-a", line: "visible a"},
+		{ts: base + 200, spanID: "span-a", line: `{"body":"verbose a","attributes":{"dagger.io/logs.verbose":"true"}}`},
+		{ts: base + 300, spanID: "span-b", line: "visible b"},
+		{ts: base + 400, spanID: "span-b", line: `{"body":"verbose b","attributes":{"dagger.io/logs.verbose":true}}`},
+	}
+	srv := lokiSearchServer(t, records)
+	defer srv.Close()
+
+	tests := []struct {
+		name        string
+		include     bool
+		wantEntries int
+		wantCounts  map[string]int64
+	}{
+		{
+			name:        "verbose hidden by default",
+			include:     false,
+			wantEntries: 2,
+			wantCounts:  map[string]int64{"span-a": 1, "span-b": 1},
+		},
+		{
+			name:        "IncludeVerbose returns every record",
+			include:     true,
+			wantEntries: 4,
+			wantCounts:  map[string]int64{"span-a": 2, "span-b": 2},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			page, err := NewLogsClient(srv.URL).SearchTraceLogs(context.Background(), searchTraceID, domain.LogSearchRequest{
+				SpanIDs:        []string{"span-a", "span-b"},
+				Start:          time.Unix(0, base),
+				End:            time.Unix(0, base+1000),
+				Limit:          10,
+				IncludeCounts:  true,
+				IncludeVerbose: tc.include,
+			})
+			if err != nil {
+				t.Fatalf("SearchTraceLogs: %v", err)
+			}
+			if len(page.Entries) != tc.wantEntries {
+				t.Fatalf("entries = %d, want %d (%+v)", len(page.Entries), tc.wantEntries, page.Entries)
+			}
+			for spanID, want := range tc.wantCounts {
+				if page.Counts[spanID] != want {
+					t.Fatalf("counts[%q] = %d, want %d (all=%v)", spanID, page.Counts[spanID], want, page.Counts)
+				}
+			}
+			// The Verbose flag rides the returned entries.
+			for _, e := range page.Entries {
+				want := strings.Contains(e.Line, "verbose")
+				if e.Verbose != want {
+					t.Fatalf("entry %q verbose = %v, want %v", e.Line, e.Verbose, want)
+				}
+			}
+		})
+	}
+}
+
+// TestSearchTraceLogsEmptySpanSet pins the nil-vs-empty contract: a non-nil
+// empty span set filters everything out (an all-internal trace at root focus),
+// while a nil set means "no span filter".
+func TestSearchTraceLogsEmptySpanSet(t *testing.T) {
+	base := time.Now().Add(-time.Hour).UnixNano()
+	records := []searchRecord{
+		{ts: base + 100, spanID: "span-a", line: "a line"},
+		{ts: base + 200, spanID: "span-b", line: "b line"},
+	}
+	srv := lokiSearchServer(t, records)
+	defer srv.Close()
+
+	client := NewLogsClient(srv.URL)
+	empty, err := client.SearchTraceLogs(context.Background(), searchTraceID, domain.LogSearchRequest{
+		SpanIDs: []string{},
+		Start:   time.Unix(0, base),
+		End:     time.Unix(0, base+1000),
+		Limit:   10,
+	})
+	if err != nil {
+		t.Fatalf("empty span set: %v", err)
+	}
+	if len(empty.Entries) != 0 {
+		t.Fatalf("entries = %+v, want none (an empty non-nil span set filters everything)", empty.Entries)
+	}
+	if empty.Entries == nil {
+		t.Fatal("entries is nil, want an empty slice (JSON contract: entries: [])")
+	}
+	if empty.Next != 0 {
+		t.Fatalf("next = %d, want 0", empty.Next)
+	}
+
+	all, err := client.SearchTraceLogs(context.Background(), searchTraceID, domain.LogSearchRequest{
+		SpanIDs: nil,
+		Start:   time.Unix(0, base),
+		End:     time.Unix(0, base+1000),
+		Limit:   10,
+	})
+	if err != nil {
+		t.Fatalf("nil span set: %v", err)
+	}
+	if len(all.Entries) != 2 {
+		t.Fatalf("entries = %d, want 2 (nil span set means no filter)", len(all.Entries))
+	}
+}

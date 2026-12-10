@@ -75,6 +75,11 @@ in-flight trace.
 - Spans whose finish record arrives late are unaffected: they already carry a
   terminal status and are never rewritten.
 - No config key, API field, or endpoint changes; the JSON shape is unchanged.
+- `handleTracesDetail` now prefers `trace_meta.DurationMS` over the
+  Tempo-derived duration for a terminal trace (Tempo's trace-by-ID response can
+  lack the root finish record) and backfills the root span's duration **before**
+  `FinalizeSpanStatuses`, so the finalizer's trace window is the corrected one
+  (ADR-067).
 
 ## Cross-references
 

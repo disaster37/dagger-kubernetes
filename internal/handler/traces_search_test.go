@@ -67,6 +67,7 @@ func TestHandleTracesSearch(t *testing.T) {
 		wantLimit         int
 		wantNext          int64
 		wantIncludeCounts bool
+		wantVerbose       bool
 		wantCounts        map[string]int64
 	}{
 		{
@@ -76,6 +77,7 @@ func TestHandleTracesSearch(t *testing.T) {
 			repoPage:          domain.LogSearchPage{Entries: []domain.LogEntry{{Line: "an error"}}, Next: 42, Counts: map[string]int64{"child": 1}},
 			wantCode:          http.StatusOK,
 			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
 			wantLimit:         defaultTraceSearchLimit,
 			wantNext:          42,
 			wantIncludeCounts: true,
@@ -88,6 +90,7 @@ func TestHandleTracesSearch(t *testing.T) {
 			repoPage:          domain.LogSearchPage{Entries: []domain.LogEntry{{Line: "an error"}}},
 			wantCode:          http.StatusOK,
 			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
 			wantLimit:         defaultTraceSearchLimit,
 			wantIncludeCounts: false,
 		},
@@ -98,7 +101,7 @@ func TestHandleTracesSearch(t *testing.T) {
 			repoPage:          domain.LogSearchPage{},
 			wantCode:          http.StatusOK,
 			wantCalls:         1,
-			wantSpanID:        nil, // root focus = whole trace
+			wantSpanID:        []string{"root", "child"}, // root focus = all non-internal spans
 			wantIncludeCounts: true,
 		},
 		{
@@ -112,6 +115,48 @@ func TestHandleTracesSearch(t *testing.T) {
 			wantIncludeCounts: true,
 		},
 		{
+			name:              "verbose=1 includes verbose records",
+			query:             "?verbose=1",
+			trace:             searchTraceTree(),
+			repoPage:          domain.LogSearchPage{},
+			wantCode:          http.StatusOK,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantIncludeCounts: true,
+			wantVerbose:       true,
+		},
+		{
+			name:              "verbose=true includes verbose records",
+			query:             "?verbose=true",
+			trace:             searchTraceTree(),
+			repoPage:          domain.LogSearchPage{},
+			wantCode:          http.StatusOK,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantIncludeCounts: true,
+			wantVerbose:       true,
+		},
+		{
+			name:              "verbose absent hides verbose records",
+			query:             "?q=x",
+			trace:             searchTraceTree(),
+			repoPage:          domain.LogSearchPage{},
+			wantCode:          http.StatusOK,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantIncludeCounts: true,
+		},
+		{
+			name:              "verbose garbage hides verbose records",
+			query:             "?verbose=maybe",
+			trace:             searchTraceTree(),
+			repoPage:          domain.LogSearchPage{},
+			wantCode:          http.StatusOK,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantIncludeCounts: true,
+		},
+		{
 			name:      "unknown span",
 			query:     "?span_id=nope",
 			trace:     searchTraceTree(),
@@ -121,6 +166,15 @@ func TestHandleTracesSearch(t *testing.T) {
 		{
 			name:      "trace not found",
 			query:     "?span_id=child",
+			traceErr:  domain.ErrNotFound,
+			wantCode:  http.StatusNotFound,
+			wantCalls: 0,
+		},
+		{
+			// No unfiltered fallback: without the tree the panel cannot attribute
+			// logs, and returning them is the leak being fixed.
+			name:      "trace not found without span_id",
+			query:     "",
 			traceErr:  domain.ErrNotFound,
 			wantCode:  http.StatusNotFound,
 			wantCalls: 0,
@@ -153,6 +207,7 @@ func TestHandleTracesSearch(t *testing.T) {
 			repoErr:           fmt.Errorf("%w: bad", domain.ErrInvalidRegex),
 			wantCode:          http.StatusBadRequest,
 			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
 			wantIncludeCounts: true,
 		},
 		{
@@ -162,6 +217,7 @@ func TestHandleTracesSearch(t *testing.T) {
 			repoErr:           errors.New("loki down"),
 			wantCode:          http.StatusBadGateway,
 			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
 			wantIncludeCounts: true,
 		},
 		{
@@ -171,6 +227,7 @@ func TestHandleTracesSearch(t *testing.T) {
 			repoPage:          domain.LogSearchPage{},
 			wantCode:          http.StatusOK,
 			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
 			wantLimit:         maxTraceSearchLimit,
 			wantIncludeCounts: true,
 		},
@@ -181,6 +238,7 @@ func TestHandleTracesSearch(t *testing.T) {
 			repoPage:          domain.LogSearchPage{},
 			wantCode:          http.StatusOK,
 			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
 			wantLimit:         defaultTraceSearchLimit,
 			wantIncludeCounts: true,
 		},
@@ -209,6 +267,9 @@ func TestHandleTracesSearch(t *testing.T) {
 			}
 			if repo.lastReq.IncludeCounts != tc.wantIncludeCounts {
 				t.Fatalf("includeCounts = %v, want %v", repo.lastReq.IncludeCounts, tc.wantIncludeCounts)
+			}
+			if repo.lastReq.IncludeVerbose != tc.wantVerbose {
+				t.Fatalf("includeVerbose = %v, want %v", repo.lastReq.IncludeVerbose, tc.wantVerbose)
 			}
 			if len(repo.lastReq.SpanIDs) != len(tc.wantSpanID) {
 				t.Fatalf("spanIDs = %v, want %v", repo.lastReq.SpanIDs, tc.wantSpanID)
@@ -284,5 +345,31 @@ func TestParseSearchCursor(t *testing.T) {
 	}
 	if _, err := parseSearchCursor("-1"); err == nil {
 		t.Fatal("expected error for negative cursor")
+	}
+}
+
+// TestParseBoolParam pins the ?verbose= truthy vocabulary.
+func TestParseBoolParam(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want bool
+	}{
+		{"", false},
+		{"1", true},
+		{"true", true},
+		{"TRUE", true},
+		{" true ", true},
+		{"yes", true},
+		{"on", true},
+		{"Yes", true},
+		{"0", false},
+		{"false", false},
+		{"maybe", false},
+		{"no", false},
+	}
+	for _, tc := range tests {
+		if got := parseBoolParam(tc.raw); got != tc.want {
+			t.Fatalf("parseBoolParam(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
 	}
 }

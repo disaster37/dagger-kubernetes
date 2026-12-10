@@ -45,21 +45,28 @@ Loki fetch.
 and non-internal span IDs are collected. Internal spans
 (`dagger.io/ui.internal` or the name rules from `ci_steps.go`) are excluded, but
 their non-internal descendants are kept — mirroring the UI's log-ownership
-rules. `focus == ""` or `focus == root.SpanID` selects the whole trace (returns
-`nil`, meaning "no span filter"). A focus not present in the tree yields
-`found=false` → HTTP 404. The walk is depth-capped at `ciMaxAbsoluteDepth`
-(1024) to bound recursion (CWE-674).
+rules. `focus == ""` or `focus == root.SpanID` selects the whole trace and
+returns **every non-internal span ID** of the tree as a non-nil (possibly
+empty) slice — an empty slice means "filter to nothing", while `nil` means "no
+span filter" and is only used when the tree is absent (ADR-067; returning `nil`
+there leaked internal-span logs). Only internal spans narrow the set:
+`dagger.io/ui.encapsulate` is a render-time collapse rule and does not scope
+logs (ADR-067). A focus not present in the tree yields `found=false` → HTTP 404.
+The walk is depth-capped at `ciMaxAbsoluteDepth` (1024) to bound recursion
+(CWE-674).
 
-**Request.** `GET /api/v1/traces/:traceID/search?span_id=<base64>&q=<text>&mode=contains|regex&limit=<n>&cursor=<unixns>`.
+**Request.** `GET /api/v1/traces/:traceID/search?span_id=<base64>&q=<text>&mode=contains|regex&limit=<n>&cursor=<unixns>&verbose=1`.
 All query params are optional. `mode` defaults to `contains`; anything else is
 400. `limit` defaults to 500 and is capped at 2000. The window defaults to the
-last 24h.
+last 24h. `verbose` (`1|true|yes|on`, case-insensitive) includes
+`dagger.io/logs.verbose=true` records, which are hidden by default (ADR-067).
 
-**Response.** `{"entries":[{"timestamp":"...","line":"...","span_id":"..."}],"next":<unixns>,"counts":{"<span_id>":<n>}}`.
+**Response.** `{"entries":[{"timestamp":"...","line":"...","span_id":"...","verbose":true}],"next":<unixns>,"counts":{"<span_id>":<n>}}`.
 `next` is omitted (0) when Loki is exhausted. `counts` maps each span ID to the
 number of matching logs in the scanned window and is returned **only on the
-first page** (`cursor == 0`); load-more pages omit it. The client rolls the raw
-per-span counts up to the visible tree rows (see §4).
+first page** (`cursor == 0`); load-more pages omit it. `verbose` is present
+(`omitempty`) only on Dagger `-v` records. The client rolls the raw per-span
+counts up to the visible tree rows (see §4).
 
 **RE2 safety.** Go's `regexp` is RE2 (linear-time, no catastrophic
 backtracking), so the server is authoritative and safe. An invalid pattern is

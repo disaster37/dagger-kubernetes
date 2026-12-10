@@ -158,6 +158,7 @@ export interface TraceLogEntry {
   timestamp: string
   line: string
   span_id?: string
+  verbose?: boolean // dagger.io/logs.verbose=true record (hidden unless requested)
 }
 
 // --- Subtree-scoped log search (GET /api/v1/traces/:id/search) ---
@@ -170,6 +171,7 @@ export interface LogSearchRequest {
   mode?: LogSearchMode
   limit?: number
   cursor?: number
+  verbose?: boolean // ?verbose=1 — include verbose records (server default: hidden)
 }
 
 export interface LogSearchPage {

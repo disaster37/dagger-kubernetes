@@ -22,6 +22,15 @@
           regex
         </button>
       </div>
+      <div class="mode-toggle">
+        <button
+          :class="['mode-btn', verbose ? 'mode-active' : '']"
+          title="Show Dagger verbose (-v) log records"
+          @click="$emit('update:verbose', !verbose)"
+        >
+          verbose
+        </button>
+      </div>
       <span class="match-count">{{ totalShown }} shown</span>
       <UButton v-if="hasMore" size="xs" color="neutral" variant="outline" :loading="loading" @click="$emit('load-more')">
         Load more
@@ -80,11 +89,13 @@ const props = defineProps<{
   totalShown: number
   attribution: Map<string, { label: string; ownerSpanID: string }>
   newCount: number
+  verbose: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'update:query', value: string): void
   (e: 'update:mode', value: LogSearchMode): void
+  (e: 'update:verbose', value: boolean): void
   (e: 'load-more'): void
   (e: 'retry'): void
   (e: 'select-span', ownerSpanID: string): void
