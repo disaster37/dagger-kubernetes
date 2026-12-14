@@ -27,7 +27,8 @@ Dagger spans can plausibly cross 5 MB.
 loss, but:
 
 - the relevant counters were reset / not captured at the time of the incident;
-- Tempo retention is 48 h, so the original trace is gone and cannot be
+- Tempo retention on the reference deployment is 48 h (the chart default is
+  `tempo.tempo.retention: 720h`), so the original trace is gone and cannot be
   re-read;
 - no `tempo_discarded_spans_total{reason="trace_too_large"}` delta or raw
   trace JSON from the incident was preserved.

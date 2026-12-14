@@ -546,9 +546,10 @@ func TestSearchTraceLogsLokiError(t *testing.T) {
 	}
 }
 
-// TestVerboseFromLine proves the dagger.io/logs.verbose attribute is decoded in
-// every shape Dagger/the collector can emit it in.
-func TestVerboseFromLine(t *testing.T) {
+// TestDecodeLogLineVerbose proves the dagger.io/logs.verbose attribute is
+// decoded in every shape Dagger/the collector can emit it in, on the real path:
+// one decode of the line, then the attribute reader.
+func TestDecodeLogLineVerbose(t *testing.T) {
 	tests := []struct {
 		name string
 		line string
@@ -569,8 +570,9 @@ func TestVerboseFromLine(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := verboseFromLine(tc.line); got != tc.want {
-				t.Fatalf("verboseFromLine(%q) = %v, want %v", tc.line, got, tc.want)
+			got := attrBoolValue(decodeLogLine(tc.line).Attributes[logVerboseAttr])
+			if got != tc.want {
+				t.Fatalf("verbose marker of %q = %v, want %v", tc.line, got, tc.want)
 			}
 		})
 	}
@@ -1423,6 +1425,77 @@ func TestSearchTraceLogsFillBudgetBound(t *testing.T) {
 	}
 }
 
+// TestSearchTraceLogsBudgetAtSliceEnd pins the completeness verdict when the
+// budget runs out exactly on the last slice. A scan that consumed every entry
+// of the window is complete with exact counts (regression: the budget break
+// used to precede the window-coverage check, so a fully covered window was
+// reported as scan_budget), while a budget spent mid-slice stays incomplete.
+func TestSearchTraceLogsBudgetAtSliceEnd(t *testing.T) {
+	base := time.Now().Add(-time.Hour).UnixNano()
+
+	tests := []struct {
+		name         string
+		total        int
+		wantScanned  int
+		wantCount    int64
+		wantComplete bool
+		wantReason   string
+	}{
+		{
+			// The window holds exactly one budget of raw entries: the fifth
+			// batch ends on the window's last entry and spends the budget.
+			name:         "budget ends exactly at the window end",
+			total:        logSearchMinScan,
+			wantScanned:  logSearchMinScan,
+			wantCount:    logSearchMinScan,
+			wantComplete: true,
+		},
+		{
+			// The same budget inside a longer window stops mid-slice.
+			name:        "budget spent mid-slice stays incomplete",
+			total:       20000,
+			wantScanned: logSearchMinScan,
+			wantCount:   logSearchMinScan,
+			wantReason:  domain.LogSearchReasonScanBudget,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			records := noisyRecords(base, tc.total, "span-a", "needle")
+			end := time.Unix(0, records[len(records)-1].ts)
+			srv := lokiSearchServer(t, records)
+			defer srv.Close()
+
+			page, err := NewLogsClient(srv.URL).SearchTraceLogs(context.Background(), searchTraceID, domain.LogSearchRequest{
+				Query:         "needle",
+				Mode:          domain.LogSearchContains,
+				Start:         time.Unix(0, base),
+				End:           end,
+				Limit:         10,
+				IncludeCounts: true,
+			})
+			if err != nil {
+				t.Fatalf("SearchTraceLogs: %v", err)
+			}
+			if len(page.Entries) != 10 {
+				t.Fatalf("entries = %d, want the 10-entry page", len(page.Entries))
+			}
+			if page.Scan.Scanned != tc.wantScanned {
+				t.Fatalf("scanned = %d, want %d (the whole budget)", page.Scan.Scanned, tc.wantScanned)
+			}
+			if page.Scan.Complete != tc.wantComplete {
+				t.Fatalf("complete = %v, want %v", page.Scan.Complete, tc.wantComplete)
+			}
+			if page.Scan.Reason != tc.wantReason {
+				t.Fatalf("reason = %q, want %q", page.Scan.Reason, tc.wantReason)
+			}
+			if page.Counts["span-a"] != tc.wantCount {
+				t.Fatalf("counts = %v, want exactly %d for span-a", page.Counts, tc.wantCount)
+			}
+		})
+	}
+}
+
 // TestSearchTraceLogsCountsComplete pins exact counts when the whole window was
 // covered: Scan.Complete is true and Counts sums to every match.
 func TestSearchTraceLogsCountsComplete(t *testing.T) {
@@ -1745,9 +1818,17 @@ func TestSearchTraceLogsDegradesAfterProgress(t *testing.T) {
 
 // TestSearchTraceLogsConcurrentScansBounded proves the per-process semaphore: six
 // concurrent searches against a blocking Loki keep at most
-// logSearchMaxConcurrent calls in flight.
+// logSearchMaxConcurrent calls in flight, and the fifth request only starts once
+// a slot is released. The saturation is signalled by the fake Loki itself rather
+// than polled, so the test has no timing window.
 func TestSearchTraceLogsConcurrentScansBounded(t *testing.T) {
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock) // never leave a handler blocked if an assertion fails
+
+	saturated := make(chan struct{})
+	var satOnce sync.Once
 	var (
 		mu       sync.Mutex
 		inFlight int
@@ -1759,12 +1840,16 @@ func TestSearchTraceLogsConcurrentScansBounded(t *testing.T) {
 		if inFlight > maxSeen {
 			maxSeen = inFlight
 		}
+		atCapacity := inFlight >= logSearchMaxConcurrent
 		mu.Unlock()
 		defer func() {
 			mu.Lock()
 			inFlight--
 			mu.Unlock()
 		}()
+		if atCapacity {
+			satOnce.Do(func() { close(saturated) })
+		}
 		select {
 		case <-release:
 		case <-r.Context().Done():
@@ -1792,18 +1877,23 @@ func TestSearchTraceLogsConcurrentScansBounded(t *testing.T) {
 		}(i)
 	}
 
-	// Wait (briefly) for the semaphore to saturate; then let every call finish.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		mu.Lock()
-		got := inFlight
-		mu.Unlock()
-		if got >= logSearchMaxConcurrent || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	// Wait until the fake Loki holds logSearchMaxConcurrent calls: every slot of
+	// the semaphore is taken, so the two remaining scans are still queued.
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-saturated:
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %d in-flight Loki calls", logSearchMaxConcurrent)
 	}
-	close(release)
+	mu.Lock()
+	got := inFlight
+	mu.Unlock()
+	if got != logSearchMaxConcurrent {
+		t.Fatalf("in-flight Loki calls = %d while saturated, want exactly %d", got, logSearchMaxConcurrent)
+	}
+
+	unblock()
 	wg.Wait()
 
 	for i, err := range errs {

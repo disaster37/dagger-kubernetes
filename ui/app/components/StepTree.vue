@@ -421,6 +421,15 @@ watch(
   }
 )
 
+// One refetch per verbose change, whatever its source: the toggle (setVerbose),
+// back/forward or an in-app link (the composable's query sync). router.replace
+// echoes our own toggle, but the composable's equality guard leaves the ref
+// untouched then, so no second fetch runs. Not immediate: onMounted loads the
+// first page.
+watch(verbose, () => {
+  void resetAndLoad()
+})
+
 onMounted(() => {
   nowTimer = window.setInterval(() => {
     now.value = Date.now()
@@ -526,7 +535,6 @@ function onModeChange(value: LogSearchMode) {
 
 function onVerboseChange(value: boolean) {
   setVerbose(value)
-  void resetAndLoad()
 }
 
 function onPinnedChange(p: boolean) {

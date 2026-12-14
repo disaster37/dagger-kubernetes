@@ -323,6 +323,7 @@ type searchScan struct {
 	cursor    int64
 	scanned   int  // raw entries examined, filtered or not
 	budget    int  // raw entries this scan may examine in total (lowered when counting)
+	sliceDone bool // the slice just scanned was consumed to its last entry
 	exhausted bool // every slice of the window was scanned
 }
 
@@ -341,6 +342,13 @@ func (s *searchScan) run(ctx context.Context, endNs int64) (domain.LogSearchPage
 			}
 			return domain.LogSearchPage{}, err // nothing examined: handler maps 504/502
 		}
+		if sl.End > endNs && s.sliceDone {
+			// The last slice was consumed to its end: the window is covered even
+			// when the budget ran out exactly here, so the counts are exact. A
+			// stop mid-slice (or a budget-clamped full batch) leaves sliceDone
+			// false and stays incomplete below.
+			s.exhausted = true
+		}
 		if stop || s.scanned >= s.budget {
 			// The page filled without counting, or the budget cut this slice:
 			// either way the rest of the window was not examined, so the scan
@@ -348,36 +356,36 @@ func (s *searchScan) run(ctx context.Context, endNs int64) (domain.LogSearchPage
 			break
 		}
 		s.cursor = sl.End // the next slice starts at exactly the half-open boundary
-		if sl.End > endNs {
-			s.exhausted = true // whole window covered
-		}
 	}
 	return s.page(), nil
 }
 
 // scanSlice pages one half-open slice [sl.Start, sl.End) in Loki batches and
 // reports whether the whole scan must stop: the page filled without counting,
-// or the raw-entry budget is spent.
+// or the raw-entry budget is spent. It also records in the sliceDone field
+// whether the slice itself was consumed: only a batch that reached the slice
+// boundary, came back short, or came back empty proves the slice is exhausted,
+// which is what lets run() report a budget stop on the last slice as complete.
+// A batch clamped to the remaining budget that returned exactly its size proves
+// nothing, and a page filled without counting stops mid-slice by definition.
 func (s *searchScan) scanSlice(ctx context.Context, sl lokiSlice) (stop bool, err error) {
+	s.sliceDone = false
 	// Loki's end param is inclusive: query [a, b) as [a, b-1] so an entry on a
 	// slice boundary belongs to exactly one slice.
 	sliceEndIncl := sl.End - 1
 	for {
 		remaining := s.budget - s.scanned
 		if remaining <= 0 {
-			return true, nil // budget spent
+			// Budget spent inside the slice: the slice is not proven done.
+			return true, nil
 		}
 		batch := logSearchBatch
-		clamped := remaining < batch
-		if clamped {
-			batch = remaining
+		if remaining < batch {
+			batch = remaining // clamp the last batch to the budget
 		}
 		raw, err := s.client.queryRawLogs(ctx, s.traceID, s.cursor, time.Unix(0, sliceEndIncl), batch)
 		if err != nil {
 			return false, err
-		}
-		if len(raw) == 0 {
-			return false, nil // slice exhausted; a LATER slice may still hold entries
 		}
 
 		// The per-stream append in queryRawLogs is not globally sorted; sort
@@ -395,19 +403,21 @@ func (s *searchScan) scanSlice(ctx context.Context, sl lokiSlice) (stop bool, er
 			// total raw entries bounded by logSearchCountScan and accept
 			// partial counts rather than stalling the page.
 			s.capCountingBudget()
-			if s.scanned >= s.budget {
-				return true, nil
-			}
 		}
-		if clamped || len(raw) < batch {
-			// A short batch means the slice is exhausted; a budget-clamped
-			// batch may not be, but the caller stops on the budget either way.
+		if len(raw) < batch {
+			// Loki answered short (or empty): the slice holds nothing past
+			// this batch, so it is done even when the budget ends here.
+			s.sliceDone = true
 			return false, nil
 		}
 		s.cursor = s.state.lastRawTs + 1
 		if s.cursor > sliceEndIncl {
-			return false, nil // boundary: entries at sl.End belong to the next slice
+			// Boundary reached: entries at sl.End belong to the next slice.
+			s.sliceDone = true
+			return false, nil
 		}
+		// A full batch that stopped short of the boundary proves nothing about
+		// the slice end; a spent budget ends the slice at the next iteration.
 	}
 }
 
@@ -674,12 +684,6 @@ func (v *lokiLogValue) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// spanIDOf returns the span ID for one log entry, decoding the line when the
-// structured metadata and the stream label carry none.
-func spanIDOf(stream map[string]string, entry lokiLogValue) string {
-	return spanIDFromRecord(stream, entry, decodeLogLine(entry.Line))
-}
-
 // spanIDFromRecord resolves the span-ID precedence for one entry: structured
 // metadata, then the legacy stream label, then the record-level span id of the
 // already-decoded line. The collector no longer promotes span_id to a Loki
@@ -699,20 +703,6 @@ func spanIDFromRecord(stream map[string]string, entry lokiLogValue, rec logLineR
 		return normalizeSpanID(id)
 	}
 	return normalizeSpanID(rec.SpanID)
-}
-
-// spanIDFromLine extracts the record-level span id embedded in a lokiexporter
-// JSON log line ("spanid"). Returns "" when the line is not JSON or has no
-// span id.
-func spanIDFromLine(line string) string {
-	return decodeLogLine(line).SpanID
-}
-
-// verboseFromLine reports whether a Loki JSON log line carries
-// attributes["dagger.io/logs.verbose"] == true. Non-JSON lines and records
-// without the attribute are never verbose.
-func verboseFromLine(line string) bool {
-	return attrBoolValue(decodeLogLine(line).Attributes[logVerboseAttr])
 }
 
 // attrBoolValue accepts a flat bool/string attribute or an OTLP AnyValue
