@@ -251,16 +251,18 @@ check(
   const start = Date.parse(T0)
   const now = start + 5_000
 
-  // The window is a function of the TRACE, never of wall-clock time: a terminal
-  // trace ends at start + duration_ms however long ago it ran.
+  // The window start is a function of the TRACE, never of wall-clock time. A
+  // terminal trace sends `start` only: `end` is left to the server
+  // (service.TraceLogWindow), whose nanosecond trace start resolves the exact
+  // tail the millisecond-precision UI would otherwise clip.
   const terminal = st.traceWindowNanos({ status: 'success', start_time: T0, duration_ms: 214056 }, now)
-  check('traceWindowNanos(terminal) = start..start+duration', terminal.start === start * 1e6 && terminal.end === (start + 214056) * 1e6, JSON.stringify(terminal))
+  check('traceWindowNanos(terminal) carries start, omits end', terminal.start === start * 1e6 && terminal.end === undefined, JSON.stringify(terminal))
 
   const failed = st.traceWindowNanos({ status: 'failed', start_time: T0, duration_ms: 123004 }, now)
-  check('traceWindowNanos(failed) = start..start+duration', failed.end === (start + 123004) * 1e6, JSON.stringify(failed))
+  check('traceWindowNanos(failed) carries start, omits end', failed.start === start * 1e6 && failed.end === undefined, JSON.stringify(failed))
 
-  // Terminal with no duration: `end` is omitted so the SERVER resolves a
-  // trace-stable end (span-tree max / bounded default) instead of "now".
+  // Terminal with no recorded duration: same shape, the server's observed-end
+  // fallback applies instead of "now".
   const noDuration = st.traceWindowNanos({ status: 'success', start_time: T0, duration_ms: 0 }, now)
   check('traceWindowNanos(terminal, duration 0) omits end', noDuration.start === start * 1e6 && noDuration.end === undefined, JSON.stringify(noDuration))
 
@@ -278,7 +280,8 @@ check(
     { spanID: 'span-1', q: 'boom', mode: 'contains', limit: 500, cursor: 42, verbose: true },
     start,
   )
-  check('buildLogSearchParams carries the trace window', params.start === start * 1e6 && params.end === (start + 5000) * 1e6, JSON.stringify(params))
+  // A terminal trace carries start only; the server resolves the end.
+  check('buildLogSearchParams carries the trace window', params.start === start * 1e6 && params.end === undefined, JSON.stringify(params))
   check(
     'buildLogSearchParams carries the search options',
     params.span_id === 'span-1' && params.q === 'boom' && params.mode === 'contains' && params.limit === 500 && params.cursor === 42 && params.verbose === true,

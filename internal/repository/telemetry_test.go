@@ -1077,32 +1077,61 @@ func TestLokiLogValueUnmarshal(t *testing.T) {
 	}
 }
 
-func TestSpanIDOf(t *testing.T) {
-	meta := lokiLogValue{Metadata: map[string]string{"span_id": "19364c238ec1f760"}}
-	if got := spanIDOf(map[string]string{"span_id": "stale"}, meta); got != "GTZMI47B92A=" {
-		t.Fatalf("metadata should win: %q", got)
+// TestSpanIDFromRecord pins the span-ID precedence on the real path: structured
+// metadata, then the legacy stream label, then the record-level "spanid" of the
+// decoded line, each normalised to Tempo's base64 form.
+func TestSpanIDFromRecord(t *testing.T) {
+	tests := []struct {
+		name   string
+		stream map[string]string
+		entry  lokiLogValue
+		want   string
+	}{
+		{
+			name:   "metadata wins over the stream label",
+			stream: map[string]string{"span_id": "stale"},
+			entry:  lokiLogValue{Metadata: map[string]string{"span_id": "19364c238ec1f760"}},
+			want:   "GTZMI47B92A=",
+		},
+		{
+			name:   "empty metadata falls back to the stream label",
+			stream: map[string]string{"span_id": "19364c238ec1f760"},
+			entry:  lokiLogValue{Metadata: map[string]string{"span_id": ""}},
+			want:   "GTZMI47B92A=",
+		},
+		{
+			name:   "stream label wins over the line",
+			stream: map[string]string{"span_id": "abc"},
+			entry:  lokiLogValue{Line: `{"body":"x","spanid":"19364c238ec1f760"}`},
+			want:   "abc",
+		},
+		{
+			name:  "line spanid is the fallback",
+			entry: lokiLogValue{Line: `{"body":"x","spanid":"19364c238ec1f760"}`},
+			want:  "GTZMI47B92A=",
+		},
+		{
+			name:  "non-json line carries no span id",
+			entry: lokiLogValue{Line: "plain text line"},
+			want:  "",
+		},
+		{
+			name: "empty entry",
+			want: "",
+		},
 	}
-	meta = lokiLogValue{Metadata: map[string]string{"span_id": ""}}
-	if got := spanIDOf(map[string]string{"span_id": "19364c238ec1f760"}, meta); got != "GTZMI47B92A=" {
-		t.Fatalf("label fallback: %q", got)
-	}
-	meta = lokiLogValue{Line: `{"body":"x","spanid":"19364c238ec1f760"}`}
-	if got := spanIDOf(map[string]string{"span_id": "abc"}, meta); got != "abc" {
-		t.Fatalf("label should win over line: %q", got)
-	}
-	if got := spanIDOf(map[string]string{}, meta); got != "GTZMI47B92A=" {
-		t.Fatalf("line json fallback: %q", got)
-	}
-	meta = lokiLogValue{Line: "plain text line"}
-	if got := spanIDOf(map[string]string{}, meta); got != "" {
-		t.Fatalf("non-json line: %q", got)
-	}
-	if got := spanIDOf(map[string]string{}, lokiLogValue{}); got != "" {
-		t.Fatalf("empty: %q", got)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := spanIDFromRecord(tc.stream, tc.entry, decodeLogLine(tc.entry.Line)); got != tc.want {
+				t.Fatalf("spanIDFromRecord(%v, %+v) = %q, want %q", tc.stream, tc.entry, got, tc.want)
+			}
+		})
 	}
 }
 
-func TestSpanIDFromLine(t *testing.T) {
+// TestDecodeLogLineSpanID pins the single-pass line decode the repository uses
+// to recover the record-level span id.
+func TestDecodeLogLineSpanID(t *testing.T) {
 	tests := []struct {
 		name string
 		line string
@@ -1115,8 +1144,8 @@ func TestSpanIDFromLine(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := spanIDFromLine(tc.line); got != tc.want {
-				t.Fatalf("spanIDFromLine(%q) = %q, want %q", tc.line, got, tc.want)
+			if got := decodeLogLine(tc.line).SpanID; got != tc.want {
+				t.Fatalf("decodeLogLine(%q).SpanID = %q, want %q", tc.line, got, tc.want)
 			}
 		})
 	}

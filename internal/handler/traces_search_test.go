@@ -72,6 +72,12 @@ func (s *stubTraceMetaRepo) Get(context.Context, string) (*domain.TraceMeta, err
 // ages. Truncated to the second to keep window comparisons exact.
 var searchTraceStart = time.Now().Add(-time.Hour).Truncate(time.Second)
 
+// wideWindowEndNs is a fixed unix-nanos bound far beyond logWindowLookback from
+// the epoch: ?start=1&end=<this> names a window of years that
+// resolveSearchWindow must narrow to its most recent logWindowLookback
+// (CWE-400). A fixed value keeps the expected start exact.
+const wideWindowEndNs = int64(1_800_000_000_000_000_000)
+
 // searchTraceTree is a terminal 5-second trace: its own log window is
 // [searchTraceStart, searchTraceStart+5s].
 func searchTraceTree() *domain.TraceInfo {
@@ -370,6 +376,21 @@ func TestHandleTracesSearch(t *testing.T) {
 			wantIncludeCounts: true,
 			wantStart:         timePtr(time.Unix(0, 111)),
 			wantEnd:           timePtr(time.Unix(0, 222)),
+		},
+		{
+			// CWE-400: a window of years is narrowed to its most recent
+			// logWindowLookback before it reaches the repository, which slices
+			// the span into upstream calls.
+			name:              "explicit window wider than the lookback is narrowed",
+			query:             fmt.Sprintf("?start=1&end=%d", wideWindowEndNs),
+			trace:             searchTraceTree(),
+			repoPage:          domain.LogSearchPage{},
+			wantCode:          http.StatusOK,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantIncludeCounts: true,
+			wantStart:         timePtr(time.Unix(0, wideWindowEndNs-int64(logWindowLookback))),
+			wantEnd:           timePtr(time.Unix(0, wideWindowEndNs)),
 		},
 		{
 			name:              "garbage start keeps the default",

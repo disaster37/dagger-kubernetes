@@ -415,17 +415,18 @@ export interface TraceWindowLike {
 
 // traceWindowNanos is the [start, end] log window (unix nanos) the panel sends:
 // the trace's OWN window, never a wall-clock lookback, so a pipeline opened days
-// later behaves exactly like one opened now. A terminal trace ends at
-// start + duration_ms; a terminal trace with no recorded duration omits `end` so
-// the server resolves a trace-stable end from the span tree (bounded default,
-// never "now"); a running trace ends at now; a missing start_time omits both and
-// lets the server fall back to its own resolution.
+// later behaves exactly like one opened now. A terminal trace sends its start
+// only and lets the server resolve the end (`service.TraceLogWindow`): the
+// browser only knows start_time and duration_ms at millisecond precision, so
+// computing start + duration here would clip up to 1 ms of the real tail the
+// server derives from the nanosecond trace start. A running trace ends at now; a
+// missing start_time omits both and lets the server fall back to its own
+// resolution.
 export function traceWindowNanos(trace: TraceWindowLike, now: number): { start?: number; end?: number } {
   const start = Date.parse(trace.start_time)
   if (Number.isNaN(start)) return {}
   const startNs = start * 1_000_000
   if (!isTerminalTraceStatus(trace.status)) return { start: startNs, end: now * 1_000_000 }
-  if (trace.duration_ms > 0) return { start: startNs, end: (start + trace.duration_ms) * 1_000_000 }
   return { start: startNs }
 }
 
