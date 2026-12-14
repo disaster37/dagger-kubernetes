@@ -59,8 +59,9 @@ like one opened right after the run; **history depth is bounded by retention**
 (Loki/Tempo retention on the reference deployment is 48 h), so a pipeline older
 than retention has no logs to show regardless of the query window and degrades
 honestly (empty entries — not an error loop). The UI mirrors this: it sends the
-trace window (`traceWindowNanos`), and for a terminal trace with no recorded
-duration it omits `end` so the server resolves the trace-stable end.
+trace's `start` via `traceWindowNanos`; a terminal trace carries `start` only —
+the server resolves the end (nanosecond-exact) via `service.TraceLogWindow` —
+and a missing `start_time` omits both.
 
 Explicit `?start=`/`?end=` unix-nanos params still override, **per side**.
 
