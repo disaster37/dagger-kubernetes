@@ -172,6 +172,14 @@ type TraceRepository interface {
 // mode is "regex" and the pattern does not compile.
 var ErrInvalidRegex = errors.New("invalid regex")
 
+// ErrLogUpstreamUnavailable is wrapped by LogRepository implementations when the
+// log backend (Loki) cannot be reached or answers with a non-200 status.
+var ErrLogUpstreamUnavailable = errors.New("log storage unavailable")
+
+// ErrLogQueryTimeout is wrapped when the log backend did not answer within the
+// query deadline (the per-request context deadline or the HTTP client timeout).
+var ErrLogQueryTimeout = errors.New("log query timed out")
+
 // LogSearchMode enumerates supported log text match modes.
 type LogSearchMode string
 
@@ -182,24 +190,50 @@ const (
 
 // LogSearchRequest is a subtree-scoped, text-filtered, paginated log query.
 type LogSearchRequest struct {
-	SpanIDs       []string      // nil = no span filter; non-nil (even empty) = only these spans' logs
-	Query         string        // text to match; empty = no text filter
-	Mode          LogSearchMode // LogSearchContains | LogSearchRegex
-	Start         time.Time     // inclusive window start (handler defaults to last 24h)
-	End           time.Time     // inclusive window end (handler defaults to now)
-	Limit         int           // max matching entries to return this page
-	Cursor        int64         // unix nanos; return entries strictly after this timestamp
-	IncludeCounts bool          // compute per-span matching counts (first page only)
+	SpanIDs []string      // nil = no span filter; non-nil (even empty) = only these spans' logs
+	Query   string        // text to match; empty = no text filter
+	Mode    LogSearchMode // LogSearchContains | LogSearchRegex
+	// Start/End are an inclusive window. The handler defaults it to the trace's
+	// own window (service.TraceLogWindow); the repository scans it in slices of
+	// at most logQuerySliceWindow.
+	Start         time.Time
+	End           time.Time
+	Limit         int   // max matching entries to return this page
+	Cursor        int64 // unix nanos; return entries strictly after this timestamp
+	IncludeCounts bool  // compute per-span matching counts (first page only)
 	// IncludeVerbose keeps dagger.io/logs.verbose=true records; default false
 	// hides them (opt-in via ?verbose=1 on GET /api/v1/traces/:id/search).
 	IncludeVerbose bool
 }
 
-// LogSearchPage is one page of subtree-scoped search results.
+// LogSearchScan reports how much of the requested window the repository
+// actually examined. Counts are exact only when Complete is true.
+type LogSearchScan struct {
+	Scanned  int    `json:"scanned"`
+	Complete bool   `json:"complete"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// LogSearchScan.Reason values: why a scan stopped before covering its window.
+// An empty Reason with Complete=false means the repository could not classify
+// the stop; Complete=true never carries a Reason.
+const (
+	LogSearchReasonPageFull   = "page_full"
+	LogSearchReasonScanBudget = "scan_budget"
+	LogSearchReasonTimeout    = "timeout"
+	LogSearchReasonUpstream   = "upstream"
+)
+
+// LogSearchPage is one page of subtree-scoped search results. Entries and Next
+// are exact. Counts is exact only when IncludeCounts was set AND Scan.Complete
+// is true; otherwise it is a lower bound over the part of the window the scan
+// actually reached (a caller that needs exact counts must page to exhaustion).
+// The SpanIDs nil-vs-empty scoping contract is unchanged.
 type LogSearchPage struct {
 	Entries []LogEntry       `json:"entries"`
 	Next    int64            `json:"next,omitempty"`   // cursor for the next page; 0 = no more
 	Counts  map[string]int64 `json:"counts,omitempty"` // span_id -> matching log count (first page only)
+	Scan    LogSearchScan    `json:"scan"`
 }
 
 type LogRepository interface {

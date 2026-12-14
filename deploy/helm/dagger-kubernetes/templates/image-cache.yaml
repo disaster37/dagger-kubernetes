@@ -7,9 +7,18 @@
 {{- if $tlsEnabled }}
 {{- $tlsSecret = required "imageCache.tls.enabled requires imageCache.tls.secretName (a Secret with tls.crt + tls.key valid for every mirror hostname, e.g. a wildcard *.<namespace>.svc cert)" .Values.imageCache.tls.secretName }}
 {{- end }}
+{{- $sync := .Values.imageCache.sync }}
+{{- $stream := $sync.stream }}
+{{- if $stream }}
+{{- if not $sync.onDemand }}{{ fail "imageCache.sync.stream requires imageCache.sync.onDemand=true" }}{{ end }}
+{{- if not $sync.tlsVerify }}{{ fail "imageCache.sync.stream requires imageCache.sync.tlsVerify=true (streamed bytes reach the client before their digest is verified)" }}{{ end }}
+{{- if le (int $sync.maxConcurrentStreams) 0 }}{{ fail "imageCache.sync.maxConcurrentStreams must be > 0 when imageCache.sync.stream is enabled" }}{{ end }}
+{{- if not $sync.writeTimeout }}{{ fail "imageCache.sync.writeTimeout is required when imageCache.sync.stream is enabled (it must cover the slowest blob pull)" }}{{ end }}
+{{- end }}
 {{- range (fromYamlArray (include "dagger-kubernetes.imageCacheRegistries" .)) }}
 {{- $name := printf "%s-%s-mirror" $root.Release.Name .slug }}
 {{- $configName := printf "%s-zot-config" $name }}
+{{- if and $stream (not (hasPrefix "https://" .remoteUrl)) }}{{ fail (printf "imageCache.sync.stream requires an https:// upstream URL (mirror %q has %q); set imageCache.sync.stream=false for plaintext upstreams" .slug .remoteUrl) }}{{ end }}
 {{- $s3Endpoint := "" }}
 {{- if eq $backend "s3" }}
 {{- $s3Endpoint = required (printf "imageCache.storage.s3.endpoint (or minio.enabled) is required for the s3 backend of mirror %q" .slug) (include "dagger-kubernetes.imageCacheS3Endpoint" $root) }}
@@ -48,15 +57,29 @@ data:
     {{- end }}
     {{- $syncRegistry := dict
       "urls" (list .remoteUrl)
-      "onDemand" $root.Values.imageCache.sync.onDemand
-      "tlsVerify" $root.Values.imageCache.sync.tlsVerify
-      "preserveDigest" $root.Values.imageCache.sync.preserveDigest
-      "maxRetries" $root.Values.imageCache.sync.maxRetries
-      "retryDelay" $root.Values.imageCache.sync.retryDelay }}
-    {{- if $root.Values.imageCache.sync.pollInterval }}
-    {{- $_ := set $syncRegistry "pollInterval" $root.Values.imageCache.sync.pollInterval }}
+      "onDemand" $sync.onDemand
+      "tlsVerify" $sync.tlsVerify }}
+    {{- if $stream }}
+    {{- $_ := set $syncRegistry "stream" true }}
+    {{- $_ := set $syncRegistry "maxConcurrentStreams" (int $sync.maxConcurrentStreams) }}
+    {{- else }}
+    {{- $_ := set $syncRegistry "preserveDigest" $sync.preserveDigest }}
+    {{- $_ := set $syncRegistry "maxRetries" $sync.maxRetries }}
+    {{- $_ := set $syncRegistry "retryDelay" $sync.retryDelay }}
+    {{- end }}
+    {{- if $sync.manifestCheckInterval }}
+    {{- $_ := set $syncRegistry "manifestCheckInterval" $sync.manifestCheckInterval }}
+    {{- end }}
+    {{- if $sync.manifestCheckTimeout }}
+    {{- $_ := set $syncRegistry "manifestCheckTimeout" $sync.manifestCheckTimeout }}
+    {{- end }}
+    {{- if $sync.pollInterval }}
+    {{- $_ := set $syncRegistry "pollInterval" $sync.pollInterval }}
     {{- end }}
     {{- $http := dict "address" "0.0.0.0" "port" "5000" "compat" (list "docker2s2") }}
+    {{- if $stream }}
+    {{- $_ := set $http "writeTimeout" $sync.writeTimeout }}
+    {{- end }}
     {{- if $tlsEnabled }}
     {{- $_ := set $http "tls" (dict "cert" "/etc/zot/tls/tls.crt" "key" "/etc/zot/tls/tls.key") }}
     {{- end }}
@@ -69,7 +92,8 @@ data:
         "enable" true
         "downloadDir" ($root.Values.imageCache.sync.downloadDir | default "/var/lib/registry/sync")
         "registries" (list $syncRegistry))) }}
-    {{- $config | toPrettyJson | nindent 4 }}
+    {{- $configJSON := $config | toPrettyJson }}
+    {{- $configJSON | nindent 4 }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -98,6 +122,10 @@ spec:
       dagger-kubernetes.io/registry: {{ .slug }}
   template:
     metadata:
+      annotations:
+        # Roll the pod when the rendered Zot config changes. ConfigMap-only
+        # changes do not restart a Deployment by themselves.
+        checksum/zot-config: {{ sha256sum $configJSON }}
       labels:
         app.kubernetes.io/name: {{ include "dagger-kubernetes.name" $root }}
         app.kubernetes.io/instance: {{ $root.Release.Name }}

@@ -1,6 +1,8 @@
 package observ
 
 import (
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -31,6 +33,12 @@ type Metrics struct {
 	OrgQuotaHardRejectedTotal     *prometheus.CounterVec
 	WebhookSignatureInvalid       *prometheus.CounterVec
 	GitHubTokenRefreshTotal       *prometheus.CounterVec
+
+	// Trace log search cost: how long a /search scan took and how many raw log
+	// entries it examined, labelled by the scan verdict (complete, page_full,
+	// scan_budget, timeout, upstream, error).
+	LogSearchDuration *prometheus.HistogramVec
+	LogSearchScanned  *prometheus.HistogramVec
 
 	// Raft lifecycle health (Task 6): leader/readiness, desired/current
 	// voter mismatch, drain timeouts, keyring/Secret publication failures,
@@ -67,6 +75,17 @@ func (m *Metrics) DeleteOrgSeries(orgID string) {
 	m.RemoteCacheLookupMisses.DeletePartialMatch(ns)
 	m.RemoteCacheExportedBundles.DeletePartialMatch(ns)
 	m.RemoteCacheStoredBytes.DeletePartialMatch(ns)
+}
+
+// ObserveLogSearch records one trace log search: its wall-clock duration and the
+// number of raw log entries it examined, both labelled with the scan outcome.
+// A nil Metrics is a no-op.
+func (m *Metrics) ObserveLogSearch(outcome string, duration time.Duration, scanned int) {
+	if m == nil {
+		return
+	}
+	m.LogSearchDuration.WithLabelValues(outcome).Observe(duration.Seconds())
+	m.LogSearchScanned.WithLabelValues(outcome).Observe(float64(scanned))
 }
 
 // NewMetrics builds the Metrics collectors and registers them on reg when
@@ -181,6 +200,17 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Total GitHub OAuth token refresh attempts by scope and result",
 		}, []string{"scope", "result"}),
 
+		LogSearchDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "dagger_kubernetes_log_search_duration_seconds",
+			Help:    "Duration of trace log search scans by outcome",
+			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30},
+		}, []string{"outcome"}),
+		LogSearchScanned: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "dagger_kubernetes_log_search_raw_entries_scanned",
+			Help:    "Raw log entries examined per trace log search by outcome",
+			Buckets: []float64{0, 1000, 2500, 5000, 10000, 25000, 50000},
+		}, []string{"outcome"}),
+
 		RaftLeaderPresent: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "dagger_kubernetes_raft_leader_present",
 			Help: "1 when this Raft node knows a leader, 0 otherwise",
@@ -248,6 +278,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.RemoteCacheStoredBytes,
 			m.WebhookSignatureInvalid,
 			m.GitHubTokenRefreshTotal,
+			m.LogSearchDuration,
+			m.LogSearchScanned,
 			m.OrgQuotaUsage,
 			m.OrgQuotaLimit,
 			m.OrgQuotaSoftExceededTotal,

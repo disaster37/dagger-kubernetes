@@ -874,9 +874,48 @@ generated mirror addresses are merged into the engine's `engine.json`
 
 Zot's `extensions.sync` fetches an upstream image on the first request
 (`onDemand: true`) and serves it from cache afterwards; there is **no TTL**.
-Invalidate explicitly with the admin image-cache prune (below). `http.compat:
-["docker2s2"]` + `preserveDigest: true` preserve upstream Docker manifest
-digests, so `@digest` pulls and prune-by-digest keep working.
+Invalidate explicitly with the admin image-cache prune (below).
+
+### Streaming cold pulls (default)
+
+The chart pins Zot `v2.1.24` and enables **streaming on-demand sync**
+(`imageCache.sync.stream: true`). On a cache miss Zot returns the upstream
+manifest immediately and serves each blob to the client while it downloads and
+commits it in the background, instead of blocking the manifest request until
+the whole image is copied. This matters for large images such as the Dagger
+engine (~550 MB): a blocking cold sync takes over a minute, while
+containerd/kubelet aborts a manifest request after 30 s without response
+headers (`net/http: timeout awaiting response headers`). Streaming keeps the
+first pull inside that deadline, so pre-warming a new engine tag is no longer
+required.
+
+Requirements and knobs:
+
+- `stream` requires `onDemand` and an `https://` upstream with
+  `tlsVerify: true`. The chart fails to render otherwise. Set
+  `imageCache.sync.stream: false` for a plaintext custom upstream.
+- Streaming is incompatible with `maxRetries`/`retryDelay`; the chart omits
+  them while `stream` is true.
+- `imageCache.sync.writeTimeout` (default `30m`) maps to `http.writeTimeout`
+  and must cover the slowest blob pull: a streamed blob is sent within one
+  response, so a shorter deadline cuts the client off mid-blob.
+- `imageCache.sync.maxConcurrentStreams` (default `512`) caps concurrent
+  distinct blobs, not images. One blob past the cap aborts the whole stream and
+  falls back to a blocking on-demand sync, so the cap must exceed the layer
+  count of the largest mirrored image. Current Dagger engine images have about
+  125 layers; `512` leaves headroom for several concurrent cold pulls.
+- `imageCache.sync.manifestCheckInterval` defaults to `-1s`: a tag that is
+  already cached is served without contacting upstream, even after a restart.
+  This matches the no-TTL contract and avoids blocking a pull on an upstream
+  check; prune the tag to pick up a repushed upstream tag. Set it to `0` to
+  check upstream on every request, or a positive duration to throttle checks.
+- `imageCache.sync.manifestCheckTimeout` (default `10s`) bounds the upstream
+  manifest check; past it a locally stored manifest is served.
+
+`http.compat: ["docker2s2"]` keeps Docker media types. Streaming never converts
+a manifest, so the streamed digest always matches the committed copy
+(`preserveDigest` is deprecated and ignored when streaming). `@digest` pulls and
+prune-by-digest keep working.
 
 ### Presets and custom registries
 
@@ -2584,6 +2623,13 @@ persistent volumes. **Retention**: the supervisor's history purge does not
 delete spans; set `tempo.retention` (Helm `tempo.tempo.retention`) to match or
 exceed `history.gc.max_age` so spans age out alongside the supervisor-side
 purge of trace metadata, logs, and metrics.
+**Per-trace size**: Tempo refuses, skips, or partially drops a trace larger
+than `max_bytes_per_trace` (5 MB by default), which can truncate a very large
+Dagger run and lose its root finish record. The chart raises the bound to
+32 MB (`tempo.tempo.overrides.defaults.global.max_bytes_per_trace`) as a
+memory-protection limit, not a size target; raise it if your pipelines
+legitimately exceed it, and watch Tempo's memory and volume. See
+[ADR-070](design/ADR-070-tempo-trace-size-and-duration-policy.md).
 
 ### Grafana Loki
 Log aggregation backend. Stores OTLP logs. Exposes the Loki HTTP API on port
@@ -2781,21 +2827,56 @@ Features:
   dot, name, live duration, "logs for this step and its descendants" subtitle)
   and above the child rows, and the header's chevron collapses it. The panel
   pages beyond the 1000-line whole-trace cap via the server-side search endpoint.
+  Log queries are scoped to **the trace's own window** (start + the trace
+  duration, else the latest observed span end, else a bounded 1 h default — a
+  function of the trace, never of the current time) and the server scans that
+  window in bounded ≤ 5-minute Loki slices, so a 29-minute trace renders its
+  first page in about a second instead of timing out. History depth is bounded
+  by log retention (48 h here), so an older pipeline shows an empty panel rather
+  than an error; `start`/`end` (unix nanoseconds) narrow the window further.
   Every log line carries a clickable **step badge** naming the visible row that
   owns it; clicking the badge scrolls to and briefly flashes that row. Logs that
   cannot be attributed (internal span, empty/unknown span, span outside the
   current focus) show a muted "unattributed" badge. Each step row shows a
   **matching-log count badge** (query-aware, from the first search page);
-  clicking it zooms into that step, and the breadcrumb zooms back out.
+  clicking it zooms into that step, and the breadcrumb zooms back out. A badge
+  is exact only when the response's `scan.complete` is true; a scan that stopped
+  early (its adaptive fill budget, a full page, or a Loki deadline) renders
+  `N+` — "at least N matching logs" — instead of a total it did not compute
+  (see [ADR-069](design/ADR-069-bounded-trace-log-search-fill.md)). For the same
+  reason an empty partial result reads "No matches in the scanned portion — load
+  more to continue" rather than claiming the level has no logs.
 - **Log search** — a keyword (contains) or regex search box scoped to the
   current level. Matching is server-side (`GET /api/v1/traces/:id/search`,
   RE2-safe) and results are highlighted with `<mark>` (never `v-html`); a
   "Load more" button pages through further results. The first page also returns
-  per-span matching `counts` that drive the step-row count badges. An invalid
+  per-span matching `counts` that drive the step-row count badges, plus a `scan`
+  object (`scanned` raw entries, `complete`, and a `reason` of
+  `page_full`/`scan_budget`/`timeout`/`upstream`). `counts` is exact only when
+  `scan.complete`; otherwise it is a lower bound marked `N+` in the UI, and an
+  empty partial page offers "Load more" instead of declaring no matches. The
+  server fills a page over an adaptive raw-entry budget —
+  `clamp(100 × limit, 5000, 50000)` entries, re-checked before every Loki call —
+  and runs at most four concurrent scans per process, so a root-focus search on
+  a large trace finds matches without unbounded Loki load
+  (see [ADR-069](design/ADR-069-bounded-trace-log-search-fill.md)). An invalid
   regex is reported inline without calling the API. The `verbose` query param
-  (`?verbose=1|true|yes|on`, case-insensitive) includes
-  `dagger.io/logs.verbose=true` records, which are hidden by default (the panel
-  exposes the same switch as a **verbose** toggle).
+  includes `dagger.io/logs.verbose=true` records, hidden by default — the server
+  accepts `1|true|yes|on`, and the UI additionally honours `0|false` to force
+  them off. The panel exposes the same switch as a **verbose** toggle, and the
+  choice is **persistent**: an explicit `?verbose=` wins, else the browser
+  remembers the last toggle (`localStorage["dagger_kubernetes_logs_verbose"]`
+  holds `1`/`0`), else records stay hidden. Toggling writes both the URL (via a
+  replace, keeping the other query params) and the stored preference, so it
+  survives zoom, navigation, reloads and back/forward on the same browser;
+  following a deep link with `?verbose=0` (or `1`) does not overwrite the stored
+  default, and `?verbose=0` is the way to force verbose off once it has been
+  turned on.
+  Search and log fetches use a 60 s browser timeout (server verdict ≤ 25 s), so
+  a slow backend surfaces the server's own message — a **504** for a query
+  deadline ("narrow the window with start/end and retry") or a **502** when log
+  storage is unavailable — with a working **Retry**, never an aborted request
+  or a misleading "not found".
 - **Services** — a summary card above the steps lists host-tunnel services
   (`dagger.Up()` / `service.Up()` / `--up`). Detection is robust: a span is a
   service when its name matches the tunable `SERVICE_SPAN_NAMES` set
@@ -2900,8 +2981,8 @@ Features:
 | `GET /api/v1/traces` | Scoped pipeline list. Optional filters: `group_id` (admin, repeatable, `unassigned` keyword), `ci_repo` (case-insensitive substring on `ci_repo`/`project_name`), `user` (case-insensitive substring on `username`), `limit`. |
 | `GET /api/v1/traces/live` | SSE re-fetch signal stream for the pipeline list (`{"type":"pipelines_update"}`; header or `?token=` auth, no payload data). |
 | `GET /api/v1/traces/:id` | Reconstructed span tree + status/duration/owner. A finished trace (success / failed) reports no `running` span: spans whose Dagger CLI finish record never arrived are closed with the trace status and their duration is backfilled from the trace window. For a terminal trace `duration_ms` prefers the larger `trace_meta` value over the Tempo-derived duration (and the root span's duration is backfilled to match). |
-| `GET /api/v1/traces/:id/logs` | Per-span logs (Loki). |
-| `GET /api/v1/traces/:id/search` | Subtree-scoped, text-filtered, paginated log search (`span_id`, `q`, `mode=contains\|regex`, `limit`, `cursor`, `verbose`). `verbose` (`1\|true\|yes\|on`) includes `dagger.io/logs.verbose=true` records (hidden by default). The first page also returns per-span matching `counts`. |
+| `GET /api/v1/traces/:id/logs` | Per-span logs (Loki). Window defaults to the trace's own (see the log panel); `start`/`end` (unix ns) override it per side and `limit` (default 1000, max 5000) caps the entries. Scanned in bounded ≤ 5-minute slices; an upstream timeout answers 504 and any other upstream failure 502 (never 404). |
+| `GET /api/v1/traces/:id/search` | Subtree-scoped, text-filtered, paginated log search (`span_id`, `q`, `mode=contains\|regex`, `limit`, `cursor`, `verbose`, `start`, `end`). `verbose` (`1\|true\|yes\|on`) includes `dagger.io/logs.verbose=true` records (hidden by default). The first page also returns per-span matching `counts`, exact only when the `scan` object reports `complete: true` (otherwise a lower bound), plus `scan` = `{scanned, complete, reason?}` with `reason` `page_full\|scan_budget\|timeout\|upstream`. The window defaults to the trace's own; `start`/`end` (unix ns) override it per side. The scan is sliced (≤ 5-minute Loki calls), fills over an adaptive raw-entry budget (`clamp(100×limit, 5000, 50000)`) checked before every Loki call, and runs at most 4 concurrent scans per process, so long traces stay fast; a query deadline answers 504 and any other upstream failure 502. |
 | `GET /api/v1/traces/:id/live` | SSE re-fetch signal stream. |
 | `GET /api/v1/traces/:id/url` | Self-hosted pipeline-view URL. |
 | `GET /api/v1/traces/:id/metrics` | Trace-scoped engine resource metrics (cAdvisor). |

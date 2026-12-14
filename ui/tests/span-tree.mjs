@@ -245,6 +245,99 @@ check(
   )
 }
 
+// --- trace log window (ADR-068) ------------------------------------------
+
+{
+  const start = Date.parse(T0)
+  const now = start + 5_000
+
+  // The window is a function of the TRACE, never of wall-clock time: a terminal
+  // trace ends at start + duration_ms however long ago it ran.
+  const terminal = st.traceWindowNanos({ status: 'success', start_time: T0, duration_ms: 214056 }, now)
+  check('traceWindowNanos(terminal) = start..start+duration', terminal.start === start * 1e6 && terminal.end === (start + 214056) * 1e6, JSON.stringify(terminal))
+
+  const failed = st.traceWindowNanos({ status: 'failed', start_time: T0, duration_ms: 123004 }, now)
+  check('traceWindowNanos(failed) = start..start+duration', failed.end === (start + 123004) * 1e6, JSON.stringify(failed))
+
+  // Terminal with no duration: `end` is omitted so the SERVER resolves a
+  // trace-stable end (span-tree max / bounded default) instead of "now".
+  const noDuration = st.traceWindowNanos({ status: 'success', start_time: T0, duration_ms: 0 }, now)
+  check('traceWindowNanos(terminal, duration 0) omits end', noDuration.start === start * 1e6 && noDuration.end === undefined, JSON.stringify(noDuration))
+
+  const running = st.traceWindowNanos({ status: 'running', start_time: T0, duration_ms: 0 }, now)
+  check('traceWindowNanos(running) ends at now', running.start === start * 1e6 && running.end === now * 1e6, JSON.stringify(running))
+
+  const noStart = st.traceWindowNanos({ status: 'success', start_time: '', duration_ms: 1000 }, now)
+  check('traceWindowNanos(missing start_time) omits both', noStart.start === undefined && noStart.end === undefined, JSON.stringify(noStart))
+}
+
+{
+  const start = Date.parse(T0)
+  const params = st.buildLogSearchParams(
+    { status: 'success', start_time: T0, duration_ms: 5000 },
+    { spanID: 'span-1', q: 'boom', mode: 'contains', limit: 500, cursor: 42, verbose: true },
+    start,
+  )
+  check('buildLogSearchParams carries the trace window', params.start === start * 1e6 && params.end === (start + 5000) * 1e6, JSON.stringify(params))
+  check(
+    'buildLogSearchParams carries the search options',
+    params.span_id === 'span-1' && params.q === 'boom' && params.mode === 'contains' && params.limit === 500 && params.cursor === 42 && params.verbose === true,
+    JSON.stringify(params),
+  )
+  const bare = st.buildLogSearchParams({ status: 'running', start_time: T0, duration_ms: 0 }, { mode: 'regex', limit: 10 }, start + 1000)
+  check('buildLogSearchParams leaves undefined options unset', bare.q === undefined && bare.cursor === undefined && bare.end === (start + 1000) * 1e6, JSON.stringify(bare))
+}
+
+{
+  const cases = [
+    ['504 server message', { response: { status: 504, data: { message: 'log query timed out; narrow the window with start/end and retry' } } }, 'log query timed out; narrow the window with start/end and retry'],
+    ['502 server message', { response: { status: 502, data: { message: 'log storage unavailable; retry shortly' } } }, 'log storage unavailable; retry shortly'],
+    ['400 server message', { response: { status: 400, data: { message: 'invalid regex' } } }, 'invalid regex'],
+    ['ECONNABORTED', { code: 'ECONNABORTED', response: undefined }, 'Log search timed out; narrow the window with start/end and retry.'],
+    ['ETIMEDOUT', { code: 'ETIMEDOUT' }, 'Log search timed out; narrow the window with start/end and retry.'],
+    ['empty message falls back', { response: { status: 500, data: { message: '' } } }, 'Failed to search logs'],
+    ['unknown error', new Error('boom'), 'Failed to search logs'],
+    ['null', null, 'Failed to search logs'],
+  ]
+  for (const [name, err, want] of cases) {
+    const got = st.logSearchErrorMessage(err)
+    check(`logSearchErrorMessage(${name})`, got === want, got)
+  }
+}
+
+// --- match-count badges / empty hints (partial scan) ----------------------
+
+{
+  const cases = [
+    ['complete small count', [12, true], '12'],
+    ['partial small count', [12, false], '12+'],
+    ['complete large count', [1500, true], '1.5k'],
+    ['partial large count', [1500, false], '1.5k+'],
+    ['complete zero', [0, true], '0'],
+    ['partial zero', [0, false], '0+'],
+  ]
+  for (const [name, args, want] of cases) {
+    const got = st.formatMatchCount(...args)
+    check(`formatMatchCount(${name})`, got === want, got)
+  }
+}
+
+{
+  const cases = [
+    ['partial + more wins over the query', ['boom', true, false], 'No matches in the scanned portion — load more to continue'],
+    ['partial + more without a query', ['', true, false], 'No matches in the scanned portion — load more to continue'],
+    ['query, complete', ['boom', false, true], 'No matching logs'],
+    ['query, complete with more pages', ['boom', true, true], 'No matching logs'],
+    ['query, partial and exhausted', ['boom', false, false], 'No matching logs'],
+    ['no query, partial and exhausted', ['', false, false], 'No logs found in the scanned portion'],
+    ['no query, complete', ['', false, true], 'No logs for this level'],
+  ]
+  for (const [name, args, want] of cases) {
+    const got = st.logSearchEmptyHint(...args)
+    check(`logSearchEmptyHint(${name})`, got === want, got)
+  }
+}
+
 rmSync(harnessDir, { recursive: true, force: true })
 
 if (failures > 0) {

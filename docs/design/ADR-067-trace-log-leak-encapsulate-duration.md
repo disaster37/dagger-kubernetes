@@ -120,7 +120,7 @@ and the pipeline list — while a running trace keeps ticking from `start_time`.
 - **Fetch the root finish record from Loki/OTLP to compute the duration.**
   Out of scope: the value is already captured by `trace_meta` at ingest, and
   investigating why Tempo's trace-by-ID response omits the record is a separate
-  follow-up.
+  follow-up (now ADR-070, amended below).
 - **Return `nil` from `LevelSpanIDs` only for an all-internal tree.** Rejected:
   an empty non-nil slice *is* the "filter to nothing" signal; overloading `nil`
   reintroduces the leak.
@@ -133,17 +133,49 @@ and the pipeline list — while a running trace keeps ticking from `start_time`.
 - `/search` gained an optional `verbose` **query param** and an optional
   `verbose` entry field (`omitempty`) — additive; the default behaviour change
   (verbose hidden, internal spans gone at root focus) is the fix.
-- The `verbose` toggle is `StepTree` mount state (resets on zoom/navigation).
+- The `verbose` toggle is a `StepTree` preference, persisted across zoom,
+  navigation and reloads (`?verbose=` in the URL, then browser storage, then
+  off — amended below).
 - Span-set size at root focus can be large (hundreds of IDs); the repository
-  builds one map per call and `logSearchMaxScan` (5000 raw entries) still bounds
-  the scan, so nothing grows unbounded (CWE-400).
+  builds one map per call, and the *budget-aware* scan (amended below) bounds
+  how many raw entries one call examines, so nothing grows unbounded (CWE-400).
 - A `filesync`-style hidden child can no longer become a CI stage: the CI step
   stream and the UI now fold the same spans.
 - Collapsing an encapsulate row hides its children from the *tree*, never from
   the *logs*: the panel still aggregates the whole subtree, and zooming into the
   span lists it. The cost is a larger root-focus span set (~4565 IDs on the
-  8025-span trace), which the single map build plus `logSearchMaxScan` keep
-  bounded.
+  8025-span trace), which the single map build plus the per-call scan budget
+  keep bounded (amended below).
+
+## Amendments
+
+**2026-12-14 — #88.** Three statements in the original decision went stale; the
+decision itself is unchanged.
+
+1. *Verbose toggle lifetime.* The Consequences section claimed the toggle was
+   `StepTree` mount state that "resets on zoom/navigation". That was already
+   wrong (only `<LogPanel>` carries a `:key`, so `StepTree`'s state survived a
+   focus change) and it is now a deliberate feature: the toggle is persisted
+   with precedence `?verbose=1|true|0|false` in the URL > browser storage
+   (`localStorage["dagger_kubernetes_logs_verbose"]`) > off, a click writes both
+   and canonicalises the URL, and back/forward keeps it in sync. A deep link
+   never rewrites the stored default. See ADR-069 for the search budget this
+   toggle participates in.
+2. *Scan bound.* "`logSearchMaxScan` (5000 raw entries) still bounds the scan"
+   and "the single map build plus `logSearchMaxScan` keep it bounded" described a
+   flat 5000-entry cap. The fill budget is now adaptive —
+   `clamp(100*limit, 5000, 50000)` — checked **before every Loki call** with a
+   batch truncated to the remaining budget, counting past a full page bounded to
+   5000 entries, and at most 4 concurrent scans per process (ADR-069). The page
+   also reports `scan.scanned`/`complete`/`reason`, and `counts` is a lower
+   bound unless the whole window was scanned. The "nothing grows unbounded"
+   conclusion still holds; only the number changed.
+3. *Root finish record follow-up.* The open follow-up "why Tempo's trace-by-ID
+   response omits the root finish record" is now ADR-070. Its hypothesis
+   (`trace_too_large`) is **not proven**, and the chart bounds the risk with
+   `tempo.tempo.overrides.defaults.global.max_bytes_per_trace: 32000000`
+   (32 MB, versus Tempo's 5 MB default). `trace_meta.DurationMS` stays the
+   duration truth for a terminal trace, exactly as decided here.
 
 ## Cross-references
 
@@ -152,3 +184,9 @@ and the pipeline list — while a running trace keeps ticking from `start_time`.
   preserve.
 - ADR-066 — the terminal-status invariant and the duration backfill that now
   runs on the corrected trace window.
+- ADR-068 — log queries default to the trace's own window and are scanned in
+  bounded ≤ 5-minute Loki slices, with 502/504 status mapping.
+- ADR-069 — the adaptive scan budget, honest `scan`/`counts`, and per-process
+  scan concurrency bound that replaced the flat 5000-entry cap.
+- ADR-070 — the Tempo per-trace size bound and the duration policy for
+  oversized traces (the follow-up opened in the Alternatives section).

@@ -1015,7 +1015,9 @@ func TestQueryTraceLogsParsesSpanID(t *testing.T) {
 	defer srv.Close()
 
 	client := NewLogsClient(srv.URL)
-	entries, err := client.QueryTraceLogs(traceID, time.Unix(0, 0), time.Now(), 100)
+	// A single-slice window: /logs scans slice by slice, and this fixture serves
+	// the same records for every call, so the window covers exactly one slice.
+	entries, err := client.QueryTraceLogs(traceID, time.Unix(0, 1700000000000000000), time.Unix(0, 1700000000000000004), 100)
 	if err != nil {
 		t.Fatalf("QueryTraceLogs: %v", err)
 	}

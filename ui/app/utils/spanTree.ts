@@ -1,4 +1,4 @@
-import type { ExecEnvVar, ExecInfo, LogSearchMode, SpanNode, TraceLogEntry } from '~/api/types'
+import type { ExecEnvVar, ExecInfo, LogSearchMode, LogSearchRequest, SpanNode, TraceLogEntry } from '~/api/types'
 
 // Internal-span name rules, ported from internal/service/ci_steps.go
 // (internalSpanPrefixes/internalSpanExact) so the pipeline UI folds the same
@@ -150,6 +150,21 @@ export function formatCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}m`
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
   return String(n)
+}
+
+// formatMatchCount renders a match badge; a partial scan can only prove a
+// lower bound on the real count, so it is marked with a trailing "+".
+export function formatMatchCount(count: number, complete: boolean): string {
+  return complete ? formatCount(count) : `${formatCount(count)}+`
+}
+
+// logSearchEmptyHint explains an empty result set. A partial scan may still
+// hide matches, so it points at "Load more" instead of claiming there are none.
+export function logSearchEmptyHint(query: string, hasMore: boolean, complete: boolean): string {
+  if (!complete && hasMore) return 'No matches in the scanned portion — load more to continue'
+  if (query) return 'No matching logs'
+  if (!complete) return 'No logs found in the scanned portion'
+  return 'No logs for this level'
 }
 
 // --- Log entry helpers ----------------------------------------------------
@@ -387,6 +402,64 @@ export function formatDuration(ms: number | null | undefined): string {
   if (s < 60) return `${s.toFixed(1)}s`
   const m = Math.floor(s / 60)
   return `${m}m ${(s % 60).toFixed(0)}s`
+}
+
+// --- Log search helpers ---------------------------------------------------
+
+// TraceWindowLike is the subset of a trace view-model the log window needs.
+export interface TraceWindowLike {
+  status: string
+  start_time: string
+  duration_ms: number
+}
+
+// traceWindowNanos is the [start, end] log window (unix nanos) the panel sends:
+// the trace's OWN window, never a wall-clock lookback, so a pipeline opened days
+// later behaves exactly like one opened now. A terminal trace ends at
+// start + duration_ms; a terminal trace with no recorded duration omits `end` so
+// the server resolves a trace-stable end from the span tree (bounded default,
+// never "now"); a running trace ends at now; a missing start_time omits both and
+// lets the server fall back to its own resolution.
+export function traceWindowNanos(trace: TraceWindowLike, now: number): { start?: number; end?: number } {
+  const start = Date.parse(trace.start_time)
+  if (Number.isNaN(start)) return {}
+  const startNs = start * 1_000_000
+  if (!isTerminalTraceStatus(trace.status)) return { start: startNs, end: now * 1_000_000 }
+  if (trace.duration_ms > 0) return { start: startNs, end: (start + trace.duration_ms) * 1_000_000 }
+  return { start: startNs }
+}
+
+// buildLogSearchParams assembles the /search request, carrying the trace window.
+export function buildLogSearchParams(
+  trace: TraceWindowLike,
+  opts: { spanID?: string; q?: string; mode: LogSearchMode; limit: number; cursor?: number; verbose?: boolean },
+  now: number,
+): LogSearchRequest {
+  return {
+    ...traceWindowNanos(trace, now),
+    span_id: opts.spanID,
+    q: opts.q,
+    mode: opts.mode,
+    limit: opts.limit,
+    cursor: opts.cursor,
+    verbose: opts.verbose,
+  }
+}
+
+// logSearchErrorMessage reduces an axios failure to the actionable cause: the
+// server's own message when present (504/502/400…), a timeout line for
+// ECONNABORTED, else the generic 'Failed to search logs'.
+export function logSearchErrorMessage(err: unknown): string {
+  const e = err as
+    | { code?: string; response?: { status?: number; data?: { message?: string } } }
+    | null
+    | undefined
+  const message = e?.response?.data?.message
+  if (typeof message === 'string' && message !== '') return message
+  if (e?.code === 'ECONNABORTED' || e?.code === 'ETIMEDOUT') {
+    return 'Log search timed out; narrow the window with start/end and retry.'
+  }
+  return 'Failed to search logs'
 }
 
 // --- Log text rendering ---------------------------------------------------

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,10 +23,20 @@ type stubLogRepo struct {
 	err     error
 	lastReq domain.LogSearchRequest
 	calls   int
+
+	// /logs (/QueryTraceLogs) behaviour.
+	logsEntries []domain.LogEntry
+	logsErr     error
+	logsStart   time.Time
+	logsEnd     time.Time
+	logsLimit   int
+	logsCalls   int
 }
 
-func (s *stubLogRepo) QueryTraceLogs(string, time.Time, time.Time, int) ([]domain.LogEntry, error) {
-	return nil, nil
+func (s *stubLogRepo) QueryTraceLogs(_ string, start, end time.Time, limit int) ([]domain.LogEntry, error) {
+	s.logsCalls++
+	s.logsStart, s.logsEnd, s.logsLimit = start, end, limit
+	return s.logsEntries, s.logsErr
 }
 
 //nolint:gocritic // signature is fixed by domain.LogRepository.
@@ -44,10 +55,52 @@ func newSearchEngine(s *Server) *route.Engine {
 	return e
 }
 
+// stubTraceMetaRepo overrides only Get, the one method the log handlers call.
+type stubTraceMetaRepo struct {
+	domain.TraceMetaRepository
+	meta *domain.TraceMeta
+	err  error
+}
+
+func (s *stubTraceMetaRepo) Get(context.Context, string) (*domain.TraceMeta, error) {
+	return s.meta, s.err
+}
+
+// searchTraceStart is the start of the search fixture trace: a fixed offset in
+// the past (never a calendar date) so the resolved log window always stays
+// inside logWindowLookback, which a hardcoded date drifts out of as the suite
+// ages. Truncated to the second to keep window comparisons exact.
+var searchTraceStart = time.Now().Add(-time.Hour).Truncate(time.Second)
+
+// searchTraceTree is a terminal 5-second trace: its own log window is
+// [searchTraceStart, searchTraceStart+5s].
 func searchTraceTree() *domain.TraceInfo {
-	child := &domain.SpanNode{SpanID: "child", Name: "child", Status: "success", Children: []*domain.SpanNode{}}
-	root := &domain.SpanNode{SpanID: "root", Name: "root", Status: "success", Children: []*domain.SpanNode{child}}
-	return &domain.TraceInfo{TraceID: "trace-1", RootSpan: root, Status: "success"}
+	child := &domain.SpanNode{
+		SpanID:     "child",
+		Name:       "child",
+		Status:     "success",
+		StartTime:  searchTraceStart.Add(2 * time.Second),
+		Duration:   time.Second,
+		DurationMS: 1000,
+		Children:   []*domain.SpanNode{},
+	}
+	root := &domain.SpanNode{
+		SpanID:     "root",
+		Name:       "root",
+		Status:     "success",
+		StartTime:  searchTraceStart,
+		Duration:   5 * time.Second,
+		DurationMS: 5000,
+		Children:   []*domain.SpanNode{child},
+	}
+	return &domain.TraceInfo{
+		TraceID:    "trace-1",
+		RootSpan:   root,
+		Status:     "success",
+		StartTime:  searchTraceStart,
+		Duration:   5 * time.Second,
+		DurationMS: 5000,
+	}
 }
 
 func TestHandleTracesSearch(t *testing.T) {
@@ -59,6 +112,7 @@ func TestHandleTracesSearch(t *testing.T) {
 		query             string
 		trace             *domain.TraceInfo
 		traceErr          error
+		meta              *domain.TraceMeta
 		repoPage          domain.LogSearchPage
 		repoErr           error
 		wantCode          int
@@ -69,12 +123,24 @@ func TestHandleTracesSearch(t *testing.T) {
 		wantIncludeCounts bool
 		wantVerbose       bool
 		wantCounts        map[string]int64
+		wantScan          domain.LogSearchScan
+		// wanted log window; nil wantStart means the trace's own start and nil
+		// wantEnd the trace's own end (start + 5s). wantEndNow asserts end ≈ now.
+		wantStart  *time.Time
+		wantEnd    *time.Time
+		wantEndNow bool
+		wantNoCall bool
 	}{
 		{
-			name:              "whole trace passthrough",
-			query:             "?q=error",
-			trace:             searchTraceTree(),
-			repoPage:          domain.LogSearchPage{Entries: []domain.LogEntry{{Line: "an error"}}, Next: 42, Counts: map[string]int64{"child": 1}},
+			name:  "whole trace passthrough",
+			query: "?q=error",
+			trace: searchTraceTree(),
+			repoPage: domain.LogSearchPage{
+				Entries: []domain.LogEntry{{Line: "an error"}},
+				Next:    42,
+				Counts:  map[string]int64{"child": 1},
+				Scan:    domain.LogSearchScan{Scanned: 1200, Reason: domain.LogSearchReasonScanBudget},
+			},
 			wantCode:          http.StatusOK,
 			wantCalls:         1,
 			wantSpanID:        []string{"root", "child"},
@@ -82,6 +148,7 @@ func TestHandleTracesSearch(t *testing.T) {
 			wantNext:          42,
 			wantIncludeCounts: true,
 			wantCounts:        map[string]int64{"child": 1},
+			wantScan:          domain.LogSearchScan{Scanned: 1200, Reason: domain.LogSearchReasonScanBudget},
 		},
 		{
 			name:              "cursor page omits counts",
@@ -98,11 +165,12 @@ func TestHandleTracesSearch(t *testing.T) {
 			name:              "scoped span resolves descendants",
 			query:             "?span_id=root",
 			trace:             searchTraceTree(),
-			repoPage:          domain.LogSearchPage{},
+			repoPage:          domain.LogSearchPage{Scan: domain.LogSearchScan{Scanned: 3, Complete: true}},
 			wantCode:          http.StatusOK,
 			wantCalls:         1,
 			wantSpanID:        []string{"root", "child"}, // root focus = all non-internal spans
 			wantIncludeCounts: true,
+			wantScan:          domain.LogSearchScan{Scanned: 3, Complete: true},
 		},
 		{
 			name:              "scoped child span",
@@ -242,6 +310,97 @@ func TestHandleTracesSearch(t *testing.T) {
 			wantLimit:         defaultTraceSearchLimit,
 			wantIncludeCounts: true,
 		},
+		{
+			// ADR-068: the default window is the trace's own, not [now-24h, now].
+			name:              "default window is the trace window",
+			query:             "?q=error",
+			trace:             searchTraceTree(),
+			repoPage:          domain.LogSearchPage{},
+			wantCode:          http.StatusOK,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantLimit:         defaultTraceSearchLimit,
+			wantIncludeCounts: true,
+		},
+		{
+			name:  "meta duration widens the trace window",
+			query: "",
+			trace: func() *domain.TraceInfo {
+				tr := searchTraceTree()
+				tr.Duration = 0
+				tr.DurationMS = 0
+				tr.RootSpan.Duration = 0
+				tr.RootSpan.DurationMS = 0
+				tr.RootSpan.Children = []*domain.SpanNode{}
+				return tr
+			}(),
+			meta:              &domain.TraceMeta{Status: "success", DurationMS: 30000},
+			repoPage:          domain.LogSearchPage{},
+			wantCode:          http.StatusOK,
+			wantCalls:         1,
+			wantSpanID:        []string{"root"},
+			wantIncludeCounts: true,
+			wantEnd:           timePtr(searchTraceStart.Add(30 * time.Second)),
+		},
+		{
+			name:  "running trace window ends at now",
+			query: "",
+			trace: func() *domain.TraceInfo {
+				tr := searchTraceTree()
+				tr.Status = "running"
+				tr.Duration = 0
+				tr.DurationMS = 0
+				return tr
+			}(),
+			repoPage:          domain.LogSearchPage{},
+			wantCode:          http.StatusOK,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantIncludeCounts: true,
+			wantEndNow:        true,
+		},
+		{
+			name:              "explicit start and end override the trace window",
+			query:             "?start=111&end=222",
+			trace:             searchTraceTree(),
+			repoPage:          domain.LogSearchPage{},
+			wantCode:          http.StatusOK,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantIncludeCounts: true,
+			wantStart:         timePtr(time.Unix(0, 111)),
+			wantEnd:           timePtr(time.Unix(0, 222)),
+		},
+		{
+			name:              "garbage start keeps the default",
+			query:             "?start=abc",
+			trace:             searchTraceTree(),
+			repoPage:          domain.LogSearchPage{},
+			wantCode:          http.StatusOK,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantIncludeCounts: true,
+		},
+		{
+			name:              "query timeout maps to 504",
+			query:             "?q=x",
+			trace:             searchTraceTree(),
+			repoErr:           fmt.Errorf("%w: loki slow", domain.ErrLogQueryTimeout),
+			wantCode:          http.StatusGatewayTimeout,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantIncludeCounts: true,
+		},
+		{
+			name:              "upstream unavailable maps to 502",
+			query:             "?q=x",
+			trace:             searchTraceTree(),
+			repoErr:           fmt.Errorf("%w: loki 500", domain.ErrLogUpstreamUnavailable),
+			wantCode:          http.StatusBadGateway,
+			wantCalls:         1,
+			wantSpanID:        []string{"root", "child"},
+			wantIncludeCounts: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -249,6 +408,7 @@ func TestHandleTracesSearch(t *testing.T) {
 			repo := &stubLogRepo{page: tc.repoPage, err: tc.repoErr}
 			env.server.logs = repo
 			env.server.traces = &stubTraceRepo{trace: tc.trace, err: tc.traceErr}
+			env.server.traceMeta = &stubTraceMetaRepo{meta: tc.meta}
 			e := newSearchEngine(env.server)
 
 			resp := ut.PerformRequest(e, "GET", "/api/v1/traces/trace-1/search"+tc.query, nil,
@@ -279,6 +439,29 @@ func TestHandleTracesSearch(t *testing.T) {
 					t.Fatalf("spanIDs = %v, want %v", repo.lastReq.SpanIDs, tc.wantSpanID)
 				}
 			}
+			// ADR-068: the window is the trace's own unless an explicit
+			// ?start=/?end= param overrides it, per side.
+			wantStart := searchTraceStart
+			if tc.wantStart != nil {
+				wantStart = *tc.wantStart
+			}
+			if !repo.lastReq.Start.Equal(wantStart) {
+				t.Fatalf("window start = %s, want %s", repo.lastReq.Start, wantStart)
+			}
+			switch {
+			case tc.wantEndNow:
+				if drift := time.Since(repo.lastReq.End); drift > 5*time.Second || drift < -5*time.Second {
+					t.Fatalf("window end = %s, want ~now (drift %s)", repo.lastReq.End, drift)
+				}
+			default:
+				wantEnd := searchTraceStart.Add(5 * time.Second)
+				if tc.wantEnd != nil {
+					wantEnd = *tc.wantEnd
+				}
+				if !repo.lastReq.End.Equal(wantEnd) {
+					t.Fatalf("window end = %s, want %s", repo.lastReq.End, wantEnd)
+				}
+			}
 			if tc.wantCode != http.StatusOK {
 				return
 			}
@@ -296,6 +479,55 @@ func TestHandleTracesSearch(t *testing.T) {
 				if page.Counts[spanID] != want {
 					t.Fatalf("counts[%q] = %d, want %d", spanID, page.Counts[spanID], want)
 				}
+			}
+			// The scan verdict always rides the response, complete or not.
+			if page.Scan != tc.wantScan {
+				t.Fatalf("scan = %+v, want %+v", page.Scan, tc.wantScan)
+			}
+			if !strings.Contains(string(resp.Result().Body()), `"scan"`) {
+				t.Fatalf("body = %s, want a scan object", resp.Result().Body())
+			}
+		})
+	}
+}
+
+// TestHandleTracesSearchScanJSON pins the wire shape of the scan verdict: the
+// counts-honesty contract the UI reads is serialized under "scan", and the
+// reason is omitted when the scan covered the whole window.
+func TestHandleTracesSearchScanJSON(t *testing.T) {
+	env := newTestEnv(t)
+	bearer := env.loginAsAdmin(t)
+
+	tests := []struct {
+		name     string
+		scan     domain.LogSearchScan
+		wantBody string
+	}{
+		{
+			name:     "incomplete scan carries its reason",
+			scan:     domain.LogSearchScan{Scanned: 5000, Reason: domain.LogSearchReasonScanBudget},
+			wantBody: `"scan":{"scanned":5000,"complete":false,"reason":"scan_budget"}`,
+		},
+		{
+			name:     "complete scan omits the reason",
+			scan:     domain.LogSearchScan{Scanned: 12, Complete: true},
+			wantBody: `"scan":{"scanned":12,"complete":true}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env.server.logs = &stubLogRepo{page: domain.LogSearchPage{Entries: []domain.LogEntry{}, Scan: tc.scan}}
+			env.server.traces = &stubTraceRepo{trace: searchTraceTree()}
+			env.server.traceMeta = &stubTraceMetaRepo{}
+			e := newSearchEngine(env.server)
+
+			resp := ut.PerformRequest(e, "GET", "/api/v1/traces/trace-1/search?q=error", nil,
+				ut.Header{Key: "Authorization", Value: bearer})
+			if got := resp.Result().StatusCode(); got != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", got, resp.Result().Body())
+			}
+			if body := string(resp.Result().Body()); !strings.Contains(body, tc.wantBody) {
+				t.Fatalf("body = %s, want it to contain %s", body, tc.wantBody)
 			}
 		})
 	}
@@ -373,3 +605,6 @@ func TestParseBoolParam(t *testing.T) {
 		}
 	}
 }
+
+// timePtr returns a pointer to t (table-driven expectation helper).
+func timePtr(t time.Time) *time.Time { return &t }

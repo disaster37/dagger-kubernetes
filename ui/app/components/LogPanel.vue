@@ -68,7 +68,7 @@
       </template>
       <p v-if="loading && entries.length === 0" class="empty">Loading logs…</p>
       <p v-else-if="entries.length === 0" class="empty">
-        {{ query ? 'No matching logs' : 'No logs for this level' }}
+        {{ logSearchEmptyHint(query, hasMore, scanComplete) }}
       </p>
     </div>
   </div>
@@ -77,20 +77,25 @@
 <script setup lang="ts">
 import type { LogSearchMode, TraceLogEntry } from '~/api/types'
 import { followLogsPin, followLogsPinned } from '~/utils/followLogs'
-import { highlightSegments, logText } from '~/utils/spanTree'
+import { highlightSegments, logSearchEmptyHint, logText } from '~/utils/spanTree'
 
-const props = defineProps<{
-  entries: TraceLogEntry[]
-  query: string
-  mode: LogSearchMode
-  loading: boolean
-  error: string | null
-  hasMore: boolean
-  totalShown: number
-  attribution: Map<string, { label: string; ownerSpanID: string }>
-  newCount: number
-  verbose: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    entries: TraceLogEntry[]
+    query: string
+    mode: LogSearchMode
+    loading: boolean
+    error: string | null
+    hasMore: boolean
+    totalShown: number
+    attribution: Map<string, { label: string; ownerSpanID: string }>
+    newCount: number
+    verbose: boolean
+    /** false when the server's scan stopped early; the empty hint then says so. */
+    scanComplete?: boolean
+  }>(),
+  { scanComplete: true },
+)
 
 const emit = defineEmits<{
   (e: 'update:query', value: string): void

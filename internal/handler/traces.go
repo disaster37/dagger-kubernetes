@@ -170,7 +170,7 @@ func (s *Server) handleTracesLogs(ctx context.Context, c *app.RequestContext) {
 	if !ok {
 		return
 	}
-	s.queryAndWriteTraceLogs(traceID, c)
+	s.queryAndWriteTraceLogs(ctx, traceID, c)
 }
 
 // handleTracesLive streams live span updates for a trace over Server-Sent
