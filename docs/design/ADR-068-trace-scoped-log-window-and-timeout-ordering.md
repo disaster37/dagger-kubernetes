@@ -95,7 +95,7 @@ short" (ADR-069), so a caller never mistakes a truncated page's `counts` for a
 total.
 
 **4. Timeout ordering — the browser always sees the server's verdict.** All
-three are constants, not config keys: the ordering is an invariant coupled to
+four are hardcoded, not config keys: the ordering is an invariant coupled to
 the UI constant, so making it operator-tunable would let a config edit break it
 (`NewLogsClient` already hardcoded its timeout with no config key).
 
@@ -103,6 +103,7 @@ the UI constant, so making it operator-tunable would let a config edit break it
 |---|---|---|
 | Per-Loki-call timeout | 20 s | `repository.lokiHTTPTimeout` (`NewLogsClient`) — bounds each sliced call |
 | Whole `/search` scan | 25 s | `handler.traceSearchDeadline` — bounds the whole sliced scan |
+| Whole `/logs` fetch | 25 s | `repository.logsFetchDeadline` (`log_store.go`) — bounds one `QueryTraceLogs` scan |
 | UI request timeout (`/search`, `/logs` only) | 60 s | `ui/app/api/client.ts` `logRequestTimeoutMs` |
 
 Ordering: **20 s ≤ 25 s < 60 s**. Hertz runs with no read/write timeout, so the
