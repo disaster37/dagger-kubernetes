@@ -732,7 +732,17 @@ kubectl -n <namespace> create secret generic engine-s3-auth \
 `Deployment` + `<name>-zot-config` ConfigMap + `Service`, backed by the shared
 MinIO/S3 `image-cache` bucket by default). Zot's `extensions.sync` fetches an
 image from upstream on first request (`onDemand: true`) and serves it from cache
-afterwards; there is no TTL — invalidate with the admin image-cache prune. Zot's
+afterwards; there is no TTL — invalidate with the admin image-cache prune. With
+`imageCache.sync.stream: true` (default) a cold pull gets the upstream manifest
+immediately and streams blobs while Zot syncs them in the background, so the
+first pull of a large image no longer exceeds the kubelet's 30 s
+manifest-response timeout. Streaming requires `onDemand` and HTTPS upstreams
+with `tlsVerify`; while it is enabled `maxRetries`/`retryDelay` are not rendered
+(Zot rejects that combination), and `imageCache.sync.writeTimeout` (default
+`30m`) must cover the slowest blob pull. Set `imageCache.sync.stream: false` for
+plaintext upstreams. `imageCache.sync.manifestCheckInterval` defaults to `-1s`,
+so already cached tags are served without contacting upstream (prune to refresh
+a repushed tag); `manifestCheckTimeout` (`10s`) bounds an upstream check. Zot's
 online GC reclaims unreferenced blob bytes after `imageCache.gc.delay` on the
 next `imageCache.gc.interval`. `imageCache.sync.downloadDir` (default
 `/var/lib/registry/sync`, on the mounted data volume for both storage backends)
@@ -957,7 +967,7 @@ subchart values.
 |---|---|---|---|
 | `imageCache.enabled` | bool | `false` | Enable the local image cache (Zot mirrors). |
 | `imageCache.image.repository` | string | `"ghcr.io/project-zot/zot"` | Zot image repository. |
-| `imageCache.image.tag` | string | `"v2.1.21"` | Zot image tag (pinned; v2.x serves the OCI Distribution v2 API + online GC). |
+| `imageCache.image.tag` | string | `"v2.1.24"` | Zot image tag (pinned; v2.x serves the OCI Distribution v2 API + online GC; v2.1.23+ supports streaming on-demand sync, v2.1.24 adds negative manifest-check intervals). |
 | `imageCache.image.pullPolicy` | string | `"IfNotPresent"` | Image pull policy. |
 | `imageCache.logLevel` | string | `"warn"` | Zot log level (`config.json` `log.level`). |
 | `imageCache.storage.backend` | string | `"s3"` | Mirror storage backend: `s3` (shared MinIO) or `pvc` (per-mirror PVC). |
@@ -974,12 +984,17 @@ subchart values.
 | `imageCache.gc.timeWindow` | string | `""` | Optional daily off-peak GC window `"HH:MM-HH:MM"` (`storage.gcTimeWindow`; empty = unrestricted). |
 | `imageCache.dedupe` | bool | `false` | Deduplicate identical blobs across manifests (`storage.dedupe`). Off by default: Zot rejects dedupe with the S3 driver (`no remote database configured`) unless a remote cache/DB is configured, which this chart does not render. |
 | `imageCache.sync.onDemand` | bool | `true` | Fetch an upstream image on first request (`extensions.sync.registry.onDemand`). |
-| `imageCache.sync.preserveDigest` | bool | `true` | Keep upstream manifest digests (`extensions.sync.registry.preserveDigest`). |
+| `imageCache.sync.stream` | bool | `true` | Serve an on-demand image while it downloads instead of waiting for the full sync (`extensions.sync.registry.stream`). Requires `onDemand` and an HTTPS upstream with `tlsVerify`; `maxRetries`/`retryDelay` are not rendered while enabled. This keeps a cold pull of a large image under the kubelet's 30 s manifest-response timeout. |
+| `imageCache.sync.maxConcurrentStreams` | int | `512` | Max distinct blobs streamed concurrently (`extensions.sync.registry.maxConcurrentStreams`; only rendered when `stream` is enabled). This counts blobs, not images: the cap must exceed the layer count of the largest mirrored image, because one blob past it aborts the whole stream and falls back to a blocking on-demand sync. Current Dagger engine images have ~125 layers; 512 leaves headroom for several concurrent cold pulls. |
+| `imageCache.sync.writeTimeout` | string | `"30m"` | Absolute deadline for writing one streamed blob response (`http.writeTimeout`; only rendered when `stream` is enabled). Must cover the slowest expected blob pull. |
+| `imageCache.sync.manifestCheckInterval` | string | `"-1s"` | Minimum interval between upstream manifest checks for an already stored tag (`extensions.sync.registry.manifestCheckInterval`; empty = every request, negative = never). Cached tags are authoritative by default; prune to refresh a repushed tag. |
+| `imageCache.sync.manifestCheckTimeout` | string | `"10s"` | Max time for the upstream manifest request of an on-demand sync (`extensions.sync.registry.manifestCheckTimeout`; empty = bounded by `syncTimeout` only). Past it a locally stored manifest is served. |
+| `imageCache.sync.preserveDigest` | bool | `true` | Keep upstream manifest digests (`extensions.sync.registry.preserveDigest`; deprecated and ignored by Zot when streaming, where a manifest is never converted). |
 | `imageCache.sync.tlsVerify` | bool | `true` | Verify upstream TLS certificates. |
 | `imageCache.sync.downloadDir` | string | `"/var/lib/registry/sync"` | Local scratch directory for sync downloads (`extensions.sync.downloadDir`). Required by Zot when sync is enabled with S3 storage. Must live under the mounted data volume (`/var/lib/registry`: emptyDir for `s3`, the PVC for `pvc`). |
 | `imageCache.sync.pollInterval` | string | `""` | Periodic upstream refresh interval (empty = on-demand only; do not use for Docker Hub). |
-| `imageCache.sync.maxRetries` | int | `3` | Upstream fetch retry count. |
-| `imageCache.sync.retryDelay` | string | `"15m"` | Delay between upstream fetch retries. |
+| `imageCache.sync.maxRetries` | int | `3` | Upstream fetch retry count (not rendered when `stream` is enabled). |
+| `imageCache.sync.retryDelay` | string | `"15m"` | Delay between upstream fetch retries (not rendered when `stream` is enabled). |
 | `imageCache.tls.enabled` | bool | `false` | Serve the Zot mirrors over HTTPS (requires `imageCache.tls.secretName`). |
 | `imageCache.tls.secretName` | string | `""` | Secret with `tls.crt` + `tls.key` valid for every mirror hostname (a wildcard `*.<namespace>.svc` cert covers all mirrors). Required when enabled. |
 | `imageCache.tls.caSecretName` | string | `""` | Optional Secret (key `imageCache.tls.caSecretKey`) with the CA that signed the mirror cert; mounted into the supervisor so `image_cache.tls_ca_path` can verify HTTPS mirrors. |
@@ -1183,6 +1198,7 @@ subchart values.
 | `minio.buckets` | array | `[{name: dagger-cache}, {name: image-cache}]` | Buckets created on install by the MinIO chart's post-install hook (`image-cache` backs the local image mirror). |
 | `tempo.enabled` | bool | `true` | Install Grafana Tempo subchart (traces). |
 | `tempo.tempo.retention` | string | `720h` | Trace retention duration. Set to match (or exceed) `supervisor.config.history.gc.maxAge`. |
+| `tempo.tempo.overrides.defaults.global.max_bytes_per_trace` | int | `32000000` | Maximum size of a single trace in bytes. Memory-protection bound, not a size target: Tempo refuses larger traces at ingest, skips them in search, and partially drops them at compaction. The 5 MB Tempo default can truncate very large Dagger runs and lose their root finish record. |
 | `loki.enabled` | bool | `true` | Install Grafana Loki subchart (logs). |
 | `victoria.enabled` | bool | `true` | Install VictoriaMetrics subchart (metrics). |
 | `victoria.server.scrape.enabled` | bool | `true` | Enable VictoriaMetrics' built-in Prometheus scraper. The subchart's default scrape config already includes the `kubernetes-nodes-cadvisor` job (kubelet `/metrics/cadvisor`), which supplies the `container_*` series the pipeline-view engine-metrics card queries; the subchart's ClusterRole grants `nodes/metrics` when scraping is enabled. Do not add a second cAdvisor job — duplicate jobs double every summed series. |

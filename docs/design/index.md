@@ -74,3 +74,7 @@ the decision.
 | 064  | [Server-side check → trace correlation](ADR-064-check-trace-correlation.md) |
 | 065  | [StatefulSet lifecycle rollout for the shared go-raft library](ADR-065-raft-statefulset-lifecycle-rollout.md) |
 | 066  | [A terminal trace status closes still-running spans](ADR-066-terminal-trace-closes-running-spans.md) |
+| 067  | [Trace log scoping, verbose records, `ui.encapsulate`, and duration truth](ADR-067-trace-log-leak-encapsulate-duration.md) |
+| 068  | [Trace-scoped log window, sliced Loki scans, and timeout ordering](ADR-068-trace-scoped-log-window-and-timeout-ordering.md) |
+| 069  | [Bounded fill and honest counts for trace log search](ADR-069-bounded-trace-log-search-fill.md) |
+| 070  | [Tempo per-trace size bound and duration truth for oversized traces](ADR-070-tempo-trace-size-and-duration-policy.md) |

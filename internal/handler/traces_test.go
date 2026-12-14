@@ -415,3 +415,146 @@ func TestTerminalTraceIgnoresLateNestedSpan(t *testing.T) {
 		t.Fatalf("nested span status = %q, want failed", body.RootSpan.Children[0].Status)
 	}
 }
+
+// TestHandleTracesDetailPrefersTraceMetaDuration proves the duration truth of
+// issue #87: for a terminal trace the authoritative trace_meta.DurationMS
+// (captured from the OTLP root finish record at ingest) wins over Tempo's
+// span-derived duration, and the root span's duration is backfilled before
+// FinalizeSpanStatuses. The two fixture IDs are the real issue-#87 traces.
+func TestHandleTracesDetailPrefersTraceMetaDuration(t *testing.T) {
+	const (
+		traceBeta30  = "43e4b1416cd6796041d2b8f23ea475df"
+		traceV02112  = "017a4083b3067657b125eef4f1099f5a"
+		traceNoMeta  = "ffffffffffffffffffffffffffffffff"
+		traceLegacy  = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+		traceRunning = "dddddddddddddddddddddddddddddddd"
+		traceSmaller = "cccccccccccccccccccccccccccccccc"
+	)
+
+	cases := []struct {
+		name        string
+		traceID     string
+		traceStatus string
+		tempoDurMS  int64
+		rootStatus  string
+		rootDurMS   int64
+		meta        *domain.TraceMeta
+		wantDurMS   int64
+		wantStatus  string
+		wantRootDur int64
+	}{
+		{
+			name:        "terminal trace adopts the larger trace_meta duration and backfills the root",
+			traceID:     traceBeta30,
+			traceStatus: "running",
+			tempoDurMS:  39101,
+			rootStatus:  "running",
+			meta:        &domain.TraceMeta{Status: "success", DurationMS: 123004},
+			wantDurMS:   123004,
+			wantStatus:  "success",
+			wantRootDur: 123004,
+		},
+		{
+			name:        "v0.21.12 fixture adopts 214056 ms",
+			traceID:     traceV02112,
+			traceStatus: "running",
+			tempoDurMS:  168944,
+			rootStatus:  "running",
+			meta:        &domain.TraceMeta{Status: "success", DurationMS: 214056},
+			wantDurMS:   214056,
+			wantStatus:  "success",
+			wantRootDur: 214056,
+		},
+		{
+			name:        "terminal trace keeps the larger Tempo duration",
+			traceID:     traceSmaller,
+			traceStatus: "success",
+			tempoDurMS:  5000,
+			rootStatus:  "success",
+			rootDurMS:   5000,
+			meta:        &domain.TraceMeta{Status: "success", DurationMS: 1000},
+			wantDurMS:   5000,
+			wantStatus:  "success",
+			wantRootDur: 5000,
+		},
+		{
+			name:        "running trace keeps the Tempo duration",
+			traceID:     traceRunning,
+			traceStatus: "running",
+			tempoDurMS:  39101,
+			rootStatus:  "running",
+			meta:        &domain.TraceMeta{Status: "running", DurationMS: 123004},
+			wantDurMS:   39101,
+			wantStatus:  "running",
+			wantRootDur: 0,
+		},
+		{
+			name:        "legacy zero duration adopts the meta value for any status",
+			traceID:     traceLegacy,
+			traceStatus: "running",
+			tempoDurMS:  0,
+			rootStatus:  "running",
+			meta:        &domain.TraceMeta{Status: "running", DurationMS: 500},
+			wantDurMS:   500,
+			wantStatus:  "running",
+			wantRootDur: 500,
+		},
+		{
+			name:        "no trace_meta row leaves the Tempo duration intact",
+			traceID:     traceNoMeta,
+			traceStatus: "success",
+			tempoDurMS:  39101,
+			rootStatus:  "success",
+			rootDurMS:   39101,
+			wantDurMS:   39101,
+			wantStatus:  "success",
+			wantRootDur: 39101,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			bearer := env.loginAsAdmin(t)
+			ctx := context.Background()
+
+			root := &domain.SpanNode{SpanID: "root", Name: "build", Status: tc.rootStatus, DurationMS: tc.rootDurMS}
+			env.server.traces = &stubTraceRepo{trace: &domain.TraceInfo{
+				TraceID: tc.traceID, RootSpan: root, Status: tc.traceStatus, DurationMS: tc.tempoDurMS,
+			}}
+			if tc.meta != nil {
+				tc.meta.TraceID = tc.traceID
+				tc.meta.StartedAt = time.Now().UTC()
+				if err := env.server.traceMeta.UpsertIngest(ctx, tc.meta); err != nil {
+					t.Fatalf("seed trace_meta: %v", err)
+				}
+			}
+
+			e := newAuthEngine(env.server)
+			resp := ut.PerformRequest(e, "GET", "/api/v1/traces/"+tc.traceID, nil, ut.Header{Key: "Authorization", Value: bearer})
+			if resp.Result().StatusCode() != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.Result().StatusCode())
+			}
+			var body struct {
+				Status   string `json:"status"`
+				Duration int64  `json:"duration_ms"`
+				RootSpan struct {
+					Status     string `json:"status"`
+					DurationMS int64  `json:"duration_ms"`
+				} `json:"root_span"`
+			}
+			if err := json.Unmarshal(resp.Result().Body(), &body); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if body.Duration != tc.wantDurMS {
+				t.Fatalf("duration_ms = %d, want %d", body.Duration, tc.wantDurMS)
+			}
+			if body.Status != tc.wantStatus {
+				t.Fatalf("status = %q, want %q", body.Status, tc.wantStatus)
+			}
+			if body.RootSpan.DurationMS != tc.wantRootDur {
+				t.Fatalf("root_span.duration_ms = %d, want %d", body.RootSpan.DurationMS, tc.wantRootDur)
+			}
+		})
+	}
+}

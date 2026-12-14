@@ -254,8 +254,16 @@ export async function fetchTrace(id: string): Promise<TraceDetail> {
   const { data } = await api.get(`/api/v1/traces/${id}`)
   return data
 }
-export async function fetchTraceLogs(id: string): Promise<TraceLogEntry[]> {
-  const { data } = await api.get(`/api/v1/traces/${id}/logs`)
+// Log queries are scanned server-side in slices under a 25 s deadline, so the
+// browser timeout is raised well above it: the client always sees the server's
+// own verdict (502/504) instead of aborting the request first.
+const logRequestTimeoutMs = 60000
+
+export async function fetchTraceLogs(
+  id: string,
+  params?: { start?: number; end?: number; limit?: number },
+): Promise<TraceLogEntry[]> {
+  const { data } = await api.get(`/api/v1/traces/${id}/logs`, { params, timeout: logRequestTimeoutMs })
   const entries = data?.entries ?? []
   return entries as TraceLogEntry[]
 }
@@ -264,7 +272,7 @@ export async function fetchTraceMetrics(id: string): Promise<TraceMetrics> {
   return data as TraceMetrics
 }
 export async function fetchTraceSearch(id: string, params: LogSearchRequest): Promise<LogSearchPage> {
-  const { data } = await api.get(`/api/v1/traces/${id}/search`, { params })
+  const { data } = await api.get(`/api/v1/traces/${id}/search`, { params, timeout: logRequestTimeoutMs })
   const page = (data as LogSearchPage | null) ?? ({} as LogSearchPage)
   // The server may omit/null `entries` on an empty page; normalise so callers
   // can always iterate the array. `counts` is only present on the first page.

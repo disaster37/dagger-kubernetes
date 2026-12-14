@@ -590,8 +590,11 @@ supervisor:
 ## the fleet engine StatefulSet pulls the engine image through the mirror too.
 ## Zot's `extensions.sync` fetches an image from upstream on first request and
 ## serves cached content afterwards; invalidate with the admin image-cache
-## prune (no TTL). Zot's online GC reclaims unreferenced blob bytes after
-## `imageCache.gc.delay` on the next `imageCache.gc.interval`.
+## prune (no TTL). Cold pulls stream the manifest and blobs to the client while
+## Zot syncs them in the background (`imageCache.sync.stream`), so they stay
+## under the kubelet's 30s manifest-response timeout. Zot's online GC reclaims
+## unreferenced blob bytes after `imageCache.gc.delay` on the next
+## `imageCache.gc.interval`.
 ## @descriptionEnd
 
 ## @param imageCache.enabled Enable the local image cache (Zot mirrors).
@@ -613,12 +616,17 @@ supervisor:
 ## @param imageCache.gc.timeWindow Optional daily off-peak GC window "HH:MM-HH:MM" (storage.gcTimeWindow; empty = unrestricted).
 ## @param imageCache.dedupe Deduplicate identical blobs across manifests (storage.dedupe). Default false: Zot rejects dedupe with the S3 driver ("no remote database configured") unless a remote cache/DB (e.g. Redis) is configured, which this chart does not render. Enable it only with a dedupe-capable backend (documented follow-up).
 ## @param imageCache.sync.onDemand Fetch an upstream image on first request (extensions.sync.registry.onDemand).
-## @param imageCache.sync.preserveDigest Keep upstream manifest digests (extensions.sync.registry.preserveDigest).
+## @param imageCache.sync.stream Serve an on-demand image to the client while it downloads instead of waiting for the full sync (extensions.sync.registry.stream). Requires onDemand and an HTTPS upstream with tlsVerify; while enabled, maxRetries/retryDelay are not rendered because streaming is incompatible with them. This is what keeps the first pull of a large uncached image under the kubelet's 30s manifest-response timeout.
+## @param imageCache.sync.maxConcurrentStreams Max distinct blobs streamed concurrently (extensions.sync.registry.maxConcurrentStreams; only rendered when stream is enabled; must be > 0). This counts blobs, not images: the cap must exceed the layer count of the largest mirrored image, because one blob past it aborts the whole stream and falls back to a blocking on-demand sync. Current Dagger engine images have ~125 layers; 512 leaves headroom for several concurrent cold pulls.
+## @param imageCache.sync.writeTimeout Absolute deadline for writing one streamed blob response (`http.writeTimeout`; only rendered when stream is enabled). Must cover the slowest expected blob pull or clients are cut off mid-blob. Applies to every response, so a high value also lets a stalled client hold its connection longer.
+## @param imageCache.sync.manifestCheckInterval Minimum interval between upstream manifest checks for an already stored tag (`extensions.sync.registry.manifestCheckInterval`; empty = check every request, negative = never check). Default -1s treats cached tags as authoritative, matching the cache's no-TTL contract; prune explicitly to refresh a repushed tag.
+## @param imageCache.sync.manifestCheckTimeout Max time for the upstream manifest request of an on-demand sync (`extensions.sync.registry.manifestCheckTimeout`; empty = bounded by syncTimeout only). Past it a locally stored manifest is served instead of the client timing out.
+## @param imageCache.sync.preserveDigest Keep upstream manifest digests (extensions.sync.registry.preserveDigest; deprecated and ignored by Zot when streaming, where a manifest is never converted).
 ## @param imageCache.sync.tlsVerify Verify upstream TLS certificates.
 ## @param imageCache.sync.downloadDir Local scratch directory for sync downloads (extensions.sync.downloadDir). Required by Zot whenever sync is enabled with S3 storage. Must live under the mounted data volume (/var/lib/registry, an emptyDir for the s3 backend or the PVC for the pvc backend) so it stays writable; changing it elsewhere requires an extra volume/mount.
 ## @param imageCache.sync.pollInterval Periodic upstream refresh interval (empty = on-demand only; do not use for Docker Hub).
-## @param imageCache.sync.maxRetries Upstream fetch retry count.
-## @param imageCache.sync.retryDelay Delay between upstream fetch retries.
+## @param imageCache.sync.maxRetries Upstream fetch retry count (not rendered when stream is enabled).
+## @param imageCache.sync.retryDelay Delay between upstream fetch retries (not rendered when stream is enabled).
 ## @param imageCache.tls.enabled Serve the Zot mirrors over HTTPS (requires imageCache.tls.secretName).
 ## @param imageCache.tls.secretName Secret with tls.crt + tls.key valid for every mirror hostname (a wildcard `*.<namespace>.svc` cert covers all mirrors). Required when enabled.
 ## @param imageCache.tls.caSecretName Optional Secret (key `imageCache.tls.caSecretKey`) with the CA that signed the mirror cert; mounted into the supervisor so `image_cache.tls_ca_path` can verify HTTPS mirrors. When `gateway.registryMirror` renders a `BackendTLSPolicy` with a private CA, also provide a `ConfigMap` of the same name in the release namespace (key `ca.crt`) — Gateway API only reads `ca.crt` from a Core `ConfigMap` — or set `gateway.registryMirror.backendTLS.caCertificateRef.name` explicitly.
@@ -636,7 +644,7 @@ imageCache:
   enabled: false
   image:
     repository: "ghcr.io/project-zot/zot"
-    tag: "v2.1.21"
+    tag: "v2.1.24"
     pullPolicy: IfNotPresent
   logLevel: "warn"
   storage:
@@ -658,6 +666,11 @@ imageCache:
   dedupe: false
   sync:
     onDemand: true
+    stream: true
+    maxConcurrentStreams: 512
+    writeTimeout: "30m"
+    manifestCheckInterval: "-1s"
+    manifestCheckTimeout: "10s"
     preserveDigest: true
     tlsVerify: true
     downloadDir: "/var/lib/registry/sync"
@@ -1374,6 +1387,18 @@ tempo:
       limits:
         cpu: 2000m
         memory: 2Gi
+    ## @param tempo.tempo.overrides.defaults.global.max_bytes_per_trace Maximum size in bytes of a single trace.
+    ## This is a memory-protection bound, not a size target: Tempo refuses
+    ## traces above it at ingest (`TRACE_TOO_LARGE`), skips them during search,
+    ## and partially drops them during compaction. The 5 MB default silently
+    ## truncates very large Dagger runs (thousands of spans), which can leave
+    ## the root finish record out of the trace-by-ID response. Raise it when a
+    ## pipeline legitimately exceeds the bound; watch the Tempo pod memory
+    ## limit and the volume as the accepted trace size grows.
+    overrides:
+      defaults:
+        global:
+          max_bytes_per_trace: 32000000
 
 ## @skip loki
 ## @param loki.enabled Install Grafana Loki subchart (logs).

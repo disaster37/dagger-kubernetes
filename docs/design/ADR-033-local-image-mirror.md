@@ -2,6 +2,7 @@
 
 **Status:** Accepted  
 **Date:** 2026-09-15  
+**Amended:** 2026-12-10 — streaming on-demand sync (Zot v2.1.24) for cold pulls  
 **Supersedes:** the CNCF Distribution (`registry:3`) design originally recorded in this ADR.
 
 ## Context
@@ -34,7 +35,7 @@ directory.
 
 ### D3 — One Zot on-demand mirror per upstream, S3-backed
 
-Run **Zot** (`ghcr.io/project-zot/zot:v2.1.21`) as an OCI registry with
+Run **Zot** (`ghcr.io/project-zot/zot:v2.1.24`) as an OCI registry with
 `extensions.sync` **on-demand pull-through** (`onDemand: true`): one
 `Deployment` + one `<name>-zot-config` ConfigMap + one `Service` (port `5000`)
 per enabled upstream registry, storage on the shared MinIO/S3 (or a per-mirror
@@ -71,9 +72,11 @@ PVC).
   credential chain, fed by `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env vars
   injected from the existing `engine-s3-auth` Secret. Cached blobs live under
   the `image-cache` bucket, namespaced per upstream by the root directory.
-- **Digest fidelity:** `http.compat: ["docker2s2"]` + `preserveDigest: true`
-  keep upstream Docker manifest digests (no OCI conversion / digest drift), so
-  `@digest` pulls and the supervisor's prune-by-digest keep working.
+- **Digest fidelity:** `http.compat: ["docker2s2"]` keeps Docker media types
+  as-is, so upstream manifest digests are preserved (no OCI conversion / digest
+  drift) and `@digest` pulls plus the supervisor's prune-by-digest keep working.
+  `preserveDigest: true` is rendered only for non-streaming sync; streaming
+  never converts a manifest, so Zot deprecates and ignores the key there.
 - **Auth from the engine's perspective:** the in-cluster mirror is
   unauthenticated plaintext HTTP, so the engine needs no credential for it.
   Each mirror Service is ClusterIP-only (never exposed via ingress), so the
@@ -95,11 +98,12 @@ PVC).
   `emptyDir`, rebuilt by scanning S3 at startup); under `pvc` it is the blob
   store.
 - **Invalidation is explicit — there is no TTL.** On-demand sync has no
-  pull-through TTL: the first request for an uncached repo/tag fetches it from
-  upstream and serves it; subsequent requests are served from cache. Pruning
-  (ADR-034) unlinks a manifest, and the next request re-fetches.
-  `pollInterval` is **not** set by default (and must not be used for Docker Hub:
-  rate limits / no upstream catalog).
+  pull-through TTL: the first request for an uncached repo/tag streams it from
+  upstream (see the amendment below) and serves it; subsequent requests are
+  served from cache. `manifestCheckInterval: -1s` makes a stored tag
+  authoritative even after a restart. Pruning (ADR-034) unlinks a manifest,
+  and the next request re-fetches. `pollInterval` is **not** set by default
+  (and must not be used for Docker Hub: rate limits / no upstream catalog).
 - **Online GC (the reason for the Zot swap):** Zot runs garbage collection
   **inline** — the registry stays up; there is no stop-the-world/read-only
   step. `storage.gc: true` + `gcDelay` (minimum age of an unreferenced blob,
@@ -108,6 +112,43 @@ PVC).
   optionally restricts GC to a daily off-peak window. `storage.dedupe` stays
   `false` because the S3 driver requires a remote DB; there is **no** offline
   `registry garbage-collect` procedure and **no** Helm CronJob.
+
+#### Streaming on-demand sync (amendment 2026-12-10)
+
+The original D3 used blocking on-demand sync. A cold pull of the Dagger engine
+image (~550 MB) took over a minute, while containerd/kubelet aborts a manifest
+request after **30 s** without response headers, so the first pull of a new
+engine tag failed with `net/http: timeout awaiting response headers`. An
+aborted blocking sync could also leave the mirror unable to serve manifests
+(including already cached ones) until the process was restarted.
+
+Zot v2.1.23 added `extensions.sync.registries[].stream`; the chart now pins
+v2.1.24 and enables it by default (`imageCache.sync.stream`). On a cold pull Zot
+returns the upstream manifest immediately, serves blobs while it downloads and
+commits them in the background, and the kubelet gets its response headers well
+inside the 30 s limit. Consequences:
+
+- `stream` requires `onDemand`, an `https://` upstream and `tlsVerify: true`;
+  the chart fails rendering otherwise. Plaintext custom upstreams must set
+  `stream: false`.
+- It is incompatible with `maxRetries`/`retryDelay`; the template omits both
+  while streaming is enabled. A failed stream falls back to the blocking
+  on-demand path rather than being retried by Zot.
+- A streamed blob is sent in one response, so `http.writeTimeout`
+  (`imageCache.sync.writeTimeout`, default `30m`) must cover the slowest blob
+  pull. `maxConcurrentStreams` (default `512`) caps concurrent distinct blobs,
+  not images; staging disk use is bounded by that count times the largest blob.
+  The cap must exceed the layer count of the largest mirrored image, because a
+  single blob past it aborts the whole stream and falls back to a blocking
+  sync. Current Dagger engine images have about 125 layers, so the earlier
+  default of 32 silently guaranteed a fallback; 512 covers the engine plus
+  several concurrent cold pulls.
+- `manifestCheckInterval` defaults to `-1s`, so a stored tag is served without
+  contacting upstream (matching the no-TTL cache contract; prune to refresh a
+  repushed tag), and `manifestCheckTimeout` (default `10s`) bounds an on-demand
+  upstream manifest check so an unreachable upstream cannot hold a cached pull.
+- `preserveDigest` is deprecated and ignored when streaming; a streamed
+  manifest is never converted, so digest fidelity is preserved.
 
 #### Registry presets
 
@@ -198,6 +239,10 @@ hostname-pattern magic — so a mirror that terminates TLS can omit the entry.
 - Enabling the cache does not touch existing engine caches or PVCs; disabling
   it removes the mirror Deployments/Services and restores the raw upstream
   behavior (cached blobs remain in the bucket until deleted).
+- **Cold-pull hardening:** the pinned Zot is v2.1.24 with streaming on-demand
+  sync enabled by default. Existing releases pick it up on chart upgrade with
+  no cache migration; tags already in storage stay valid, and new tags stream
+  instead of blocking the first pull.
 - **Migration:** the Distribution mirror was never enabled on the live cluster
   (`imageCache.enabled` defaults to `false`), so the swap is a pure
   chart/template change with no cache data to migrate.

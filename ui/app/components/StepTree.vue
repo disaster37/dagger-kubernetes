@@ -20,7 +20,7 @@
       <div class="flex items-center gap-2.5 px-2 pt-2.5 pb-1">
         <span :class="['dot', `dot-${focusStatus}`]"></span>
         <span class="focus-name">{{ focus?.name || focus?.span_id }}</span>
-        <span class="focus-duration">{{ focus ? formatDuration(liveSpanDuration(focus, now, trace.status)) : '' }}</span>
+        <span class="focus-duration">{{ focus ? formatDuration(focusDuration) : '' }}</span>
         <span class="focus-sub">logs for this step and its descendants</span>
         <UButton
           variant="ghost"
@@ -76,8 +76,11 @@
         :total-shown="entries.length"
         :attribution="attribution"
         :new-count="newCount"
+        :verbose="verbose"
+        :scan-complete="scan.complete"
         @update:query="onQueryChange"
         @update:mode="onModeChange"
+        @update:verbose="onVerboseChange"
         @load-more="loadMore"
         @retry="resetAndLoad"
         @select-span="selectSpan"
@@ -123,9 +126,13 @@
             color="info"
             variant="soft"
             class="cursor-pointer"
-            :title="`${rowCounts.get(row.node.span_id)} matching logs — click to zoom in`"
+            :title="
+              scan.complete
+                ? `${rowCounts.get(row.node.span_id)} matching logs — click to zoom in`
+                : `at least ${rowCounts.get(row.node.span_id)} matching logs — click to zoom in`
+            "
             @click.stop="zoomIn(row.node)"
-          >{{ formatCount(rowCounts.get(row.node.span_id)!) }}</UBadge>
+          >{{ formatMatchCount(rowCounts.get(row.node.span_id)!, scan.complete) }}</UBadge>
           <UBadge v-if="row.hiddenCount > 0" color="neutral" variant="soft">{{ row.hiddenCount }} hidden</UBadge>
         </div>
         <div v-if="expanded.has(row.node.span_id)" class="step-detail">
@@ -158,8 +165,10 @@
 
 <script setup lang="ts">
 import { fetchTraceSearch } from '~/api/client'
-import type { LogSearchMode, SpanNode, TraceDetail, TraceLogEntry } from '~/api/types'
+import type { LogSearchMode, LogSearchPage, LogSearchScan, SpanNode, TraceDetail, TraceLogEntry } from '~/api/types'
+import { useVerboseLogsPreference } from '~/composables/useVerboseLogsPreference'
 import {
+  buildLogSearchParams,
   computeRowOwners,
   displayStatus,
   entryKey,
@@ -168,12 +177,14 @@ import {
   findSpanPathByID,
   flattenVisibleChildren,
   formatArgv,
-  formatCount,
   formatDuration,
   formatEnvInline,
+  formatMatchCount,
   hasMeaningfulExec,
   liveSpanDuration,
+  logSearchErrorMessage,
   maxEntryTimestampNanos,
+  traceDurationMs,
   visibleChildren,
 } from '~/utils/spanTree'
 
@@ -194,6 +205,8 @@ const userCollapsed = ref<Set<string>>(new Set())
 
 const query = ref('')
 const mode = ref<LogSearchMode>('contains')
+// Persistent verbose toggle: URL ?verbose= overrides the stored preference.
+const { verbose, setVerbose } = useVerboseLogsPreference()
 const entries = ref<TraceLogEntry[]>([])
 const nextCursor = ref<number | null>(null)
 const loading = ref(false)
@@ -217,6 +230,9 @@ const paused = computed(() => !pinned.value || searchActive.value)
 // Per-span matching-log counts from the first search page, rolled up to the
 // visible rows for the count badges.
 const counts = ref<Record<string, number>>({})
+// How much of the window the server examined for the current query. A partial
+// scan means counts and the empty state can only be read as lower bounds.
+const scan = ref<LogSearchScan>({ scanned: 0, complete: true })
 const highlightedSpanID = ref<string | null>(null)
 let highlightTimer: number | undefined
 const rowEls: Record<string, HTMLElement> = {}
@@ -233,6 +249,16 @@ const focusExec = computed(() => focus.value?.exec ?? null)
 // focusCommand is the formatted command line; empty for exec-like spans that
 // carry no argv (e.g. a publish operation), which hides the copy affordance.
 const focusCommand = computed(() => (focusExec.value ? formatArgv(focusExec.value) : ''))
+
+// The root row of a terminal trace renders the authoritative trace duration
+// (matches the header and the pipeline list), not a subtree maximum.
+const focusDuration = computed(() => {
+  if (!focus.value) return 0
+  if (root.value && focus.value.span_id === root.value.span_id) {
+    return traceDurationMs(props.trace, now.value)
+  }
+  return liveSpanDuration(focus.value, now.value, props.trace.status)
+})
 
 // exitBadgeColor maps the exec exit-code tone to a UBadge color.
 function exitBadgeColor(code: number | null | undefined): 'success' | 'error' | 'neutral' {
@@ -498,6 +524,11 @@ function onModeChange(value: LogSearchMode) {
   void resetAndLoad()
 }
 
+function onVerboseChange(value: boolean) {
+  setVerbose(value)
+  void resetAndLoad()
+}
+
 function onPinnedChange(p: boolean) {
   pinned.value = p
   if (p && !searchActive.value) newCount.value = 0
@@ -517,6 +548,7 @@ async function resetAndLoad() {
   entries.value = []
   nextCursor.value = null
   counts.value = {}
+  scan.value = { scanned: 0, complete: true }
   seen.clear()
   newCount.value = 0
   if (mode.value === 'regex' && query.value && !isValidRegex(query.value)) {
@@ -530,10 +562,27 @@ async function resetAndLoad() {
 // refresh — non-disruptive live update on refreshKey bump. Fetches only the
 // strictly-newer tail (forward cursor) and appends it, so the list is never
 // cleared and the scroll position never jumps.
+// In-flight guard: a failing or slow poll (5 s poll / debounced SSE logs_update)
+// must never stack requests, so an overlapping refresh is skipped.
+let refreshInFlight = false
+
 async function refresh() {
+  if (refreshInFlight) return
+  refreshInFlight = true
+  try {
+    await refreshPage()
+  } finally {
+    refreshInFlight = false
+  }
+}
+
+async function refreshPage() {
   const seq = loadSeq
   if (entries.value.length === 0) {
-    await fetchPage(undefined, seq) // first load
+    // Nothing loaded yet: resume from the existing cursor when there is one (a
+    // first page can return no entries yet still advertise a next cursor),
+    // otherwise this is the first load.
+    await fetchPage(nextCursor.value ?? undefined, seq)
     return
   }
   const cursor = maxEntryTimestampNanos(entries.value) + 1
@@ -543,6 +592,7 @@ async function refresh() {
     const page = await searchPage(cursor)
     if (seq !== loadSeq) return // focus/query changed mid-flight; discard
     const appended = mergeEntries(page.entries)
+    applyScan(page)
     // refresh() continues from the max loaded timestamp, so the returned page is
     // the next contiguous page and page.next is the correct forward continuation
     // (it can only advance, never point backwards). Keep it in sync so "Load
@@ -571,6 +621,12 @@ function mergeEntries(newEntries: TraceLogEntry[]): number {
   return added
 }
 
+// applyScan keeps the partial-scan state in sync with the latest page; a page
+// without scan info never discards what we already know.
+function applyScan(page: LogSearchPage) {
+  if (page.scan) scan.value = page.scan
+}
+
 function isValidRegex(pattern: string): boolean {
   try {
     new RegExp(pattern)
@@ -587,13 +643,21 @@ async function loadMore() {
 
 // searchPage issues the subtree-scoped search for the current focus/query/mode.
 function searchPage(cursor: number | undefined) {
-  return fetchTraceSearch(props.traceId, {
-    span_id: focus.value?.span_id,
-    q: query.value || undefined,
-    mode: mode.value,
-    limit: PAGE_SIZE,
-    cursor,
-  })
+  return fetchTraceSearch(
+    props.traceId,
+    buildLogSearchParams(
+      props.trace,
+      {
+        spanID: focus.value?.span_id,
+        q: query.value || undefined,
+        mode: mode.value,
+        limit: PAGE_SIZE,
+        cursor,
+        verbose: verbose.value || undefined,
+      },
+      now.value,
+    ),
+  )
 }
 
 async function fetchPage(cursor: number | undefined, seq: number = loadSeq) {
@@ -607,13 +671,15 @@ async function fetchPage(cursor: number | undefined, seq: number = loadSeq) {
       seen.clear()
       for (const e of page.entries) seen.add(entryKey(e))
       counts.value = page.counts ?? {}
+      scan.value = page.scan ?? { scanned: 0, complete: true }
     } else {
       mergeEntries(page.entries)
+      applyScan(page)
     }
     nextCursor.value = page.next ?? null
   } catch (e) {
     if (seq !== loadSeq) return
-    error.value = 'Failed to search logs'
+    error.value = logSearchErrorMessage(e)
     console.error('Failed to search trace logs', e)
   } finally {
     if (seq === loadSeq) loading.value = false

@@ -98,6 +98,10 @@ var helmTemplateMatrix = []helmVariant{
 			// default (supervisor.enabled) and wired through ca.minting_ca_configmap.
 			`minting_ca_configmap: "dagger-kubernetes-dagger-kubernetes-minting-ca-bundle"`,
 			"name: dagger-kubernetes-dagger-kubernetes-minting-ca-bundle",
+			// Tempo renders the raised per-trace size bound into its config
+			// (Tempo 2.9 overrides.defaults.global); the 5 MB default can
+			// truncate large Dagger traces and drop the root finish record.
+			"max_bytes_per_trace: 32000000",
 		},
 	},
 	{
@@ -170,6 +174,23 @@ var helmTemplateMatrix = []helmVariant{
 	{
 		sets:   []string{"--set", "dex.enabled=true", "--set", "openldap.enabled=true"},
 		expect: []string{"name: dagger-kubernetes-dex"},
+	},
+	// Image-cache streaming: prove the Zot config renders streaming on-demand
+	// sync with the expected knobs and omits the incompatible retry settings.
+	{
+		sets: []string{
+			"--set", "imageCache.enabled=true",
+			"--set", `imageCache.presets.registry\.dagger\.io.enabled=true`,
+		},
+		expect: []string{
+			`"stream": true`,
+			`"maxConcurrentStreams": 512`,
+			`"writeTimeout": "30m"`,
+			`"manifestCheckInterval": "-1s"`,
+			`"manifestCheckTimeout": "10s"`,
+			`checksum/zot-config:`,
+		},
+		forbid: []string{`"maxRetries": 3`},
 	},
 	// F5 NGINX Ingress Controller data-plane passthrough: a TransportServer
 	// replaces the data Ingress, so cert-manager renewal must come from
@@ -368,9 +389,10 @@ func (m *DaggerKubernetes) Test(ctx context.Context) (*dagger.File, error) {
 //
 // Implemented locally because the upstream golang module has no UI support.
 // Mirrors the Dockerfile: npm ci, typecheck, build (nuxt generate). It also
-// runs the Node auth-regression harness (tests/auth-regression.mjs) so the
-// interceptor/navigation contracts are enforced in CI — the Go integration
-// wrapper skips that harness when Node or the UI deps are absent, which is
+// runs the Node harnesses (tests/auth-regression.mjs, tests/span-tree.mjs,
+// tests/log-preferences.mjs) so the interceptor/navigation, span-tree, and
+// log-preference contracts are enforced in CI — the Go integration
+// wrapper skips those harnesses when Node or the UI deps are absent, which is
 // always the case inside the `test` container.
 func (m *DaggerKubernetes) Ui(ctx context.Context) (*dagger.Directory, error) {
 	ctr := dag.Container().
@@ -379,6 +401,8 @@ func (m *DaggerKubernetes) Ui(ctx context.Context) (*dagger.Directory, error) {
 		WithWorkdir("/ui").
 		WithExec([]string{"npm", "ci"}).
 		WithExec([]string{"node", "--experimental-vm-modules", "tests/auth-regression.mjs"}).
+		WithExec([]string{"node", "--experimental-vm-modules", "tests/span-tree.mjs"}).
+		WithExec([]string{"node", "--experimental-vm-modules", "tests/log-preferences.mjs"}).
 		WithExec([]string{"npm", "run", "typecheck"}).
 		WithExec([]string{"npm", "run", "build"})
 

@@ -158,6 +158,7 @@ export interface TraceLogEntry {
   timestamp: string
   line: string
   span_id?: string
+  verbose?: boolean // dagger.io/logs.verbose=true record (hidden unless requested)
 }
 
 // --- Subtree-scoped log search (GET /api/v1/traces/:id/search) ---
@@ -170,12 +171,26 @@ export interface LogSearchRequest {
   mode?: LogSearchMode
   limit?: number
   cursor?: number
+  verbose?: boolean // ?verbose=1 — include verbose records (server default: hidden)
+  // Unix-nanos window overrides; omitted = the trace's own window (server-side).
+  start?: number
+  end?: number
+}
+
+// LogSearchScan describes how much of the trace window the server examined.
+// A partial scan (`complete: false`) can only prove a lower bound on the
+// number of matches; `reason` says why the scan stopped early.
+export interface LogSearchScan {
+  scanned: number
+  complete: boolean
+  reason?: 'page_full' | 'scan_budget' | 'timeout' | 'upstream' | string
 }
 
 export interface LogSearchPage {
   entries: TraceLogEntry[]
   next?: number
   counts?: Record<string, number> // span_id -> matching log count (first page only)
+  scan?: LogSearchScan // omitted by older servers; absent = complete
 }
 
 // Frontend-only view model derived from span + logs; not part of any API contract.

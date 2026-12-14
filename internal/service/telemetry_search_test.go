@@ -1,10 +1,24 @@
 package service
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
+
+// assertIDs compares the collected span IDs with the expected DFS order.
+func assertIDs(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("ids = %v, want %v", got, want)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("ids = %v, want %v", got, want)
+		}
+	}
+}
 
 func TestLevelSpanIDs(t *testing.T) {
 	// root
@@ -33,14 +47,14 @@ func TestLevelSpanIDs(t *testing.T) {
 			name:      "empty focus selects whole trace",
 			root:      root,
 			focus:     "",
-			wantIDs:   nil,
+			wantIDs:   []string{"root", "build", "compile", "test", "pass", "lint"},
 			wantFound: true,
 		},
 		{
 			name:      "root focus selects whole trace",
 			root:      root,
 			focus:     "root",
-			wantIDs:   nil,
+			wantIDs:   []string{"root", "build", "compile", "test", "pass", "lint"},
 			wantFound: true,
 		},
 		{
@@ -170,5 +184,160 @@ func TestLevelSpanIDsDeepTree(t *testing.T) {
 
 	if _, found := LevelSpanIDs(deepRoot, "deep-leaf"); found {
 		t.Fatal("found = true for leaf beyond the depth cap, want false")
+	}
+}
+
+// TestLevelSpanIDsEncapsulate proves dagger.io/ui.encapsulate is a RENDERING
+// rule only: it collapses a span's children in the tree and has no say in log
+// scoping. The encapsulate span and its non-internal descendants stay in the
+// span set at every focus, and a name-internal / ui.internal encapsulate span is
+// excluded by the internal rule regardless of the attribute.
+func TestLevelSpanIDsEncapsulate(t *testing.T) {
+	filesync := span("filesync", "parsing", "filesync", "running", nil)
+	parsing := span("parsing", "root", "moduleCall", "running",
+		map[string]string{"dagger.io/ui.encapsulate": "true"}, filesync)
+	build := span("build", "root", "build", "success", nil)
+	root := span("root", "", "root", "success", nil, build, parsing)
+
+	tests := []struct {
+		name    string
+		focus   string
+		wantIDs []string
+	}{
+		{
+			name:    "root focus keeps the encapsulate span and its descendants",
+			focus:   "root",
+			wantIDs: []string{"root", "build", "parsing", "filesync"},
+		},
+		{
+			name:    "empty focus behaves like root focus",
+			focus:   "",
+			wantIDs: []string{"root", "build", "parsing", "filesync"},
+		},
+		{
+			name:    "explicit focus on the encapsulate span collects its subtree",
+			focus:   "parsing",
+			wantIDs: []string{"parsing", "filesync"},
+		},
+		{
+			name:    "focus below an encapsulate span still works",
+			focus:   "filesync",
+			wantIDs: []string{"filesync"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, found := LevelSpanIDs(root, tc.focus)
+			if !found {
+				t.Fatal("found = false, want true")
+			}
+			assertIDs(t, ids, tc.wantIDs)
+		})
+	}
+
+	// The issue-#87 fixture: `parsing command line arguments` is name-internal
+	// AND encapsulate. The internal rule — not the attribute — decides: the
+	// internal span is dropped, its non-internal filesync child is kept.
+	issueFilesync := span("ifilesync", "iparsing", "filesync", "running", nil)
+	issueParsing := span("iparsing", "root", "parsing command line arguments", "running",
+		map[string]string{"dagger.io/ui.encapsulate": "true"}, issueFilesync)
+	issueRoot := span("iroot", "", "dagger call ci", "success", nil, issueParsing)
+
+	ids, found := LevelSpanIDs(issueRoot, "")
+	if !found {
+		t.Fatal("found = false, want true")
+	}
+	assertIDs(t, ids, []string{"iroot", "ifilesync"})
+
+	// Same for an attribute-internal encapsulate span.
+	attrChild := span("achild", "ainternal", "visible-op", "success", nil)
+	attrInternal := span("ainternal", "aroot", "some-op", "success",
+		map[string]string{"dagger.io/ui.internal": "true", "dagger.io/ui.encapsulate": "true"}, attrChild)
+	attrRoot := span("aroot", "", "dagger call ci", "success", nil, attrInternal)
+
+	ids, found = LevelSpanIDs(attrRoot, "")
+	if !found {
+		t.Fatal("found = false, want true")
+	}
+	assertIDs(t, ids, []string{"aroot", "achild"})
+}
+
+// TestLevelSpanIDsLiveEncapsulateShape reproduces the shape that the live
+// verification of issue #87 caught: one non-internal encapsulate span directly
+// under the root wraps almost the whole trace (8013 of 8025 spans, 47 nested
+// encapsulate spans), so treating the attribute as a log-scope boundary
+// collapsed the root-focus span set from ~4565 IDs to ~12 and the panel to 4
+// log entries. Every non-internal span must be collected.
+func TestLevelSpanIDsLiveEncapsulateShape(t *testing.T) {
+	en := func() map[string]string { return map[string]string{"dagger.io/ui.encapsulate": "true"} }
+
+	// 30 visible leaves under the wrapping `load workspace: .` span, plus a
+	// nested encapsulate chain inside it (the real trace nests them).
+	var leaves []*domain.SpanNode
+	for i := 0; i < 30; i++ {
+		leaves = append(leaves, span(fmt.Sprintf("leaf-%d", i), "load", fmt.Sprintf("Container.withExec %d", i), "success", nil))
+	}
+	inner := span("inner", "load", "moduleCall", "success", en(),
+		span("inner-child", "inner", "deep-op", "success", nil,
+			span("inner-leaf", "inner-child", "deeper-op", "success", nil)))
+	load := span("load", "root", "load workspace: .", "success", en(), append(leaves, inner)...)
+
+	// Engine internals interleaved with the visible work stay excluded (the
+	// name rule drops `POST /query` and the exact name `connect`), while a
+	// non-internal descendant of an internal span is still kept.
+	internal := span("http", "root", "POST /query", "success", nil,
+		span("http-child", "http", "kept-op", "success", nil))
+	connect := span("connect", "root", "connect", "success", nil)
+	root := span("root", "", "dagger call ci", "success", nil, load, internal, connect)
+
+	var loadWant []string
+	for i := 0; i < 30; i++ {
+		loadWant = append(loadWant, fmt.Sprintf("leaf-%d", i))
+	}
+	loadWant = append(loadWant, "inner", "inner-child", "inner-leaf")
+
+	rootWant := append([]string{"root", "load"}, loadWant...)
+	rootWant = append(rootWant, "http-child")
+
+	ids, found := LevelSpanIDs(root, "")
+	if !found {
+		t.Fatal("found = false, want true")
+	}
+	assertIDs(t, ids, rootWant)
+
+	// An explicit zoom onto the wrapping span sees its whole (wrapped) subtree.
+	ids, found = LevelSpanIDs(root, "load")
+	if !found {
+		t.Fatal("found = false for the encapsulate span, want true")
+	}
+	assertIDs(t, ids, append([]string{"load"}, loadWant...))
+}
+
+// TestLevelSpanIDsEmptyIsNonNil proves the nil-vs-empty contract: an
+// all-internal tree at root focus yields a NON-NIL empty slice (which the
+// repository treats as "filter to nothing"), never nil ("no span filter") —
+// returning nil there is exactly the internal-log leak of issue #87.
+func TestLevelSpanIDsEmptyIsNonNil(t *testing.T) {
+	internal := span("internal", "root", "GET /query", "success", nil)
+	root := span("root", "", "connect", "success", nil, internal)
+
+	ids, found := LevelSpanIDs(root, "")
+	if !found {
+		t.Fatal("found = false, want true")
+	}
+	if ids == nil {
+		t.Fatal("ids = nil, want a non-nil empty slice (nil means no span filter)")
+	}
+	if len(ids) != 0 {
+		t.Fatalf("ids = %v, want []", ids)
+	}
+
+	// A focus on the internal leaf itself is empty too, and also non-nil.
+	leafIDs, found := LevelSpanIDs(root, "internal")
+	if !found {
+		t.Fatal("found = false for the internal leaf, want true")
+	}
+	if leafIDs == nil || len(leafIDs) != 0 {
+		t.Fatalf("ids = %v, want a non-nil empty slice", leafIDs)
 	}
 }

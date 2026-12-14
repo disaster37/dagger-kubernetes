@@ -19,6 +19,12 @@ import (
 
 const searchTraceID = "abcdef0123456789abcdef0123456789"
 
+// searchTraceBase is the wall-clock base shared by the fake Tempo tree and the
+// fake Loki records. Both fixtures MUST agree: the log window defaults to the
+// trace's own window (ADR-068), so records outside the trace window would not be
+// returned.
+var searchTraceBase = time.Now().Add(-time.Hour).UnixNano()
+
 // fakeTempo serves a nested root -> child -> grandchild span tree for
 // searchTraceID. Span IDs are base64 (Tempo form) so they match the Loki
 // span_id labels the fake Loki returns.
@@ -29,35 +35,57 @@ func fakeTempo(t *testing.T) *httptest.Server {
 			http.NotFound(w, r)
 			return
 		}
+		// Span times are derived from searchTraceBase so the trace's own log
+		// window (start .. start+8s) contains the fake Loki records.
+		span := func(id, parent, name string, offset, dur int64, code string) string {
+			return fmt.Sprintf(
+				`{"spanId":%q,"parentSpanId":%q,"traceId":%q,"name":%q,"startTimeUnixNano":"%d","endTimeUnixNano":"%d","status":{"code":%q}}`,
+				id, parent, searchTraceID, name, searchTraceBase+offset, searchTraceBase+offset+dur, code)
+		}
+		spans := strings.Join([]string{
+			span("cm9vdA==", "", "build", 0, 8*int64(time.Second), "STATUS_CODE_OK"),
+			span("Y2hpbGQ=", "cm9vdA==", "compile", int64(time.Second), 3*int64(time.Second), "STATUS_CODE_OK"),
+			span("Z3JhbmQ=", "Y2hpbGQ=", "run", 2*int64(time.Second), int64(time.Second), "STATUS_CODE_ERROR"),
+		}, ",")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"batches": [{
-				"scopeSpans": [{
-					"spans": [
-						{"spanId":"cm9vdA==","traceId":"` + searchTraceID + `","name":"build","startTimeUnixNano":"1000000000","endTimeUnixNano":"9000000000","status":{"code":"STATUS_CODE_OK"}},
-						{"spanId":"Y2hpbGQ=","parentSpanId":"cm9vdA==","traceId":"` + searchTraceID + `","name":"compile","startTimeUnixNano":"2000000000","endTimeUnixNano":"5000000000","status":{"code":"STATUS_CODE_OK"}},
-						{"spanId":"Z3JhbmQ=","parentSpanId":"Y2hpbGQ=","traceId":"` + searchTraceID + `","name":"run","startTimeUnixNano":"3000000000","endTimeUnixNano":"4000000000","status":{"code":"STATUS_CODE_ERROR"}}
-					]
-				}]
-			}]
-		}`))
+		_, _ = fmt.Fprintf(w, `{"batches":[{"scopeSpans":[{"spans":[%s]}]}]}`, spans)
 	}))
 }
 
+// fakeLokiRecord is one record the fake Loki stores, in unix nanoseconds.
+type fakeLokiRecord struct {
+	ts     int64
+	spanID string
+	line   string
+}
+
 // fakeLoki serves span-correlated log lines for searchTraceID, honouring the
-// start/end/limit query params so pagination can be exercised.
+// start/end/limit query params so pagination can be exercised. The stream is
+// dominated by records the search hides — internal-span noise, then dagger -v
+// records carrying the same keyword — and the matching lines come last, so the
+// test proves a page is filled from beyond the old fixed 5000-entry scan cap.
 func fakeLoki(t *testing.T) *httptest.Server {
 	t.Helper()
-	base := time.Now().Add(-time.Hour).UnixNano()
-	records := []struct {
-		ts     int64
-		spanID string
-		line   string
-	}{
-		{base + 100, "cm9vdA==", "root line"},
-		{base + 200, "Y2hpbGQ=", "compile error: boom"},
-		{base + 300, "Z3JhbmQ=", "run error: crash"},
+	ts := searchTraceBase + int64(time.Millisecond)
+	record := func(spanID, line string) fakeLokiRecord {
+		ts += int64(time.Microsecond)
+		return fakeLokiRecord{ts: ts, spanID: spanID, line: line}
 	}
+
+	records := make([]fakeLokiRecord, 0, 7503)
+	for i := 0; i < 6000; i++ {
+		records = append(records, record("internal", fmt.Sprintf("internal noise %d", i)))
+	}
+	for i := 0; i < 1500; i++ {
+		records = append(records, record("Y2hpbGQ=", fmt.Sprintf(
+			`{"body":"verbose error %d","attributes":{"dagger.io/logs.verbose":"true"}}`, i)))
+	}
+	records = append(records,
+		record("cm9vdA==", "root line"),
+		record("Y2hpbGQ=", "compile error: boom"),
+		record("Z3JhbmQ=", "run error: crash"),
+	)
+
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/loki/api/v1/query_range" {
 			http.NotFound(w, r)
@@ -76,8 +104,11 @@ func fakeLoki(t *testing.T) *httptest.Server {
 		index := map[string]int{}
 		written := int64(0)
 		for _, rec := range records {
-			if rec.ts < start || rec.ts > end || written >= limit {
+			if rec.ts < start || rec.ts > end {
 				continue
+			}
+			if written >= limit {
+				break
 			}
 			idx, ok := index[rec.spanID]
 			if !ok {
@@ -228,6 +259,15 @@ func TestPipelineSearchEndpoint(t *testing.T) {
 	if len(page.Entries) != 2 {
 		t.Fatalf("whole-trace entries = %d, want 2", len(page.Entries))
 	}
+	// The matches sit behind ~7500 internal-span and verbose records, i.e. past
+	// the old fixed 5000-entry scan cap: the page must still be filled, and the
+	// scan verdict must say the whole window was covered.
+	if page.Scan.Scanned <= 5000 {
+		t.Fatalf("scanned = %d, want more than the old 5000-entry cap", page.Scan.Scanned)
+	}
+	if !page.Scan.Complete || page.Scan.Reason != "" {
+		t.Fatalf("scan = %+v, want complete with no reason", page.Scan)
+	}
 	wantCounts := map[string]int64{"Y2hpbGQ=": 1, "Z3JhbmQ=": 1}
 	if len(page.Counts) != len(wantCounts) {
 		t.Fatalf("whole-trace counts = %v, want %v", page.Counts, wantCounts)
@@ -258,35 +298,60 @@ func TestPipelineSearchEndpoint(t *testing.T) {
 		t.Fatalf("grandchild entries = %+v, want one run log", page.Entries)
 	}
 
-	// Pagination: limit=1 returns one entry + a cursor; the next page returns
-	// the second entry.
-	resp, first := searchRequest(t, controlURL, token, "?q=error&limit=1")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("page1 status = %d, want 200", resp.StatusCode)
+	// Pagination across the scan budget: limit=5 gives a 5000-raw-entry fill
+	// budget per page, so the two matches behind ~7500 hidden records need
+	// several pages. The first page reports the budget stop with a cursor, and
+	// paging to exhaustion returns each match exactly once.
+	query := "?q=error&limit=5"
+	seen := map[string]bool{}
+	var matched []string
+	budgetPages := 0
+	for page := 0; ; page++ {
+		if page > 20 {
+			t.Fatalf("paging did not terminate after %d pages (matches %v)", page, matched)
+		}
+		resp, p := searchRequest(t, controlURL, token, query)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("page %d status = %d, want 200", page, resp.StatusCode)
+		}
+		_ = resp.Body.Close()
+		if page == 0 {
+			if p.Scan.Complete {
+				t.Fatal("page1 complete = true, want false (the matches are past the budget)")
+			}
+			if p.Scan.Reason != domain.LogSearchReasonScanBudget {
+				t.Fatalf("page1 reason = %q, want %q", p.Scan.Reason, domain.LogSearchReasonScanBudget)
+			}
+			if p.Next == 0 {
+				t.Fatal("page1 next = 0, want a resume cursor")
+			}
+			if len(p.Entries) != 0 {
+				t.Fatalf("page1 entries = %d, want 0 (no match before the budget)", len(p.Entries))
+			}
+		}
+		if p.Scan.Reason == domain.LogSearchReasonScanBudget {
+			budgetPages++
+		}
+		for _, e := range p.Entries {
+			if seen[e.Line] {
+				t.Fatalf("page %d repeated entry %q", page, e.Line)
+			}
+			seen[e.Line] = true
+			matched = append(matched, e.Line)
+		}
+		if p.Next == 0 {
+			if !p.Scan.Complete {
+				t.Fatalf("page %d: next = 0 but scan = %+v, want complete", page, p.Scan)
+			}
+			break
+		}
+		query = fmt.Sprintf("?q=error&limit=5&cursor=%d", p.Next)
 	}
-	_ = resp.Body.Close()
-	if len(first.Entries) != 1 {
-		t.Fatalf("page1 entries = %d, want 1", len(first.Entries))
+	if budgetPages == 0 {
+		t.Fatal("no page reported the scan budget; the fixture no longer exceeds it")
 	}
-	if first.Next == 0 {
-		t.Fatal("page1 next = 0, want a cursor")
-	}
-	resp, second := searchRequest(t, controlURL, token, fmt.Sprintf("?q=error&limit=1&cursor=%d", first.Next))
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("page2 status = %d, want 200", resp.StatusCode)
-	}
-	_ = resp.Body.Close()
-	if len(second.Entries) != 1 {
-		t.Fatalf("page2 entries = %d, want 1", len(second.Entries))
-	}
-	if second.Entries[0].Line == first.Entries[0].Line {
-		t.Fatalf("page2 repeated page1 entry %q", second.Entries[0].Line)
-	}
-	if len(first.Counts) == 0 {
-		t.Fatal("page1 counts empty, want per-span counts on the first page")
-	}
-	if len(second.Counts) != 0 {
-		t.Fatalf("page2 counts = %v, want none (first page only)", second.Counts)
+	if len(matched) != 2 {
+		t.Fatalf("matches = %v, want the 2 error lines", matched)
 	}
 
 	// Invalid regex -> 400.

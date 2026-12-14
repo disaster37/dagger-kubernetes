@@ -512,9 +512,16 @@ func flattenTrace(root *domain.SpanNode, maxDepth int) (flat []flatNode, attribu
 		// Dagger engine internal spans (HTTP client calls) are folded away:
 		// their children and logs are attributed to the nearest non-internal
 		// ancestor. The root (depth 0) is never filtered so the tree always
-		// keeps a single emitted root.
+		// keeps a single emitted root. An internal span that ALSO carries
+		// dagger.io/ui.encapsulate hides its whole subtree: its children are
+		// never promoted (that is what turned a late filesync span into a
+		// top-level step in issue #87).
 		if depth > 0 && isInternalSpanName(n.Name) {
 			attribution[n.SpanID] = owner
+			if isEncapsulateSpanNode(n) {
+				foldSubtree(n, owner, seen, attribution, depth)
+				return
+			}
 			for _, c := range n.Children {
 				walk(c, depth, owner)
 			}
@@ -523,6 +530,15 @@ func flattenTrace(root *domain.SpanNode, maxDepth int) (flat []flatNode, attribu
 
 		flat = append(flat, flatNode{node: n, depth: depth, parentID: owner})
 		attribution[n.SpanID] = n.SpanID
+
+		// A non-internal dagger.io/ui.encapsulate span stays a step, but its
+		// children are hidden by default: fold the whole subtree into the node
+		// (their logs attribute to it) so nothing below it is ever emitted.
+		if depth > 0 && isEncapsulateSpanNode(n) {
+			foldSubtree(n, n.SpanID, seen, attribution, depth+1)
+			return
+		}
+
 		for _, c := range n.Children {
 			walk(c, depth+1, n.SpanID)
 		}
@@ -530,6 +546,22 @@ func flattenTrace(root *domain.SpanNode, maxDepth int) (flat []flatNode, attribu
 
 	walk(root, 0, "")
 	return flat, attribution
+}
+
+// foldSubtree records every descendant of n as owned by owner without emitting
+// it as a step. Used for dagger.io/ui.encapsulate children.
+func foldSubtree(n *domain.SpanNode, owner string, seen map[string]bool, attribution map[string]string, depth int) {
+	if n == nil || depth > ciMaxAbsoluteDepth {
+		return
+	}
+	for _, c := range n.Children {
+		if c == nil || c.SpanID == "" || seen[c.SpanID] {
+			continue
+		}
+		seen[c.SpanID] = true
+		attribution[c.SpanID] = owner
+		foldSubtree(c, owner, seen, attribution, depth+1)
+	}
 }
 
 // stepStateForStatus maps a SpanNode status string to a StepState:
