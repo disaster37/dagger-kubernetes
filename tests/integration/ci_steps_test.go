@@ -35,7 +35,7 @@ type stepsTraceRepo struct {
 // lets consecutive requests overlap — a shared pointer would data-race
 // (CWE-362) exactly like the -race integration failures this stub fixed.
 // Production's SpanTreeReconstructor likewise builds a fresh tree per call.
-func (s *stepsTraceRepo) GetTrace(string) (*domain.TraceInfo, error) {
+func (s *stepsTraceRepo) GetTrace(context.Context, string) (*domain.TraceInfo, error) {
 	return copyTraceInfo(s.trace), nil
 }
 

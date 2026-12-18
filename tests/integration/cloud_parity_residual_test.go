@@ -51,7 +51,7 @@ type stubTraceStore struct {
 	traces map[string]*domain.TraceInfo
 }
 
-func (s *stubTraceStore) GetTrace(traceID string) (*domain.TraceInfo, error) {
+func (s *stubTraceStore) GetTrace(ctx context.Context, traceID string) (*domain.TraceInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	trace, ok := s.traces[traceID]

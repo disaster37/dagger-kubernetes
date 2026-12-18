@@ -88,6 +88,36 @@ func TestHandleTracesDetailEnrichesUser(t *testing.T) {
 			traceErr: domain.ErrNotFound,
 			wantCode: http.StatusNotFound,
 		},
+		{
+			// An upstream failure is not a missing trace: the pipeline view must
+			// surface an honest error, never a blanket "no steps" 404.
+			name:     "tempo timeout maps to 504",
+			traceID:  "trace-tempo-timeout",
+			seed:     false,
+			traceErr: fmt.Errorf("%w: tempo slow", domain.ErrTraceQueryTimeout),
+			wantCode: http.StatusGatewayTimeout,
+		},
+		{
+			name:     "tempo unavailable maps to 502",
+			traceID:  "trace-tempo-502",
+			seed:     false,
+			traceErr: fmt.Errorf("%w: tempo 500", domain.ErrTraceUpstreamUnavailable),
+			wantCode: http.StatusBadGateway,
+		},
+		{
+			name:     "tempo generic failure maps to 502",
+			traceID:  "trace-tempo-generic",
+			seed:     false,
+			traceErr: fmt.Errorf("decode tempo response: unexpected EOF"),
+			wantCode: http.StatusBadGateway,
+		},
+		{
+			name:     "invalid trace id maps to 400",
+			traceID:  "trace-invalid",
+			seed:     false,
+			traceErr: fmt.Errorf("invalid trace ID format: %w", domain.ErrValidation),
+			wantCode: http.StatusBadRequest,
+		},
 	}
 
 	for _, tc := range cases {

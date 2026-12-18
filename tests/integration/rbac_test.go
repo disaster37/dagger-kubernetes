@@ -177,28 +177,30 @@ func TestRBACQuotaAndVisibility(t *testing.T) {
 	}
 
 	// Attribute a trace to the user (simulating OTLP ingest).
-	env.traceMeta.UpsertProvision(ctx, "", "trace-attr", u.ID, "v0.21.4")
+	env.traceMeta.UpsertProvision(ctx, "", "aa11bb22cc33dd44ee55ff6600112233", u.ID, "v0.21.4")
 	env.traceMeta.UpsertIngest(ctx, &domain.TraceMeta{
-		TraceID: "trace-attr", UserID: u.ID, CIRepo: "github.com/acme/api",
+		TraceID: "aa11bb22cc33dd44ee55ff6600112233", UserID: u.ID, CIRepo: "github.com/acme/api",
 	})
 
 	// User sees the trace in their scoped list.
 	traces := listTraces(t, env.baseURL, bearer)
-	if !traceInList(traces, "trace-attr") {
-		t.Fatalf("user should see trace-attr, got %v", traces)
+	if !traceInList(traces, "aa11bb22cc33dd44ee55ff6600112233") {
+		t.Fatalf("user should see the attributed trace, got %v", traces)
 	}
 
-	// Non-member gets 404 on detail.
+	// Non-member gets 404 on detail (authorizeTrace fail-closed, before any
+	// backend lookup).
 	other, _ := env.users.Create(ctx, "bob", "password123", domain.RoleUser)
 	otherToken, _, _ := env.tokens.Generate(ctx, other.ID)
 	otherBearer := "Bearer " + otherToken
-	if code := getTrace(t, env.baseURL, otherBearer, "trace-attr"); code != http.StatusNotFound {
+	if code := getTrace(t, env.baseURL, otherBearer, "aa11bb22cc33dd44ee55ff6600112233"); code != http.StatusNotFound {
 		t.Fatalf("non-member trace detail: %d, want 404", code)
 	}
 
-	// Admin passes authorizeTrace (404 from Tempo since no real trace).
-	if code := getTrace(t, env.baseURL, env.adminBearer(), "trace-attr"); code != http.StatusNotFound {
-		t.Fatalf("admin trace detail: %d, want 404 (from Tempo)", code)
+	// Admin passes authorizeTrace; the absent trace backend then fails
+	// honestly (502), never the old blanket 404.
+	if code := getTrace(t, env.baseURL, env.adminBearer(), "aa11bb22cc33dd44ee55ff6600112233"); code != http.StatusBadGateway {
+		t.Fatalf("admin trace detail: %d, want 502 (trace backend unavailable)", code)
 	}
 
 	// Regenerate the user's token; old token is invalid immediately.
@@ -267,7 +269,7 @@ func TestTraceDetailIncludesUser(t *testing.T) {
 	}
 	bearer := fmt.Sprintf("Bearer %s", token)
 
-	const traceID = "trace-detail-user"
+	const traceID = "bb22cc33dd44ee55ff6600112233aa11"
 	if code := postEngines(t, env.baseURL, bearer, traceID); code != http.StatusCreated {
 		t.Fatalf("provision: %d, want 201", code)
 	}
@@ -281,11 +283,11 @@ func TestTraceDetailIncludesUser(t *testing.T) {
 		t.Fatalf("trace_meta.user_id = %q, want %q", meta.UserID, u.ID)
 	}
 
-	// Owner passes authorizeTrace; Tempo is absent so detail returns 404
-	// before user enrichment runs.
+	// Owner passes authorizeTrace; the absent trace backend then fails
+	// honestly (502) before user enrichment runs — never a blanket 404.
 	code := getTrace(t, env.baseURL, bearer, traceID)
-	if code != http.StatusNotFound {
-		t.Fatalf("owner trace detail: %d, want 404 (from Tempo)", code)
+	if code != http.StatusBadGateway {
+		t.Fatalf("owner trace detail: %d, want 502 (trace backend unavailable)", code)
 	}
 }
 

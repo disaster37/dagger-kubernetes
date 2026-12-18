@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -68,9 +69,9 @@ func (s *Server) handleTracesDetail(ctx context.Context, c *app.RequestContext) 
 	if !ok {
 		return
 	}
-	trace, err := s.traces.GetTrace(traceID)
+	trace, err := s.traces.GetTrace(ctx, traceID)
 	if err != nil {
-		writeError(c, consts.StatusNotFound, "trace not found")
+		s.writeTraceError(c, traceID, err)
 		return
 	}
 
@@ -161,6 +162,29 @@ func adoptMetaDuration(trace *domain.TraceInfo, meta *domain.TraceMeta) {
 	if trace.RootSpan != nil && trace.RootSpan.Duration == 0 && trace.RootSpan.DurationMS == 0 {
 		trace.RootSpan.Duration = trace.Duration
 		trace.RootSpan.DurationMS = meta.DurationMS
+	}
+}
+
+// writeTraceError maps a TraceRepository error to an honest HTTP status: 404
+// only when the trace backend itself reports the trace missing. An upstream
+// failure or timeout is NEVER a 404 — the pipeline view must not render
+// "no steps" for a storage outage.
+func (s *Server) writeTraceError(c *app.RequestContext, traceID string, err error) {
+	logger := s.logger.WithError(err).WithField("trace_id", traceID)
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		writeError(c, consts.StatusNotFound, "trace not found")
+	case errors.Is(err, domain.ErrValidation):
+		writeError(c, consts.StatusBadRequest, "invalid trace ID")
+	case errors.Is(err, domain.ErrTraceQueryTimeout):
+		logger.Warn("trace query timed out")
+		writeError(c, consts.StatusGatewayTimeout, "trace query timed out; retry shortly")
+	case errors.Is(err, domain.ErrTraceUpstreamUnavailable):
+		logger.Warn("trace storage unavailable")
+		writeError(c, consts.StatusBadGateway, "trace storage unavailable; retry shortly")
+	default:
+		logger.Error("trace lookup failed")
+		writeError(c, consts.StatusBadGateway, "trace lookup failed")
 	}
 }
 

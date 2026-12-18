@@ -40,9 +40,13 @@ func TestHandleTracesLogs(t *testing.T) {
 		wantCalls    int
 		wantStart    *time.Time
 		wantEnd      *time.Time
+		wantEndNow   bool // window end ≈ now (running trace)
 		wantFallback bool // window ≈ [now-24h, now]
 		wantLimit    int
 		wantEntries  int
+		// wantTraceCalls asserts how many times the Tempo-backed trace lookup
+		// ran; nil skips the assertion.
+		wantTraceCalls *int
 	}{
 		{
 			name:        "trace window by default",
@@ -61,6 +65,21 @@ func TestHandleTracesLogs(t *testing.T) {
 			wantCalls: 1,
 			wantEnd:   timePtr(searchTraceStart.Add(time.Minute)),
 			wantLimit: defaultTraceLogsLimit,
+			// No StartedAt on the meta row: the trace lookup still runs.
+			wantTraceCalls: intPtr(1),
+		},
+		{
+			// trace_meta already bounds the window (populated at ingest), so the
+			// Tempo lookup is skipped entirely: a slow or down trace backend
+			// never delays the log response.
+			name:           "meta window skips the trace lookup",
+			meta:           &domain.TraceMeta{Status: "running", StartedAt: searchTraceStart},
+			traceErr:       fmt.Errorf("%w: tempo down", domain.ErrTraceUpstreamUnavailable),
+			wantCode:       http.StatusOK,
+			wantCalls:      1,
+			wantEndNow:     true,
+			wantLimit:      defaultTraceLogsLimit,
+			wantTraceCalls: intPtr(0),
 		},
 		{
 			name:      "explicit start and end override",
@@ -143,8 +162,9 @@ func TestHandleTracesLogs(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := &stubLogRepo{logsEntries: tc.logsEntries, logsErr: tc.logsErr}
+			traces := &stubTraceRepo{trace: tc.trace, err: tc.traceErr}
 			env.server.logs = repo
-			env.server.traces = &stubTraceRepo{trace: tc.trace, err: tc.traceErr}
+			env.server.traces = traces
 			env.server.traceMeta = &stubTraceMetaRepo{meta: tc.meta}
 			e := newLogsEngine(env.server)
 
@@ -152,6 +172,9 @@ func TestHandleTracesLogs(t *testing.T) {
 				ut.Header{Key: "Authorization", Value: bearer})
 			if got := resp.Result().StatusCode(); got != tc.wantCode {
 				t.Fatalf("status = %d, want %d (body=%s)", got, tc.wantCode, resp.Result().Body())
+			}
+			if tc.wantTraceCalls != nil && traces.calls != *tc.wantTraceCalls {
+				t.Fatalf("trace lookup calls = %d, want %d", traces.calls, *tc.wantTraceCalls)
 			}
 			if repo.logsCalls != tc.wantCalls {
 				t.Fatalf("repo calls = %d, want %d", repo.logsCalls, tc.wantCalls)
@@ -166,6 +189,13 @@ func TestHandleTracesLogs(t *testing.T) {
 				}
 				if span := repo.logsEnd.Sub(repo.logsStart); span != logWindowLookback {
 					t.Fatalf("window span = %s, want %s", span, logWindowLookback)
+				}
+			case tc.wantEndNow:
+				if drift := time.Since(repo.logsEnd); drift > 5*time.Second || drift < -5*time.Second {
+					t.Fatalf("window end = %s, want ~now (drift %s)", repo.logsEnd, drift)
+				}
+				if !repo.logsStart.Equal(searchTraceStart) {
+					t.Fatalf("window start = %s, want %s", repo.logsStart, searchTraceStart)
 				}
 			default:
 				wantStart := searchTraceStart
@@ -258,3 +288,5 @@ func TestParseWindowNanos(t *testing.T) {
 		}
 	}
 }
+
+func intPtr(n int) *int { return &n }

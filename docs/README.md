@@ -2630,6 +2630,21 @@ Dagger run and lose its root finish record. The chart raises the bound to
 memory-protection limit, not a size target; raise it if your pipelines
 legitimately exceed it, and watch Tempo's memory and volume. See
 [ADR-070](design/ADR-070-tempo-trace-size-and-duration-policy.md).
+**Large-trace queries**: the trace-by-ID response of a large run can exceed
+Tempo's 16 MiB gRPC message default, which makes the query-frontend answer
+`response larger than the max` (HTTP 500) and the pipeline view render no
+steps. The chart raises the server and querier frontend-worker gRPC message
+limits to 64 MiB (`tempo.tempo.server.grpc_server_max_recv_msg_size` /
+`grpc_server_max_send_msg_size`,
+`tempo.tempo.querier.frontend_worker.grpc_client_config.max_recv_msg_size` /
+`max_send_msg_size`) and the Tempo memory limit to 4 Gi
+(`tempo.tempo.resources.limits.memory`) — assembling one ~18 MB response
+spiked the heap past 2.7 GB. Keep the four message limits consistent with
+each other and sized above the JSON expansion of `max_bytes_per_trace`, and
+scale the memory limit with it. When the trace backend is unreachable the
+supervisor answers 502/504 (never a blanket 404), `GET /api/v1/traces/:id/logs`
+still renders from `trace_meta` + Loki, and the pipeline view shows a warning
+banner instead of "No steps yet".
 
 ### Grafana Loki
 Log aggregation backend. Stores OTLP logs. Exposes the Loki HTTP API on port

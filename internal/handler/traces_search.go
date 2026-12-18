@@ -51,12 +51,13 @@ func (s *Server) handleTracesSearch(ctx context.Context, c *app.RequestContext) 
 	focus := strings.TrimSpace(c.Query("span_id"))
 	// The span set is always resolved (empty focus = root focus = all
 	// non-internal spans), so internal-span logs are filtered out at every
-	// focus level. When Tempo cannot reconstruct the tree the search 404s:
-	// without the tree the panel cannot attribute logs, and returning
-	// unfiltered logs is the leak being fixed.
-	trace, err := s.traces.GetTrace(traceID)
+	// focus level. When the trace backend cannot reconstruct the tree the
+	// search fails with an honest error (writeTraceError): without the tree
+	// the panel cannot attribute logs, and returning unfiltered logs is the
+	// leak being fixed.
+	trace, err := s.traces.GetTrace(ctx, traceID)
 	if err != nil {
-		writeError(c, consts.StatusNotFound, "trace not found")
+		s.writeTraceError(c, traceID, err)
 		return
 	}
 	spanIDs, found := service.LevelSpanIDs(trace.RootSpan, focus)

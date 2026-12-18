@@ -50,6 +50,8 @@ supervisor:
     pullSecrets: []
 ## @param supervisor.replicaCount Number of supervisor pods. Single source of truth for the Raft cluster size: each supervisor pod is one Raft voter, so the voter count is derived from this value (never asked separately). Use an odd number >= 3 for quorum fault tolerance (a 2-node cluster has no failure tolerance).
   replicaCount: 3
+## @param supervisor.preStopDelaySeconds Seconds the preStop hook waits before sending SIGTERM to PID 1. Gives kube-proxy and the ingress time to drop the terminating pod from Service endpoints before the server stops accepting connections, which prevents brief 502s during rolling updates. The pod's terminationGracePeriodSeconds is the Raft grace period plus this delay. Default: 5.
+  preStopDelaySeconds: 5
 ## @param supervisor.probes.scheme Scheme for the startup/readiness/liveness probes (HTTP or HTTPS). The control plane serves HTTPS: the dataplane keypair is fail-closed-mandatory and reused for the control plane, so probes must reach it over TLS. The knob exists for a future plain-HTTP control plane.
   probes:
     scheme: HTTPS
@@ -103,6 +105,15 @@ supervisor:
   tolerations: []
 ## @param supervisor.affinity [object] Affinity rules for supervisor pod scheduling.
   affinity: {}
+## @param supervisor.topologySpread.enabled Add a default topologySpreadConstraint so Raft voter pods are spread across nodes instead of piling onto one. Safe on a single-node cluster: the default whenUnsatisfiable is ScheduleAnyway, which prefers spreading but always schedules.
+## @param supervisor.topologySpread.topologyKey Node label the constraint spreads across. Default kubernetes.io/hostname.
+## @param supervisor.topologySpread.maxSkew Maximum allowed difference in pod count between topology domains. Default 1.
+## @param supervisor.topologySpread.whenUnsatisfiable ScheduleAnyway (default; all voters still schedule on a single-node cluster) or DoNotSchedule (strict: unschedulable while the skew cannot be met — opt in only on a real multi-node cluster with at least supervisor.replicaCount nodes).
+  topologySpread:
+    enabled: true
+    topologyKey: "kubernetes.io/hostname"
+    maxSkew: 1
+    whenUnsatisfiable: "ScheduleAnyway"
 ## @param supervisor.serviceAccount.annotations [object] Annotations for the supervisor ServiceAccount.
 ## @param supervisor.serviceAccount.clusterScope Use ClusterRole instead of namespaced Role/RoleBinding (cluster-wide access - security-sensitive).
   serviceAccount:
@@ -203,7 +214,7 @@ supervisor:
 ## configurable.
 ## @descriptionEnd
 
-## @param supervisor.config.raft.tls.enabled Enable mTLS for the Raft transport.
+## @param supervisor.config.raft.tls.enabled Enable mTLS for the Raft transport. MUST stay true: plaintext Raft is rejected for the StatefulSet lifecycle (chart render fails, and the supervisor refuses to start with a statefulset_name, replicas > 1, or more than one static peer).
 ## @param supervisor.config.raft.tls.clientAuth Require and verify peer client certs (mTLS).
 ##   The Raft voter count is NOT asked: it is derived from supervisor.replicaCount.
 ##   Everything else is derived automatically: node IDs come from the
@@ -226,16 +237,27 @@ supervisor:
         keyringRotationEnabled: true
 ## @param supervisor.config.raft.tls.caValidity CA certificate validity period. Default: 262800h (30 years).
         caValidity: "262800h"
-## @param supervisor.config.raft.performanceMultiplier Scales election/heartbeat/lease timeouts. Higher values reduce false-positive leader elections at the cost of slower failure detection. Default: 5.0.
-      performanceMultiplier: 5.0
+## @param supervisor.config.raft.performanceMultiplier Scales hashicorp raft's election/heartbeat/lease defaults (1s/1s/500ms) by this factor: 2.0 gives election 2s / heartbeat 2s / lease 1s, so a leader failure is detected in ~2s instead of ~5s at the old 5.0 default. Higher values trade failover speed for tolerance of GC/CPU stalls; 5.0 was sized for WAN-ish links and is wrong for in-cluster pod networking. Must be > 0 and <= 10. Default: 2.0.
+      performanceMultiplier: 2.0
 ## @param supervisor.config.raft.raftLogCacheSize In-memory Raft log cache size. Default: 512.
       raftLogCacheSize: 512
 ## @param supervisor.config.raft.noSnapshotRestoreOnStart Disable automatic snapshot restore on start. When true, the FSM replays only the Raft log on restart, which silently loses all snapshotted data after log compaction. Set to true only when snapshots are managed externally. Default: false.
       noSnapshotRestoreOnStart: false
-## @param supervisor.config.raft.terminationGracePeriodSeconds Pod termination grace period. Default: 60.
+## @param supervisor.config.raft.terminationGracePeriodSeconds Application Raft drain grace period. The Raft drain budget is this value minus 10s (reserved for HTTP/process cleanup), so the chart requires at least 15s. The pod kubelet terminationGracePeriodSeconds is this value plus supervisor.preStopDelaySeconds. Default: 60.
       terminationGracePeriodSeconds: 60
 ## @param supervisor.config.raft.recoveryMode Clear stale raft state (raft.db, snapshots, node-id) on startup and bootstrap a fresh cluster. Manual quorum-loss recovery only. Default: false.
       recoveryMode: false
+## @param supervisor.config.raft.livezWatchdogInterval How often the supervisor probes local Raft state for the /livez progress watchdog. Default: 10s.
+      livezWatchdogInterval: "10s"
+## @param supervisor.config.raft.livezWatchdogThreshold How long the last successful local Raft read may be stale before /livez answers 503 (a wedged Raft goroutine, not a membership change). Must be 0 (disabled) or at least 3x livezWatchdogInterval. Default: 5m.
+      livezWatchdogThreshold: "5m"
+## @param supervisor.config.raft.allowUnsafeVoterCount Allow an even or sub-quorum supervisor.replicaCount (2, 4, ...) for a StatefulSet-managed cluster. The chart refuses such a render by default because an even voter count adds no failure tolerance and a 2-voter cluster loses quorum on any single pod failure (Kubernetes renders a warning in the release notes). Explicit non-production exception only.
+      allowUnsafeVoterCount: false
+## @param supervisor.config.raft.secretCreateGuard.enabled Render a ValidatingAdmissionPolicy (plus binding) that restricts CREATE/UPDATE/DELETE of the managed Raft bootstrap Secret (<release>-raft-ca) to the supervisor ServiceAccount in the release namespace, with absent-or-exact Helm labels on CREATE. Requires the admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy API. Disabling it is explicit, non-production only, and re-exposes the supervisor ServiceAccount's namespace-wide Secret create capability.
+## @param supervisor.config.raft.secretCreateGuard.deleteBreakGlassUsers [array] Kubernetes identities (e.g. "system:admin" or a cluster-admin username) allowed to DELETE the managed Raft bootstrap Secret during a documented quorum-loss recovery. Empty (the default) denies DELETE for everyone, which is the fail-closed setting: set this only while performing the recovery, then unset it.
+      secretCreateGuard:
+        enabled: true
+        deleteBreakGlassUsers: []
 ## @param supervisor.config.raft.transportMaxPool Raft transport connection pool size per peer. Default: 1.
 ##   In Kubernetes StatefulSet environments where pod IPs change across
 ##   restarts, a small pool forces fresh DNS resolution on each connection,
@@ -245,6 +267,7 @@ supervisor:
 ## @param supervisor.config.raft.autopilot.enabled Enable autopilot subsystem.
 ## @param supervisor.config.raft.autopilot.cleanupDeadServers Auto-remove dead servers.
 ## @param supervisor.config.raft.autopilot.deadServerLastContactThreshold Time before server considered dead.
+## @param supervisor.config.raft.autopilot.desiredPeerReapAfter Minimum no-contact age before autopilot may reap a committed server that is absent from the live desired peer set. `0s` derives 2x supervisor.config.raft.terminationGracePeriodSeconds (120s at the default 60s); a positive value below 2x the grace period fails the render. Reaping only ever targets committed, non-desired servers.
 ## @param supervisor.config.raft.autopilot.minQuorum Minimum voters before stopping removal. Default: 2 (for 3-node clusters, one failure tolerated).
 ## @param supervisor.config.raft.autopilot.stabilizationTime Wait time between membership changes. Default: 10s.
 ## @param supervisor.config.raft.autopilot.heartbeatInterval Leader heartbeat check interval. Default: 1s.
@@ -252,6 +275,7 @@ supervisor:
         enabled: true
         cleanupDeadServers: true
         deadServerLastContactThreshold: "24h"
+        desiredPeerReapAfter: "0s"
         minQuorum: 2
         stabilizationTime: "10s"
         heartbeatInterval: "1s"
@@ -1386,7 +1410,32 @@ tempo:
         memory: 512Mi
       limits:
         cpu: 2000m
-        memory: 2Gi
+        ## @param tempo.tempo.resources.limits.memory Tempo memory limit.
+        ## Assembling a trace-by-ID response loads the whole trace into memory
+        ## (one ~18 MB Dagger run spiked the heap past 2.7 GB), so the limit
+        ## must scale with max_bytes_per_trace, not stay at the 2 Gi default.
+        memory: 4Gi
+    ## @param tempo.tempo.server.grpc_server_max_recv_msg_size gRPC message size limit (bytes) for Tempo servers.
+    ## @param tempo.tempo.server.grpc_server_max_send_msg_size gRPC message size limit (bytes) for Tempo servers.
+    ## Large Dagger runs serialize to trace-by-ID responses far above the 16 MiB
+    ## gRPC default; without these the query-frontend answers
+    ## "response larger than the max" (500) and the pipeline view renders no
+    ## steps. 64 MiB covers the 32 MB max_bytes_per_trace ingest bound with
+    ## JSON-expansion headroom.
+    server:
+      grpc_server_max_recv_msg_size: 67108864
+      grpc_server_max_send_msg_size: 67108864
+    ## @param tempo.tempo.querier.frontend_worker.grpc_client_config.max_recv_msg_size gRPC client message size limit (bytes) for the querier's frontend worker.
+    ## @param tempo.tempo.querier.frontend_worker.grpc_client_config.max_send_msg_size gRPC client message size limit (bytes) for the querier's frontend worker.
+    ## The querier -> query-frontend hop runs over gRPC even in single-binary
+    ## mode (worker conn to 127.0.0.1:9095); the client limits must match the
+    ## server limits above or the same "response larger than the max" error
+    ## persists.
+    querier:
+      frontend_worker:
+        grpc_client_config:
+          max_recv_msg_size: 67108864
+          max_send_msg_size: 67108864
     ## @param tempo.tempo.overrides.defaults.global.max_bytes_per_trace Maximum size in bytes of a single trace.
     ## This is a memory-protection bound, not a size target: Tempo refuses
     ## traces above it at ingest (`TRACE_TOO_LARGE`), skips them during search,
@@ -1494,11 +1543,13 @@ grafana:
 
 ## @section PodDisruptionBudget
 
-## @param podDisruptionBudget.enabled Enable PodDisruptionBudget for the supervisor StatefulSet.
-## @param podDisruptionBudget.maxUnavailable Maximum number of unavailable pods during voluntary disruption.
+## @param podDisruptionBudget.enabled Enable the supervisor PodDisruptionBudget. Defaults to the Raft quorum, so a voluntary eviction can never take the cluster below a majority.
+## @param podDisruptionBudget.minAvailable Explicit minimum available pods. Leave empty to render the computed quorum (replicaCount/2 + 1). An integer below the quorum fails the render (that PDB would permit a voluntary quorum loss); percentages are passed through unvalidated.
+## @param podDisruptionBudget.maxUnavailable Explicit maximum unavailable pods. Leave empty (recommended) to use the computed quorum. A value that would allow quorum loss at the configured supervisor.replicaCount fails the render.
 podDisruptionBudget:
   enabled: true
-  maxUnavailable: 1
+  minAvailable: ""
+  maxUnavailable: ""
 
 ## @section Dex (OIDC identity provider, optional subchart)
 
