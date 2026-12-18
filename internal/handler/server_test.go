@@ -616,7 +616,10 @@ func TestHandleEnginesImagePullFailure(t *testing.T) {
 	provider := &provisionTestProvider{
 		StubProvider: repository.NewStubProvider(),
 		waitFn: func(ctx context.Context, _, _ string) error {
-			return fmt.Errorf("%w: ImagePullBackOff: back-off pulling image", domain.ErrEngineImagePull)
+			return fmt.Errorf("wait for ready: %w", &domain.EngineImagePullError{
+				Reason: "ImagePullBackOff",
+				Detail: `Back-off pulling image "10.0.0.5:5000/internal/engine:v0.21.4": registry auth failed`,
+			})
 		},
 	}
 	installProvisionProvider(env, provider)
@@ -633,6 +636,13 @@ func TestHandleEnginesImagePullFailure(t *testing.T) {
 	}
 	if !strings.Contains(body.Message, "engine image pull failed") || !strings.Contains(body.Message, "ImagePullBackOff") {
 		t.Fatalf("message = %q, want image-pull reason", body.Message)
+	}
+	// The raw k8s waiting message can embed internal registry addresses and
+	// auth errors: it must stay server-side (CWE-209).
+	for _, leak := range []string{"10.0.0.5", "internal/engine", "registry auth failed"} {
+		if strings.Contains(body.Message, leak) {
+			t.Fatalf("message = %q leaks %q", body.Message, leak)
+		}
 	}
 	if got := testutil.ToFloat64(env.server.metrics.EngineAcquireTotal.WithLabelValues(env.orgID, "v0.21.4", "image_pull")); got != 1 {
 		t.Fatalf("EngineAcquireTotal{image_pull} = %v, want 1", got)

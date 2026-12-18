@@ -1084,3 +1084,150 @@ func (f *fakeForwarder) forward(_ context.Context, req *httpext.ForwardRequest) 
 		Body:       io.NopCloser(strings.NewReader("from-leader")),
 	}, nil
 }
+
+// TestForwardWithRetryPolicy pins the ADR-072 idempotency contract of the
+// retry loop: ErrNoLeader is retried for any method (the request provably
+// never left the pod), transport errors are retried only for replay-safe
+// methods with a replayable body, streamed/oversized bodies are
+// single-attempt, and a received response is never retried.
+func TestForwardWithRetryPolicy(t *testing.T) {
+	transportErr := errors.New("dial tcp 10.0.0.1:8082: connect: connection refused")
+	defaultPolicy := domain.ForwardRetryConfig{
+		Enabled:           true,
+		MaxAttempts:       3,
+		PerAttemptTimeout: time.Second,
+		TotalBudget:       5 * time.Second,
+		RetryAfterSeconds: 1,
+	}
+	oversized := make([]byte, maxReplayableForwardBody+1)
+
+	tests := []struct {
+		name         string
+		method       string
+		body         []byte
+		stream       io.Reader
+		errs         []error
+		status       int
+		policy       domain.ForwardRetryConfig
+		wantAttempts int
+		wantErr      bool
+		wantStatus   int
+	}{
+		{
+			name:         "no leader then success on a write (never reached a leader)",
+			method:       "POST",
+			body:         []byte("payload"),
+			errs:         []error{httpext.ErrNoLeader, nil},
+			policy:       defaultPolicy,
+			wantAttempts: 2,
+			wantStatus:   consts.StatusOK,
+		},
+		{
+			name:         "transport error on a write is never replayed",
+			method:       "POST",
+			body:         []byte("payload"),
+			errs:         []error{transportErr, nil},
+			policy:       defaultPolicy,
+			wantAttempts: 1,
+			wantErr:      true,
+		},
+		{
+			name:         "transport error on a read is retried",
+			method:       "GET",
+			errs:         []error{transportErr, transportErr, nil},
+			policy:       defaultPolicy,
+			wantAttempts: 3,
+			wantStatus:   consts.StatusOK,
+		},
+		{
+			name:         "transport error on DELETE is retried (idempotent)",
+			method:       "DELETE",
+			errs:         []error{transportErr, nil},
+			policy:       defaultPolicy,
+			wantAttempts: 2,
+			wantStatus:   consts.StatusOK,
+		},
+		{
+			name:         "exhausted attempts surface the last error",
+			method:       "GET",
+			errs:         []error{transportErr, transportErr, transportErr, nil},
+			policy:       defaultPolicy,
+			wantAttempts: 3,
+			wantErr:      true,
+		},
+		{
+			name:         "exhausted budget stops retrying",
+			method:       "GET",
+			errs:         []error{httpext.ErrNoLeader, nil},
+			policy:       domain.ForwardRetryConfig{Enabled: true, MaxAttempts: 3, TotalBudget: time.Nanosecond},
+			wantAttempts: 1,
+			wantErr:      true,
+		},
+		{
+			name:         "disabled policy makes a single attempt",
+			method:       "POST",
+			errs:         []error{httpext.ErrNoLeader, nil},
+			policy:       domain.ForwardRetryConfig{MaxAttempts: 3},
+			wantAttempts: 1,
+			wantErr:      true,
+		},
+		{
+			name:         "a streamed body is never replayed",
+			method:       "POST",
+			stream:       strings.NewReader("streamed"),
+			errs:         []error{httpext.ErrNoLeader, nil},
+			policy:       defaultPolicy,
+			wantAttempts: 1,
+			wantErr:      true,
+		},
+		{
+			name:         "an oversized buffered body is never replayed",
+			method:       "POST",
+			body:         oversized,
+			errs:         []error{httpext.ErrNoLeader, nil},
+			policy:       defaultPolicy,
+			wantAttempts: 1,
+			wantErr:      true,
+		},
+		{
+			name:         "a leader error response is returned as-is",
+			method:       "POST",
+			body:         []byte("payload"),
+			status:       consts.StatusServiceUnavailable,
+			policy:       defaultPolicy,
+			wantAttempts: 1,
+			wantStatus:   consts.StatusServiceUnavailable,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			s := env.server
+			s.cfg.ForwardRetry = tc.policy
+			fake := &fakeForwarder{errs: tc.errs, status: tc.status}
+			s.forwardFn = fake.forward
+
+			resp, err := s.forwardWithRetry(context.Background(), tc.method, "/api/v1/users", map[string][]string{}, tc.body, tc.stream)
+
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected an error, got nil")
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if fake.attempts != tc.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", fake.attempts, tc.wantAttempts)
+			}
+			if !tc.wantErr && resp != nil && resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+			// A buffered body must be replayed from the start on every attempt.
+			for i, body := range fake.bodies {
+				if len(tc.body) != 0 && body != string(tc.body) {
+					t.Fatalf("attempt %d replayed body %q, want %q", i+1, body, string(tc.body))
+				}
+			}
+		})
+	}
+}

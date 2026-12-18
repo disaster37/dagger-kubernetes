@@ -47,6 +47,21 @@ var (
 	ErrEngineCapacity         = errors.New("engine capacity reached")
 )
 
+// EngineImagePullError carries an image-pull failure as a client-safe Reason
+// token plus the full Kubernetes detail, which is kept for server-side logs
+// only: the container waiting message can embed the internal registry address
+// and registry auth error text, so it must never be returned to clients
+// verbatim (CWE-209).
+type EngineImagePullError struct {
+	Reason string // short reason token, e.g. ImagePullBackOff — safe for clients
+	Detail string // full waiting message — server logs only
+}
+
+func (e *EngineImagePullError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrEngineImagePull, e.Reason)
+}
+func (e *EngineImagePullError) Unwrap() error { return ErrEngineImagePull }
+
 // PVCInfo is a per-pod PVC of an engine version's StatefulSet.
 type PVCInfo struct {
 	Name    string

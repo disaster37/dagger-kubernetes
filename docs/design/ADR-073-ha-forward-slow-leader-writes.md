@@ -143,7 +143,10 @@ response attaches to the in-flight pod instead of multiplying replicas.
 - A per-org provisioning lock may be held for minutes during a slow image pull;
   pending-pod dedup prevents over-scaling while retries wait on the same pod.
 - Client-visible provisioning failures are no longer all `429`: timeout is
-  `504` and image-pull failure is `500`, with the pull reason included.
+  `504` and image-pull failure is `500`, with the pull reason included. The
+  client gets only the short reason token (`ImagePullBackOff`, …); the raw
+  Kubernetes waiting message — which can embed internal registry addresses
+  and registry auth errors — stays in server-side logs (CWE-209).
 - The forward hop is bounded by transport/response-header timeout and parent
   context, not by the retry timer for non-replayable methods. Idempotency rules
   from ADR-072 are unchanged: non-idempotent writes are never replayed on

@@ -944,8 +944,8 @@ func (p *K8sProvider) WaitForReady(ctx context.Context, version, podName string)
 			if p.isPodReady(pod) && pod.Status.PodIP != "" {
 				return nil
 			}
-			if reason := enginePodFailureReason(pod, time.Now()); reason != "" {
-				return fmt.Errorf("%w for pod %s: %s", domain.ErrEngineImagePull, podName, reason)
+			if reason, detail := enginePodFailureReason(pod, time.Now()); reason != "" {
+				return fmt.Errorf("pod %s: %w", podName, &domain.EngineImagePullError{Reason: reason, Detail: detail})
 			}
 		}
 
@@ -965,40 +965,36 @@ func (p *K8sProvider) WaitForReady(ctx context.Context, version, podName string)
 // container-creation error. Immediate errors (ImagePullBackOff,
 // InvalidImageName) fail right away; transient-looking errors (ErrImagePull,
 // CreateContainerConfigError, CreateContainerError) must persist past
-// imagePullGracePeriod first. An empty return means keep waiting.
-func enginePodFailureReason(pod *corev1.Pod, now time.Time) string {
+// imagePullGracePeriod first. An empty reason means keep waiting.
+//
+// It returns a client-safe reason token plus the raw detail message. The
+// detail can embed internal registry addresses and registry auth errors, so
+// it must stay in server-side logs and out of client responses (CWE-209).
+func enginePodFailureReason(pod *corev1.Pod, now time.Time) (reason, detail string) {
 	if pod.Status.Phase == corev1.PodFailed {
 		if pod.Status.Reason != "" {
-			return fmt.Sprintf("pod failed: %s", pod.Status.Reason)
+			return fmt.Sprintf("pod failed: %s", pod.Status.Reason), pod.Status.Message
 		}
-		return "pod failed"
+		return "pod failed", pod.Status.Message
 	}
 	for i := range pod.Status.ContainerStatuses {
 		status := &pod.Status.ContainerStatuses[i]
 		if status.State.Waiting == nil {
 			continue
 		}
-		reason := status.State.Waiting.Reason
-		switch reason {
+		r := status.State.Waiting.Reason
+		switch r {
 		case "ImagePullBackOff", "InvalidImageName":
-			return waitingFailureReason(reason, status.State.Waiting.Message)
+			return r, status.State.Waiting.Message
 		case "ErrImagePull", "CreateContainerConfigError", "CreateContainerError":
 			// Transient (registry auth propagation, mirror failover): only
 			// fail fast when the pod has been stuck this way for a while.
 			if waitingSince := podWaitingSince(pod); !waitingSince.IsZero() && now.Sub(waitingSince) >= imagePullGracePeriod {
-				return waitingFailureReason(reason, status.State.Waiting.Message)
+				return r, status.State.Waiting.Message
 			}
 		}
 	}
-	return ""
-}
-
-// waitingFailureReason formats a container waiting reason with its message.
-func waitingFailureReason(reason, message string) string {
-	if message == "" {
-		return reason
-	}
-	return fmt.Sprintf("%s: %s", reason, message)
+	return "", ""
 }
 
 // podWaitingSince approximates when a pod first stopped being ready: the

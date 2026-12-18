@@ -1266,7 +1266,20 @@ func (s *Server) writeEngineProvisionError(c *app.RequestContext, err error) {
 		c.Response.Header.Set("Retry-After", strconv.Itoa(seconds))
 		writeError(c, consts.StatusGatewayTimeout, "engine provisioning timed out; retry to attach to the starting engine")
 	case errors.Is(err, domain.ErrEngineImagePull):
-		writeError(c, consts.StatusInternalServerError, fmt.Sprintf("engine image pull failed: %s", err.Error()))
+		var pullErr *domain.EngineImagePullError
+		if errors.As(err, &pullErr) {
+			// The raw Kubernetes waiting message can embed the internal
+			// registry address and registry auth errors: log it server-side
+			// and return only the safe reason token (CWE-209).
+			s.logger.WithFields(logrus.Fields{
+				"reason": pullErr.Reason,
+				"detail": pullErr.Detail,
+			}).Warn("engine image pull failed")
+			writeError(c, consts.StatusInternalServerError, fmt.Sprintf("engine image pull failed: %s", pullErr.Reason))
+		} else {
+			s.logger.WithError(err).Warn("engine image pull failed")
+			writeError(c, consts.StatusInternalServerError, "engine image pull failed")
+		}
 	default:
 		writeError(c, consts.StatusInternalServerError, "engine provisioning failed")
 	}

@@ -556,16 +556,17 @@ func TestK8sWaitForReady(t *testing.T) {
 	waiting := func(reason string) []corev1.ContainerStatus {
 		return []corev1.ContainerStatus{{
 			Name:  "engine",
-			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: "pull failed"}},
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: `back-off pulling image "10.0.0.5:5000/internal/engine:v0.20.0"`}},
 		}}
 	}
 
 	tests := []struct {
-		name     string
-		pod      *corev1.Pod
-		wantErr  error
-		wantMsg  string
-		wantFast bool
+		name       string
+		pod        *corev1.Pod
+		wantErr    error
+		wantMsg    string
+		wantDetail string
+		wantFast   bool
 	}{
 		{
 			name: "ready pod",
@@ -587,9 +588,10 @@ func TestK8sWaitForReady(t *testing.T) {
 					Phase: corev1.PodPending, Conditions: readyCond(now), ContainerStatuses: waiting("ImagePullBackOff"),
 				},
 			},
-			wantErr:  domain.ErrEngineImagePull,
-			wantMsg:  "ImagePullBackOff",
-			wantFast: true,
+			wantErr:    domain.ErrEngineImagePull,
+			wantMsg:    "ImagePullBackOff",
+			wantDetail: `back-off pulling image "10.0.0.5:5000/internal/engine:v0.20.0"`,
+			wantFast:   true,
 		},
 		{
 			name: "InvalidImageName fails immediately",
@@ -599,9 +601,10 @@ func TestK8sWaitForReady(t *testing.T) {
 					Phase: corev1.PodPending, Conditions: readyCond(now), ContainerStatuses: waiting("InvalidImageName"),
 				},
 			},
-			wantErr:  domain.ErrEngineImagePull,
-			wantMsg:  "InvalidImageName",
-			wantFast: true,
+			wantErr:    domain.ErrEngineImagePull,
+			wantMsg:    "InvalidImageName",
+			wantDetail: `back-off pulling image "10.0.0.5:5000/internal/engine:v0.20.0"`,
+			wantFast:   true,
 		},
 		{
 			name: "fresh ErrImagePull keeps waiting until timeout",
@@ -622,9 +625,10 @@ func TestK8sWaitForReady(t *testing.T) {
 					Phase: corev1.PodPending, Conditions: readyCond(now.Add(-imagePullGracePeriod - time.Second)), ContainerStatuses: waiting("ErrImagePull"),
 				},
 			},
-			wantErr:  domain.ErrEngineImagePull,
-			wantMsg:  "ErrImagePull",
-			wantFast: true,
+			wantErr:    domain.ErrEngineImagePull,
+			wantMsg:    "ErrImagePull",
+			wantDetail: `back-off pulling image "10.0.0.5:5000/internal/engine:v0.20.0"`,
+			wantFast:   true,
 		},
 		{
 			name: "failed pod fails on image pull",
@@ -661,6 +665,17 @@ func TestK8sWaitForReady(t *testing.T) {
 			}
 			if tc.wantMsg != "" && !strings.Contains(err.Error(), tc.wantMsg) {
 				t.Fatalf("error = %v, want message containing %q", err, tc.wantMsg)
+			}
+			// The client-visible error must carry only the safe reason token;
+			// the raw k8s waiting message stays in the typed error's Detail.
+			if errors.Is(err, domain.ErrEngineImagePull) {
+				if strings.Contains(err.Error(), "10.0.0.5:5000") {
+					t.Fatalf("error = %v leaks the raw waiting message", err)
+				}
+				var pullErr *domain.EngineImagePullError
+				if !errors.As(err, &pullErr) || pullErr.Detail != tc.wantDetail {
+					t.Fatalf("Detail = %+v, want %q preserved for logs", pullErr, tc.wantDetail)
+				}
 			}
 			if tc.wantFast && time.Since(start) > 2*time.Second {
 				t.Fatalf("WaitForReady took %s, want fast failure bounded by short timeout", time.Since(start))

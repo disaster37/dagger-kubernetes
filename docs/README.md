@@ -660,7 +660,9 @@ pending pod instead of scaling up a duplicate; at the version ceiling it still
 answers `429 no engine capacity`. Provisioning failures are mapped honestly:
 capacity/quota → `429`, wait timeout → `504` with `Retry-After` (retry to attach
 to the starting engine), `ImagePullBackOff`/`InvalidImageName` or a stale
-`ErrImagePull` → `500` with the pull reason, other failures → `500`. The
+`ErrImagePull` → `500` with the pull reason (short reason token only; the raw
+Kubernetes waiting message, which may embed internal registry addresses, stays
+in server-side logs), other failures → `500`. The
 leader-side provisioning context is detached from the client disconnect and
 bounded by that wait budget plus 2 minutes, so a slow follower→leader forward
 cannot orphan the pod or push the lease into a local-only registration.
