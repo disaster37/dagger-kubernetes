@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
 
 // writeRaftConfig writes a minimal config file with the supplied raft.tls
@@ -112,5 +114,171 @@ func TestRaftTLSRejectsInvalidPKIMode(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "pki_mode") || !strings.Contains(err.Error(), "self-signed") {
 		t.Fatalf("error = %v, want a pki_mode validation error", err)
+	}
+}
+
+func TestForwardRetryAndEngineWaitDefaults(t *testing.T) {
+	cfg, err := Load(filepath.Join(t.TempDir(), "config.app.yaml"))
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	want := domain.ForwardRetryConfig{
+		Enabled:               true,
+		MaxAttempts:           3,
+		PerAttemptTimeout:     2 * time.Second,
+		TotalBudget:           5 * time.Second,
+		RetryAfterSeconds:     1,
+		ResponseHeaderTimeout: 15 * time.Minute,
+	}
+	if got := cfg.Server.ForwardRetry; got != want {
+		t.Fatalf("server.forward_retry default = %+v, want %+v", got, want)
+	}
+	if got := cfg.Fleet.EngineWaitReadyTimeout; got != 10*time.Minute {
+		t.Fatalf("fleet.engine_wait_ready_timeout default = %v, want 10m", got)
+	}
+}
+
+func TestValidateForwardRetryConfig(t *testing.T) {
+	base := func() *domain.Config {
+		return &domain.Config{
+			Server: domain.ServerConfig{
+				PublicURL: "https://supv.example.com",
+				ForwardRetry: domain.ForwardRetryConfig{
+					Enabled:               true,
+					MaxAttempts:           3,
+					PerAttemptTimeout:     2 * time.Second,
+					TotalBudget:           5 * time.Second,
+					RetryAfterSeconds:     1,
+					ResponseHeaderTimeout: 15 * time.Minute,
+				},
+			},
+			Fleet: domain.FleetConfig{EngineWaitReadyTimeout: 10 * time.Minute},
+		}
+	}
+	tests := []struct {
+		name    string
+		mut     func(*domain.Config)
+		wantErr bool
+	}{
+		{name: "defaults are valid"},
+		{
+			name: "forward retry disabled skips the retry bounds",
+			mut: func(c *domain.Config) {
+				c.Server.ForwardRetry = domain.ForwardRetryConfig{
+					Enabled: false, MaxAttempts: 0, PerAttemptTimeout: 0,
+					TotalBudget: 0, RetryAfterSeconds: -1, ResponseHeaderTimeout: 15 * time.Minute,
+				}
+			},
+		},
+		{
+			name: "forward retry disabled still validates response_header_timeout",
+			mut: func(c *domain.Config) {
+				c.Server.ForwardRetry = domain.ForwardRetryConfig{Enabled: false}
+			},
+			wantErr: true,
+		},
+		{
+			name: "forward retry defaults are valid",
+			mut: func(c *domain.Config) {
+				c.Server.ForwardRetry = domain.ForwardRetryConfig{
+					Enabled: true, MaxAttempts: 3, PerAttemptTimeout: 2 * time.Second,
+					TotalBudget: 5 * time.Second, RetryAfterSeconds: 1,
+					ResponseHeaderTimeout: 15 * time.Minute,
+				}
+			},
+		},
+		{
+			name: "forward retry needs at least one attempt",
+			mut: func(c *domain.Config) {
+				c.Server.ForwardRetry = domain.ForwardRetryConfig{Enabled: true, MaxAttempts: 0, PerAttemptTimeout: time.Second, TotalBudget: time.Second, ResponseHeaderTimeout: 15 * time.Minute}
+			},
+			wantErr: true,
+		},
+		{
+			name: "forward retry per-attempt timeout must be positive",
+			mut: func(c *domain.Config) {
+				c.Server.ForwardRetry = domain.ForwardRetryConfig{Enabled: true, MaxAttempts: 3, TotalBudget: time.Second, ResponseHeaderTimeout: 15 * time.Minute}
+			},
+			wantErr: true,
+		},
+		{
+			name: "forward retry budget must stay below the client timeout",
+			mut: func(c *domain.Config) {
+				c.Server.ForwardRetry = domain.ForwardRetryConfig{Enabled: true, MaxAttempts: 3, PerAttemptTimeout: time.Second, TotalBudget: time.Minute, ResponseHeaderTimeout: 15 * time.Minute}
+			},
+			wantErr: true,
+		},
+		{
+			name: "forward retry retry-after must be bounded",
+			mut: func(c *domain.Config) {
+				c.Server.ForwardRetry = domain.ForwardRetryConfig{Enabled: true, MaxAttempts: 3, PerAttemptTimeout: time.Second, TotalBudget: time.Second, RetryAfterSeconds: 61, ResponseHeaderTimeout: 15 * time.Minute}
+			},
+			wantErr: true,
+		},
+		{
+			name: "forward retry negative retry-after rejected",
+			mut: func(c *domain.Config) {
+				c.Server.ForwardRetry = domain.ForwardRetryConfig{Enabled: true, MaxAttempts: 3, PerAttemptTimeout: time.Second, TotalBudget: time.Second, RetryAfterSeconds: -1, ResponseHeaderTimeout: 15 * time.Minute}
+			},
+			wantErr: true,
+		},
+		{
+			name:    "forward retry zero response_header_timeout rejected",
+			mut:     func(c *domain.Config) { c.Server.ForwardRetry.ResponseHeaderTimeout = 0 },
+			wantErr: true,
+		},
+		{
+			name:    "forward retry negative response_header_timeout rejected",
+			mut:     func(c *domain.Config) { c.Server.ForwardRetry.ResponseHeaderTimeout = -time.Second },
+			wantErr: true,
+		},
+		{
+			name:    "forward retry response_header_timeout above one hour rejected",
+			mut:     func(c *domain.Config) { c.Server.ForwardRetry.ResponseHeaderTimeout = 61 * time.Minute },
+			wantErr: true,
+		},
+		{
+			name:    "forward retry response_header_timeout below engine wait budget rejected",
+			mut:     func(c *domain.Config) { c.Server.ForwardRetry.ResponseHeaderTimeout = 5 * time.Minute },
+			wantErr: true,
+		},
+		{
+			name: "forward retry response_header_timeout equal to engine wait budget accepted",
+			mut:  func(c *domain.Config) { c.Server.ForwardRetry.ResponseHeaderTimeout = 10 * time.Minute },
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			if tc.mut != nil {
+				tc.mut(cfg)
+			}
+			if err := validateForwardRetry(cfg); (err != nil) != tc.wantErr {
+				t.Fatalf("validateForwardRetry error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateFleetEngineWaitReadyTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   time.Duration
+		wantErr bool
+	}{
+		{name: "default 10m accepted", value: 10 * time.Minute},
+		{name: "one hour accepted", value: time.Hour},
+		{name: "zero rejected", value: 0, wantErr: true},
+		{name: "negative rejected", value: -time.Minute, wantErr: true},
+		{name: "above one hour rejected", value: 61 * time.Minute, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &domain.Config{Fleet: domain.FleetConfig{EngineWaitReadyTimeout: tc.value}}
+			err := validateFleetConfig(cfg)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateFleetConfig error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
 	}
 }

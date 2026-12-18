@@ -78,3 +78,4 @@ the decision.
 | 068  | [Trace-scoped log window, sliced Loki scans, and timeout ordering](ADR-068-trace-scoped-log-window-and-timeout-ordering.md) |
 | 069  | [Bounded fill and honest counts for trace log search](ADR-069-bounded-trace-log-search-fill.md) |
 | 070  | [Tempo per-trace size bound and duration truth for oversized traces](ADR-070-tempo-trace-size-and-duration-policy.md) |
+| 073  | [HA follower→leader forward must not cut slow leader-pinned writes](ADR-073-ha-forward-slow-leader-writes.md) |

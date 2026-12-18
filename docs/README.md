@@ -397,6 +397,12 @@ inline comments. The sections below summarise the most important ones.
 |                 | `data_addr`                               | `:8443`                                                  | mTLS L4 data proxy.                                                                                                                           |
 |                 | `data_hostname`                           | `data.supv.example.com`                                  | Public data-plane hostname.                                                                                                                   |
 |                 | `public_url`                              | `https://supv.example.com`                               | Public control/UI URL; also the base for pipeline-view links (`/pipelines/<traceID>`).                                                        |
+|                 | `forward_retry.enabled`                   | `true`                                                   | Retry the follower→leader forward hop across a leader change (ADR-072). `false` restores one attempt.                                          |
+|                 | `forward_retry.max_attempts`               | `3`                                                      | Attempt ceiling per forwarded request.                                                                                                        |
+|                 | `forward_retry.per_attempt_timeout`        | `2s`                                                     | Per-attempt ceiling, armed only when a retry can actually follow (ADR-073). Must be `> 0`.                                                      |
+|                 | `forward_retry.total_budget`               | `5s`                                                     | Total retry budget; bounds only the retry loop, never the final response-header wait. Must be `<= 30s`.                                      |
+|                 | `forward_retry.retry_after_seconds`        | `1`                                                      | `Retry-After` hint returned with 503/504 responses (0-60).                                                                                     |
+|                 | `forward_retry.response_header_timeout`    | `15m`                                                    | Bound on the follower→leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= fleet.engine_wait_ready_timeout`. |
 | `auth.internal` | `enabled`                                 | `true`                                                   | Username/password + legacy-token auth. `false` = OAuth-only (requires `auth.oauth` fully configured); auth is always enforced.                |
 |                 | `tokens_file`                             | `/etc/dagger-kubernetes/tokens`                          | One token per line.                                                                                                                           |
 | `auth.oauth`    | `enabled`                                 | `false`                                                  | OAuth for UI login. Single active provider.                                                                                                   |
@@ -478,6 +484,7 @@ inline comments. The sections below summarise the most important ones.
 |                 | `max_sessions_per_replica`                | `8`                                                      | Sessions pinned per pod.                                                                                                                      |
 |                 | `replica_idle_ttl`                        | `5m`                                                     | Idle pod TTL before scale-down.                                                                                                               |
 |                 | `version_retention`                       | `24h`                                                    | Idle version GC: delete a version's StatefulSet + Service after this long with zero replicas and no pinned sessions (`<= 0` disables; positive values `< 1m` rejected). |
+|                 | `engine_wait_ready_timeout`               | `10m`                                                    | Bound on waiting for a newly scaled or pending engine pod to become Ready on the leader (`0 < value <= 1h`, must not exceed `server.forward_retry.response_header_timeout`). |
 |                 | `engine_extra_env`                        | `{}`                                                     | Extra env vars on engine pods (proxy vars etc.).                                                                                              |
 |                 | `engine_extra_env_from`                   | `{}`                                                     | Env vars from Secret keys (proxy credentials).                                                                                                |
 |                 | `engine_ca_secret`                        | `""`                                                     | Secret with custom CA PEM bundle; empty = off.                                                                                                |
@@ -645,6 +652,18 @@ has zero replicas and no pinned sessions for `version_retention` (default
 collected: the supervisor deletes its
 Service and StatefulSet (the StatefulSet PVC retention policy removes its
 disk).
+
+Provisioning waits for a new or pending engine pod to become Ready for at most
+`fleet.engine_wait_ready_timeout` (default `10m`). If a not-ready replica for
+the version already exists, `POST /v1/engines` attaches to and waits on that
+pending pod instead of scaling up a duplicate; at the version ceiling it still
+answers `429 no engine capacity`. Provisioning failures are mapped honestly:
+capacity/quota → `429`, wait timeout → `504` with `Retry-After` (retry to attach
+to the starting engine), `ImagePullBackOff`/`InvalidImageName` or a stale
+`ErrImagePull` → `500` with the pull reason, other failures → `500`. The
+leader-side provisioning context is detached from the client disconnect and
+bounded by that wait budget plus 2 minutes, so a slow follower→leader forward
+cannot orphan the pod or push the lease into a local-only registration.
 
 The fleet provider contains both a stub (in-memory, for testing) and a real
 Kubernetes provider (`internal/repository/k8s_provider.go`) that manages StatefulSets,
@@ -2252,6 +2271,31 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   application owns the bounded drain, reserving at least 5 seconds inside
   `raft.termination_grace_period` for HTTP cleanup. There is no `sleep` and no
   leave command in the hook, and ordinary SIGTERM never calls `LeaveCluster`.
+- **Follower→leader forwarding retries (`server.forward_retry`, ADR-072 / ADR-073):** a
+  forwarded request that lands on a follower while the leader is changing is
+  retried up to `max_attempts` within `total_budget`; `per_attempt_timeout`
+  is armed **only when another attempt can follow** (a replay-safe method
+  before the final attempt), so slow leader-pinned writes such as
+  `POST /v1/engines` are bounded by `response_header_timeout` (default `15m`)
+  and the request context, never cut at the 2s per-attempt ceiling.
+  **Idempotency contract:** a request is replayed only when the
+  previous attempt provably never left the pod (`httpext.ErrNoLeader`, any
+  method) or when the method is replay-safe (`GET`, `HEAD`, `OPTIONS`, and
+  `DELETE` — idempotent by contract). `POST`/`PUT`/`PATCH` are **never** replayed
+  on a transport error, because the write may already have been applied: the
+  client receives `502`/`503` plus `Retry-After` and must reconcile by
+  re-reading state (at-least-once, never silently double-applied).
+  **Honest error mapping:** no leader → `503 no raft leader available`;
+  timeout (response-header timeout, per-attempt timeout while retryable, or
+  context deadline) → `504 leader forward timed out; the request may have been
+  applied on the leader`; invalid leader address → `502 leader address
+  unavailable`; other dial/TLS/transport failures → `502 leader unreachable`.
+  503 and 504 carry `Retry-After: <retry_after_seconds>`; a disconnected client
+  gets no error body. Browser OAuth GETs keep their redirect error screen.
+  Bodies are buffered for replay only up to 1 MiB; larger bodies are streamed
+  once and never retried. `dagger_kubernetes_leader_forward_total{method,outcome}`
+  counts every forward outcome (`success`, `no_leader`, `timeout`,
+  `unreachable`, `client_canceled`).
 - **Secret ownership:** the upstream versioned `SecretBootstrapProvider` is the
   only Raft keyring Secret writer (post-commit STAGED / ACTIVE_DUAL / settled
   publication). The supervisor's 30s CA loop only synchronizes the separate

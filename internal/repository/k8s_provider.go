@@ -50,6 +50,15 @@ const (
 	volumeCASecret            = "ca-secret" // K8s Secret volume (read-only); mounted only in init container
 
 	engineIdleSinceAnnotation = "dagger-kubernetes.io/idle-since"
+
+	// defaultWaitReadyTimeout is the default bound on waiting for an engine
+	// pod to become Ready (overridable via fleet.engine_wait_ready_timeout).
+	defaultWaitReadyTimeout = 10 * time.Minute
+	// defaultWaitPollInterval is how often WaitForReady polls pod status.
+	defaultWaitPollInterval = 2 * time.Second
+	// imagePullGracePeriod tolerates transient ErrImagePull/configuration
+	// errors (registry auth propagation, mirror failover) before failing fast.
+	imagePullGracePeriod = 30 * time.Second
 )
 
 type K8sProviderConfig struct {
@@ -81,12 +90,15 @@ type K8sProviderConfig struct {
 	PublicURL           string                         // DAGGER_CLOUD_URL injected into engine pods (OTLP/engine-events target)
 	RemoteCacheToken    string                         // legacy shared DAGGER_CLOUD_TOKEN (single-org shared mode)
 	OrgTokenProvider    func(ctx context.Context, orgID string) (string, error)
+	// WaitReadyTimeout bounds WaitForReady. Zero applies the default (10m).
+	WaitReadyTimeout time.Duration
 }
 
 type K8sProvider struct {
-	clientset kubernetes.Interface
-	cfg       K8sProviderConfig
-	scope     string // org slug when fleet.isolation=per_org
+	clientset        kubernetes.Interface
+	cfg              K8sProviderConfig
+	scope            string // org slug when fleet.isolation=per_org
+	waitPollInterval time.Duration
 }
 
 var _ domain.FleetProvider = (*K8sProvider)(nil)
@@ -127,9 +139,13 @@ func NewK8sProvider(clientset kubernetes.Interface, cfg K8sProviderConfig) *K8sP
 	if cfg.CAKey == "" {
 		cfg.CAKey = "ca.crt"
 	}
+	if cfg.WaitReadyTimeout <= 0 {
+		cfg.WaitReadyTimeout = defaultWaitReadyTimeout
+	}
 	return &K8sProvider{
-		clientset: clientset,
-		cfg:       cfg,
+		clientset:        clientset,
+		cfg:              cfg,
+		waitPollInterval: defaultWaitPollInterval,
 	}
 }
 
@@ -904,32 +920,105 @@ func (p *K8sProvider) GetReadyReplicaIP(version, podName string) (string, error)
 	return pod.Status.PodIP, nil
 }
 
-func (p *K8sProvider) WaitForReady(version, podName string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+func (p *K8sProvider) WaitForReady(ctx context.Context, version, podName string) error {
+	timeout := p.cfg.WaitReadyTimeout
+	if timeout <= 0 {
+		timeout = defaultWaitReadyTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	poll := p.waitPollInterval
+	if poll <= 0 {
+		poll = defaultWaitPollInterval
+	}
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
 
 	for {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("timeout waiting for pod %s to become ready", podName)
-		default:
-		}
-
 		pod, err := p.clientset.CoreV1().Pods(p.cfg.Namespace).Get(ctx, podName, metav1.GetOptions{})
 		if err != nil {
-			if apierrors.IsNotFound(err) {
-				time.Sleep(2 * time.Second)
-				continue
+			if !apierrors.IsNotFound(err) {
+				return fmt.Errorf("get pod %s: %w", podName, err)
 			}
-			return fmt.Errorf("get pod %s: %w", podName, err)
+		} else {
+			if p.isPodReady(pod) && pod.Status.PodIP != "" {
+				return nil
+			}
+			if reason := enginePodFailureReason(pod, time.Now()); reason != "" {
+				return fmt.Errorf("%w for pod %s: %s", domain.ErrEngineImagePull, podName, reason)
+			}
 		}
 
-		if p.isPodReady(pod) && pod.Status.PodIP != "" {
-			return nil
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("%w waiting for pod %s to become ready: %w", domain.ErrEngineProvisionTimeout, podName, ctx.Err())
+			}
+			return fmt.Errorf("wait for pod %s: %w", podName, ctx.Err())
+		case <-ticker.C:
 		}
-
-		time.Sleep(2 * time.Second)
 	}
+}
+
+// enginePodFailureReason reports why a not-ready engine pod can never become
+// ready on its own: a Failed pod, or a container stuck in an image-pull or
+// container-creation error. Immediate errors (ImagePullBackOff,
+// InvalidImageName) fail right away; transient-looking errors (ErrImagePull,
+// CreateContainerConfigError, CreateContainerError) must persist past
+// imagePullGracePeriod first. An empty return means keep waiting.
+func enginePodFailureReason(pod *corev1.Pod, now time.Time) string {
+	if pod.Status.Phase == corev1.PodFailed {
+		if pod.Status.Reason != "" {
+			return fmt.Sprintf("pod failed: %s", pod.Status.Reason)
+		}
+		return "pod failed"
+	}
+	for i := range pod.Status.ContainerStatuses {
+		status := &pod.Status.ContainerStatuses[i]
+		if status.State.Waiting == nil {
+			continue
+		}
+		reason := status.State.Waiting.Reason
+		switch reason {
+		case "ImagePullBackOff", "InvalidImageName":
+			return waitingFailureReason(reason, status.State.Waiting.Message)
+		case "ErrImagePull", "CreateContainerConfigError", "CreateContainerError":
+			// Transient (registry auth propagation, mirror failover): only
+			// fail fast when the pod has been stuck this way for a while.
+			if waitingSince := podWaitingSince(pod); !waitingSince.IsZero() && now.Sub(waitingSince) >= imagePullGracePeriod {
+				return waitingFailureReason(reason, status.State.Waiting.Message)
+			}
+		}
+	}
+	return ""
+}
+
+// waitingFailureReason formats a container waiting reason with its message.
+func waitingFailureReason(reason, message string) string {
+	if message == "" {
+		return reason
+	}
+	return fmt.Sprintf("%s: %s", reason, message)
+}
+
+// podWaitingSince approximates when a pod first stopped being ready: the
+// LastTransitionTime of its Ready (or ContainersReady) condition, or its
+// creation start time when no condition is recorded yet.
+func podWaitingSince(pod *corev1.Pod) time.Time {
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady && !cond.LastTransitionTime.IsZero() {
+			return cond.LastTransitionTime.Time
+		}
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.ContainersReady && !cond.LastTransitionTime.IsZero() {
+			return cond.LastTransitionTime.Time
+		}
+	}
+	if pod.Status.StartTime != nil {
+		return pod.Status.StartTime.Time
+	}
+	return time.Time{}
 }
 
 func (p *K8sProvider) GetEngineImage(version string) string {

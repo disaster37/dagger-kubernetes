@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +24,10 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/cloudwego/hertz/pkg/route"
+	"github.com/disaster37/go-raft/httpext"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/disaster/dagger-kubernetes/internal/domain"
 	"github.com/disaster/dagger-kubernetes/internal/repository"
 )
 
@@ -608,12 +615,12 @@ func TestLeaderForwardStreamsSSE(t *testing.T) {
 	})
 	time.Sleep(200 * time.Millisecond)
 
-	url := "http://" + ln.Addr().String() + "/api/v1/traces/abc/live"
+	streamURL := "http://" + ln.Addr().String() + "/api/v1/traces/abc/live"
 	firstLine := make(chan string, 1)
 	restCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		resp, err := http.Get(url)
+		resp, err := http.Get(streamURL)
 		if err != nil {
 			errCh <- err
 			return
@@ -660,6 +667,327 @@ func TestLeaderForwardStreamsSSE(t *testing.T) {
 		t.Fatalf("read rest of stream: %v", err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out reading the second SSE event")
+	}
+}
+
+// TestForwardOnceTimeoutArmedOnlyWhenRetryable proves the per-attempt timeout
+// only cuts an attempt when a retry can actually follow (ADR-073 D1): slow
+// writes and final GET attempts are bounded by the parent context and the
+// transport response-header timeout, not by per_attempt_timeout.
+func TestForwardOnceTimeoutArmedOnlyWhenRetryable(t *testing.T) {
+	const slowDelay = 300 * time.Millisecond
+	tests := []struct {
+		name              string
+		method            string
+		policy            domain.ForwardRetryConfig
+		failOnFinal       bool
+		wantAttempts      int
+		wantErr           bool
+		wantFirstCanceled bool
+		wantFinalCanceled bool
+		wantMinElapsed    time.Duration
+	}{
+		{
+			name:   "slow POST write is not cut by per-attempt timeout",
+			method: "POST",
+			policy: domain.ForwardRetryConfig{
+				Enabled: true, MaxAttempts: 3, PerAttemptTimeout: 100 * time.Millisecond, TotalBudget: 5 * time.Second,
+			},
+			wantAttempts:      1,
+			wantFirstCanceled: false,
+			wantMinElapsed:    slowDelay,
+		},
+		{
+			name:   "GET arms timeout on early attempts only",
+			method: "GET",
+			policy: domain.ForwardRetryConfig{
+				Enabled: true, MaxAttempts: 2, PerAttemptTimeout: 100 * time.Millisecond, TotalBudget: 5 * time.Second,
+			},
+			wantAttempts:      2,
+			wantFirstCanceled: true,
+			wantFinalCanceled: false,
+			wantMinElapsed:    slowDelay,
+		},
+		{
+			name:   "GET retries canceled attempt and exhausts attempts",
+			method: "GET",
+			policy: domain.ForwardRetryConfig{
+				Enabled: true, MaxAttempts: 2, PerAttemptTimeout: 100 * time.Millisecond, TotalBudget: 5 * time.Second,
+			},
+			failOnFinal:       true,
+			wantAttempts:      2,
+			wantErr:           true,
+			wantFirstCanceled: true,
+			wantFinalCanceled: false,
+		},
+		{
+			name:   "disabled policy makes one uncut attempt",
+			method: "GET",
+			policy: domain.ForwardRetryConfig{
+				Enabled: false, MaxAttempts: 3, PerAttemptTimeout: 100 * time.Millisecond, TotalBudget: 5 * time.Second,
+			},
+			wantAttempts:      1,
+			wantFirstCanceled: false,
+			wantMinElapsed:    slowDelay,
+		},
+		{
+			name:   "single-attempt GET is not cut",
+			method: "GET",
+			policy: domain.ForwardRetryConfig{
+				Enabled: true, MaxAttempts: 1, PerAttemptTimeout: 100 * time.Millisecond, TotalBudget: 5 * time.Second,
+			},
+			wantAttempts:      1,
+			wantFirstCanceled: false,
+			wantMinElapsed:    slowDelay,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			s := env.server
+			s.cfg.ForwardRetry = tc.policy
+			slow := &slowTestForwarder{delay: slowDelay, failOnFinal: tc.failOnFinal, maxAttempts: tc.policy.MaxAttempts}
+			s.forwardFn = slow.forward
+
+			start := time.Now()
+			resp, err := s.forwardWithRetry(context.Background(), tc.method, "/v1/engines", map[string][]string{}, []byte("payload"), nil)
+			elapsed := time.Since(start)
+
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && (resp == nil || resp.StatusCode != consts.StatusOK) {
+				t.Fatalf("response = %+v, want 200", resp)
+			}
+			if slow.attempts != tc.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", slow.attempts, tc.wantAttempts)
+			}
+			if slow.canceled[0] != tc.wantFirstCanceled {
+				t.Fatalf("first attempt canceled = %v, want %v", slow.canceled[0], tc.wantFirstCanceled)
+			}
+			if tc.wantAttempts > 1 && slow.canceled[len(slow.canceled)-1] != tc.wantFinalCanceled {
+				t.Fatalf("final attempt canceled = %v, want %v", slow.canceled[len(slow.canceled)-1], tc.wantFinalCanceled)
+			}
+			if elapsed < tc.wantMinElapsed {
+				t.Fatalf("elapsed = %s, want >= %s", elapsed, tc.wantMinElapsed)
+			}
+		})
+	}
+}
+
+// slowTestForwarder blocks for delay (or until its attempt ctx is canceled)
+// and records whether each attempt's ctx was canceled.
+type slowTestForwarder struct {
+	delay       time.Duration
+	failOnFinal bool
+	maxAttempts int
+	attempts    int
+	canceled    []bool
+}
+
+func (f *slowTestForwarder) forward(ctx context.Context, _ *httpext.ForwardRequest) (*httpext.ForwardResponse, error) {
+	f.attempts++
+	attempt := f.attempts
+	if f.failOnFinal && attempt >= f.maxAttempts {
+		f.canceled = append(f.canceled, ctx.Err() != nil)
+		return nil, errors.New("transport failure on final attempt")
+	}
+	timer := time.NewTimer(f.delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		f.canceled = append(f.canceled, true)
+		return nil, ctx.Err()
+	case <-timer.C:
+		f.canceled = append(f.canceled, ctx.Err() != nil)
+		return &httpext.ForwardResponse{
+			StatusCode: consts.StatusOK,
+			Header:     map[string][]string{},
+			Body:       io.NopCloser(strings.NewReader("ok")),
+		}, nil
+	}
+}
+
+type timeoutNetErr struct{}
+
+func (timeoutNetErr) Error() string   { return "i/o timeout" }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return true }
+
+// TestMapForwardError pins the forward middleware error contract (ADR-073
+// D3/§7): honest 503/504/502 mapping, Retry-After hints, OAuth redirect
+// preservation, and the outcome metric.
+func TestMapForwardError(t *testing.T) {
+	tests := []struct {
+		name           string
+		method         string
+		path           string
+		err            error
+		wantStatus     int
+		wantMessage    string
+		wantRetryAfter string
+		wantRedirect   bool
+		wantOutcome    string
+	}{
+		{
+			name:           "no leader is 503 with retry-after",
+			method:         "POST",
+			path:           "/api/v1/users",
+			err:            httpext.ErrNoLeader,
+			wantStatus:     http.StatusServiceUnavailable,
+			wantMessage:    "no raft leader available",
+			wantRetryAfter: "2",
+			wantOutcome:    "no_leader",
+		},
+		{
+			name:           "url timeout is 504 with retry-after",
+			method:         "POST",
+			path:           "/v1/engines",
+			err:            &url.Error{Op: "Post", URL: "https://leader:8082/v1/engines", Err: timeoutNetErr{}},
+			wantStatus:     http.StatusGatewayTimeout,
+			wantMessage:    "leader forward timed out; the request may have been applied on the leader",
+			wantRetryAfter: "2",
+			wantOutcome:    "timeout",
+		},
+		{
+			name:           "wrapped deadline exceeded is 504",
+			method:         "POST",
+			path:           "/v1/engines",
+			err:            fmt.Errorf("forward: %w", context.DeadlineExceeded),
+			wantStatus:     http.StatusGatewayTimeout,
+			wantMessage:    "leader forward timed out; the request may have been applied on the leader",
+			wantRetryAfter: "2",
+			wantOutcome:    "timeout",
+		},
+		{
+			name:           "wrapped canceled with live parent is 504",
+			method:         "POST",
+			path:           "/v1/engines",
+			err:            fmt.Errorf("forward: %w", context.Canceled),
+			wantStatus:     http.StatusGatewayTimeout,
+			wantMessage:    "leader forward timed out; the request may have been applied on the leader",
+			wantRetryAfter: "2",
+			wantOutcome:    "timeout",
+		},
+		{
+			name:        "connection refused is 502 leader unreachable",
+			method:      "POST",
+			path:        "/v1/engines",
+			err:         &url.Error{Op: "Post", URL: "https://leader:8082/v1/engines", Err: errors.New("connection refused")},
+			wantStatus:  http.StatusBadGateway,
+			wantMessage: "leader unreachable",
+			wantOutcome: "unreachable",
+		},
+		{
+			name:        "invalid leader address is 502 address unavailable",
+			method:      "POST",
+			path:        "/v1/engines",
+			err:         httpext.ErrInvalidLeaderAddr,
+			wantStatus:  http.StatusBadGateway,
+			wantMessage: "leader address unavailable",
+			wantOutcome: "unreachable",
+		},
+		{
+			name:           "oauth browser GET keeps redirect on no leader",
+			method:         "GET",
+			path:           "/api/v1/auth/oauth/github/callback?code=abc",
+			err:            httpext.ErrNoLeader,
+			wantStatus:     http.StatusFound,
+			wantRetryAfter: "2",
+			wantRedirect:   true,
+			wantOutcome:    "no_leader",
+		},
+		{
+			name:           "oauth browser GET keeps redirect on timeout",
+			method:         "GET",
+			path:           "/api/v1/auth/oauth/github/callback?code=abc",
+			err:            fmt.Errorf("forward: %w", context.DeadlineExceeded),
+			wantStatus:     http.StatusFound,
+			wantRetryAfter: "2",
+			wantRedirect:   true,
+			wantOutcome:    "timeout",
+		},
+		{
+			name:        "successful forward counts success",
+			method:      "POST",
+			path:        "/v1/engines",
+			err:         nil,
+			wantStatus:  http.StatusOK,
+			wantMessage: "from-leader",
+			wantOutcome: "success",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			s := env.server
+			s.leaderInfo = &fakeLeaderInfo{leader: false, addr: "127.0.0.1:8082"}
+			s.internalControlPort = 8082
+			s.cfg.ForwardRetry = domain.ForwardRetryConfig{
+				Enabled:           true,
+				MaxAttempts:       1,
+				PerAttemptTimeout: time.Second,
+				TotalBudget:       5 * time.Second,
+				RetryAfterSeconds: 2,
+			}
+			fake := &fakeForwarder{}
+			if tc.err != nil {
+				fake.errs = []error{tc.err}
+			}
+			s.forwardFn = fake.forward
+			e := newLeaderForwardEngine(s)
+
+			resp := ut.PerformRequest(e, tc.method, tc.path, nil)
+			if got := resp.Result().StatusCode(); got != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body %s)", got, tc.wantStatus, resp.Result().Body())
+			}
+			switch {
+			case tc.wantRedirect:
+				loc := string(resp.Result().Header.Peek("Location"))
+				if !strings.Contains(loc, "error=oauth") {
+					t.Fatalf("Location = %q, want oauth error redirect", loc)
+				}
+			case tc.err == nil:
+				if got := string(resp.Result().Body()); got != tc.wantMessage {
+					t.Fatalf("body = %q, want %q", got, tc.wantMessage)
+				}
+			default:
+				var body ErrorResponse
+				if err := json.Unmarshal(resp.Result().Body(), &body); err != nil {
+					t.Fatalf("decode body %q: %v", resp.Result().Body(), err)
+				}
+				if body.Message != tc.wantMessage {
+					t.Fatalf("message = %q, want %q", body.Message, tc.wantMessage)
+				}
+			}
+			if got := string(resp.Result().Header.Peek("Retry-After")); got != tc.wantRetryAfter {
+				t.Fatalf("Retry-After = %q, want %q", got, tc.wantRetryAfter)
+			}
+			counter := s.metrics.LeaderForwardTotal.WithLabelValues(tc.method, tc.wantOutcome)
+			if got := testutil.ToFloat64(counter); got != 1 {
+				t.Fatalf("LeaderForwardTotal{%s,%s} = %v, want 1", tc.method, tc.wantOutcome, got)
+			}
+		})
+	}
+}
+
+func TestMapForwardErrorClientCanceledWritesNothing(t *testing.T) {
+	env := newTestEnv(t)
+	s := env.server
+	c := ut.CreateUtRequestContext("POST", "/v1/engines", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	s.mapForwardError(ctx, c, context.Canceled)
+
+	if status := c.Response.StatusCode(); status >= 500 {
+		t.Fatalf("status = %d, want no 5xx status written to a canceled client", status)
+	}
+	if body := c.Response.Body(); len(body) != 0 {
+		t.Fatalf("body = %q, want nothing written", body)
+	}
+	if got := testutil.ToFloat64(s.metrics.LeaderForwardTotal.WithLabelValues("POST", "client_canceled")); got != 1 {
+		t.Fatalf("client_canceled metric = %v, want 1", got)
 	}
 }
 
@@ -719,4 +1047,40 @@ func TestLeaderForwardPassesRedirectThrough(t *testing.T) {
 	if got := string(resp.Result().Header.Peek("Location")); got != "/auth/callback?redirect=%2Fpipelines" {
 		t.Fatalf("Location = %q, want the redirect target", got)
 	}
+}
+
+// fakeForwarder scripts per-attempt outcomes for the retry policy tests. Each
+// entry in errs is the outcome of one attempt: a nil entry (or running past the
+// end of errs) means the attempt succeeded with status.
+type fakeForwarder struct {
+	mu         sync.Mutex
+	attempts   int
+	bodies     []string
+	errs       []error
+	status     int
+	lastHeader http.Header
+}
+
+func (f *fakeForwarder) forward(_ context.Context, req *httpext.ForwardRequest) (*httpext.ForwardResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attempts++
+	f.lastHeader = req.Header.Clone()
+	if req.Body != nil {
+		raw, _ := io.ReadAll(req.Body)
+		f.bodies = append(f.bodies, string(raw))
+	}
+	idx := f.attempts - 1
+	if idx < len(f.errs) && f.errs[idx] != nil {
+		return nil, f.errs[idx]
+	}
+	status := f.status
+	if status == 0 {
+		status = consts.StatusOK
+	}
+	return &httpext.ForwardResponse{
+		StatusCode: status,
+		Header:     map[string][]string{},
+		Body:       io.NopCloser(strings.NewReader("from-leader")),
+	}, nil
 }

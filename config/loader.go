@@ -40,6 +40,7 @@ var supervisorValidations = []validation{
 	{wrap: "validate group mapping default limit", fn: validateOAuthGroupMappingDefaultLimit},
 	{wrap: "validate oauth admin_groups", fn: validateOAuthAdminGroups},
 	{wrap: "validate server config", fn: validateServerConfig},
+	{wrap: "validate forward retry config", fn: validateForwardRetry},
 	{wrap: "validate org config", fn: validateOrgConfig},
 	{wrap: "validate fleet config", fn: validateFleetConfig},
 	{wrap: "validate cli config", fn: validateCLIConfig},
@@ -91,6 +92,12 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("server.max_data_conns", 2048)
 	v.SetDefault("server.internal_control_url", "")
 	v.SetDefault("server.internal_data_host", "")
+	v.SetDefault("server.forward_retry.enabled", true)
+	v.SetDefault("server.forward_retry.max_attempts", 3)
+	v.SetDefault("server.forward_retry.per_attempt_timeout", "2s")
+	v.SetDefault("server.forward_retry.total_budget", "5s")
+	v.SetDefault("server.forward_retry.retry_after_seconds", 1)
+	v.SetDefault("server.forward_retry.response_header_timeout", "15m")
 
 	v.SetDefault("auth.internal.enabled", true)
 	v.SetDefault("auth.internal.tokens_file", "/etc/dagger-kubernetes/tokens")
@@ -294,6 +301,7 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("fleet.max_sessions_per_replica", 8)
 	v.SetDefault("fleet.replica_idle_ttl", 5*time.Minute)
 	v.SetDefault("fleet.version_retention", 24*time.Hour)
+	v.SetDefault("fleet.engine_wait_ready_timeout", "10m")
 	v.SetDefault("fleet.engine_image_registry", "registry.dagger.io/engine")
 	v.SetDefault("fleet.engine_storage_class", "")
 	v.SetDefault("fleet.engine_storage_size", "50Gi")
@@ -633,6 +641,42 @@ func validateServerConfig(cfg *domain.Config) error {
 	return nil
 }
 
+// validateForwardRetry bounds the follower->leader forward retry policy. The
+// total budget must stay below typical client and ingress timeouts so a retried
+// request can never outlive the caller's patience.
+func validateForwardRetry(cfg *domain.Config) error {
+	r := cfg.Server.ForwardRetry
+	// The response-header timeout bounds the whole leader wait (transport
+	// level), so it is validated even when retries are disabled, and it must
+	// cover the leader's provisioning budget or a slow provision could never
+	// complete through a follower (ADR-073).
+	if r.ResponseHeaderTimeout <= 0 {
+		return fmt.Errorf("server.forward_retry.response_header_timeout must be > 0, got %s", r.ResponseHeaderTimeout)
+	}
+	if r.ResponseHeaderTimeout > time.Hour {
+		return fmt.Errorf("server.forward_retry.response_header_timeout must be <= 1h, got %s", r.ResponseHeaderTimeout)
+	}
+	if cfg.Fleet.EngineWaitReadyTimeout > 0 && r.ResponseHeaderTimeout < cfg.Fleet.EngineWaitReadyTimeout {
+		return fmt.Errorf("server.forward_retry.response_header_timeout (%s) must be >= fleet.engine_wait_ready_timeout (%s)", r.ResponseHeaderTimeout, cfg.Fleet.EngineWaitReadyTimeout)
+	}
+	if !r.Enabled {
+		return nil
+	}
+	if r.MaxAttempts < 1 {
+		return fmt.Errorf("server.forward_retry.max_attempts must be >= 1, got %d", r.MaxAttempts)
+	}
+	if r.PerAttemptTimeout <= 0 {
+		return fmt.Errorf("server.forward_retry.per_attempt_timeout must be > 0, got %s", r.PerAttemptTimeout)
+	}
+	if r.TotalBudget <= 0 || r.TotalBudget > 30*time.Second {
+		return fmt.Errorf("server.forward_retry.total_budget must be > 0 and <= 30s, got %s", r.TotalBudget)
+	}
+	if r.RetryAfterSeconds < 0 || r.RetryAfterSeconds > 60 {
+		return fmt.Errorf("server.forward_retry.retry_after_seconds must be between 0 and 60, got %d", r.RetryAfterSeconds)
+	}
+	return nil
+}
+
 // validateAuthConfig enforces the auth-provider gating rules:
 //   - auth is always required (no fully-disabled mode);
 //   - auth.internal.enabled: false is only allowed when OAuth is enabled and
@@ -902,6 +946,9 @@ func validateFleetConfig(cfg *domain.Config) error {
 	}
 	if cfg.Fleet.VersionRetention > 0 && cfg.Fleet.VersionRetention < time.Minute {
 		return fmt.Errorf("fleet.version_retention = %v is too small; use a duration with an explicit unit of at least 1m (or <= 0 to disable GC)", cfg.Fleet.VersionRetention)
+	}
+	if cfg.Fleet.EngineWaitReadyTimeout <= 0 || cfg.Fleet.EngineWaitReadyTimeout > time.Hour {
+		return fmt.Errorf("fleet.engine_wait_ready_timeout must be > 0 and <= 1h, got %s", cfg.Fleet.EngineWaitReadyTimeout)
 	}
 	return nil
 }

@@ -67,6 +67,35 @@ type ServerConfig struct {
 	// InternalDataHost is the in-cluster data-plane host returned to
 	// in-cluster engine/runner callers (e.g. <release>-data.<ns>.svc:8443).
 	InternalDataHost string `mapstructure:"internal_data_host"`
+	// ForwardRetry bounds the follower->leader forward retry policy (P2-7).
+	ForwardRetry ForwardRetryConfig `mapstructure:"forward_retry"`
+}
+
+// ForwardRetryConfig bounds how the follower->leader forward hop reacts to a
+// leader change: a bounded number of attempts inside a total budget, with a
+// per-attempt timeout and the Retry-After hint returned to clients when the
+// retries are exhausted.
+//
+// Idempotency contract: a request is replayed only when the previous attempt
+// provably never reached a leader (httpext.ErrNoLeader) or when the method is
+// replay-safe (GET/HEAD/OPTIONS and DELETE, which is idempotent by contract).
+// Non-idempotent writes are never replayed on a transport error — the client
+// sees 502/503 and must reconcile by re-reading state (at-least-once
+// semantics, ADR-072).
+//
+// PerAttemptTimeout is armed only when a retry can actually follow (ADR-073):
+// on the final attempt, or when the method/body cannot be replayed, the
+// attempt is bounded by ResponseHeaderTimeout and the parent context instead.
+// ResponseHeaderTimeout bounds the wait for the leader's response headers on
+// every attempt (transport-level); it must exceed the leader's provisioning
+// wait budget.
+type ForwardRetryConfig struct {
+	Enabled               bool          `mapstructure:"enabled"`
+	MaxAttempts           int           `mapstructure:"max_attempts"`
+	PerAttemptTimeout     time.Duration `mapstructure:"per_attempt_timeout"`
+	TotalBudget           time.Duration `mapstructure:"total_budget"`
+	RetryAfterSeconds     int           `mapstructure:"retry_after_seconds"`
+	ResponseHeaderTimeout time.Duration `mapstructure:"response_header_timeout"`
 }
 
 type AuthConfig struct {
@@ -505,11 +534,14 @@ type EnvVarSource struct {
 }
 
 type FleetConfig struct {
-	Namespace              string                  `mapstructure:"namespace"`
-	MaxReplicasPerVersion  int                     `mapstructure:"max_replicas_per_version"`
-	MaxSessionsPerReplica  int                     `mapstructure:"max_sessions_per_replica"`
-	ReplicaIdleTTL         time.Duration           `mapstructure:"replica_idle_ttl"`
-	VersionRetention       time.Duration           `mapstructure:"version_retention"`
+	Namespace             string        `mapstructure:"namespace"`
+	MaxReplicasPerVersion int           `mapstructure:"max_replicas_per_version"`
+	MaxSessionsPerReplica int           `mapstructure:"max_sessions_per_replica"`
+	ReplicaIdleTTL        time.Duration `mapstructure:"replica_idle_ttl"`
+	VersionRetention      time.Duration `mapstructure:"version_retention"`
+	// EngineWaitReadyTimeout bounds how long a provision request waits for a
+	// newly scaled (or pending) engine pod to become Ready. Default: 10m.
+	EngineWaitReadyTimeout time.Duration           `mapstructure:"engine_wait_ready_timeout"`
 	EngineImageRegistry    string                  `mapstructure:"engine_image_registry"`
 	EngineStorageClass     string                  `mapstructure:"engine_storage_class"`
 	EngineStorageSize      string                  `mapstructure:"engine_storage_size"`

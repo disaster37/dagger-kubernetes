@@ -1,8 +1,10 @@
 package domain
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -37,6 +39,14 @@ type AcquireResult struct {
 	Image   string
 }
 
+// Engine provisioning sentinels (ADR-073). They let the handler distinguish
+// an honest provisioning timeout or image-pull failure from capacity limits.
+var (
+	ErrEngineProvisionTimeout = errors.New("engine provisioning timed out")
+	ErrEngineImagePull        = errors.New("engine image pull failed")
+	ErrEngineCapacity         = errors.New("engine capacity reached")
+)
+
 // PVCInfo is a per-pod PVC of an engine version's StatefulSet.
 type PVCInfo struct {
 	Name    string
@@ -52,7 +62,7 @@ type FleetProvider interface {
 	ScaleUp(version string, targetReplicas int) error
 	ScaleDown(version string, ordinal int) error
 	GetReadyReplicaIP(version string, podName string) (string, error)
-	WaitForReady(version string, podName string) error
+	WaitForReady(ctx context.Context, version string, podName string) error
 	GetEngineImage(version string) string
 	AllVersions() ([]string, error)
 	// VersionIdleSince returns the RFC3339 UTC time the version was first

@@ -576,9 +576,11 @@ func (p *stubFleetProvider) GetReplicas(v string) ([]domain.Replica, error) {
 func (p *stubFleetProvider) ScaleUp(string, int) error                        { return nil }
 func (p *stubFleetProvider) ScaleDown(string, int) error                      { return nil }
 func (p *stubFleetProvider) GetReadyReplicaIP(string, string) (string, error) { return "", nil }
-func (p *stubFleetProvider) WaitForReady(string, string) error                { return nil }
-func (p *stubFleetProvider) GetEngineImage(v string) string                   { return v }
-func (p *stubFleetProvider) AllVersions() ([]string, error)                   { return p.versions, p.allErr }
+func (p *stubFleetProvider) WaitForReady(context.Context, string, string) error {
+	return nil
+}
+func (p *stubFleetProvider) GetEngineImage(v string) string { return v }
+func (p *stubFleetProvider) AllVersions() ([]string, error) { return p.versions, p.allErr }
 func (p *stubFleetProvider) VersionIdleSince(string) (time.Time, bool, error) {
 	return time.Time{}, false, nil
 }

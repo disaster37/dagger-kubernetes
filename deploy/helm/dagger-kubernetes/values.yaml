@@ -221,6 +221,20 @@ supervisor:
 ##   StatefulSet pod names, peer discovery from the headless Service DNS, and
 ##   the internal CA is auto-bootstrapped in the <release>-raft-ca Secret.
   config:
+## @param supervisor.config.server.forwardRetry.enabled Retry the follower->leader forward hop across a leader change. `false` restores a single attempt. Default: true.
+## @param supervisor.config.server.forwardRetry.maxAttempts Attempt ceiling per forwarded request. Default: 3.
+## @param supervisor.config.server.forwardRetry.perAttemptTimeout Per-attempt ceiling, armed only when a retry can follow (ADR-073). Must be `> 0`. Default: "2s".
+## @param supervisor.config.server.forwardRetry.totalBudget Total retry budget; bounds only the retry loop, never the final wait for response headers. Must be `<= 30s`. Default: "5s".
+## @param supervisor.config.server.forwardRetry.retryAfterSeconds Retry-After hint (seconds) sent with 503/504 responses. Default: 1.
+## @param supervisor.config.server.forwardRetry.responseHeaderTimeout Bound on the follower->leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= supervisor.config.fleet.engineWaitReadyTimeout`. Default: "15m".
+    server:
+      forwardRetry:
+        enabled: true
+        maxAttempts: 3
+        perAttemptTimeout: "2s"
+        totalBudget: "5s"
+        retryAfterSeconds: 1
+        responseHeaderTimeout: "15m"
     raft:
 ## @param supervisor.config.raft.clusterDomain Cluster DNS suffix appended to peer addresses (`<pod>.<headless>.<ns>.svc.<clusterDomain>`). Default `"cluster.local"` produces fully-qualified names that bypass CoreDNS negative-cache poisoning (short `.svc` names go through the cache plugin which can serve stale NXDOMAIN for up to 30 s during bootstrap). Set to `""` only when your cluster DNS does not serve the `cluster.local` suffix.
       clusterDomain: "cluster.local"
@@ -346,6 +360,7 @@ supervisor:
 ## @param supervisor.config.fleet.maxSessionsPerReplica Maximum concurrent sessions per engine replica.
 ## @param supervisor.config.fleet.replicaIdleTtl Idle TTL before scaling down an engine replica.
 ## @param supervisor.config.fleet.versionRetention Idle version GC: delete a version's StatefulSet + Service after this long with zero replicas and no pinned sessions (<= 0 disables; positive values < 1m rejected).
+## @param supervisor.config.fleet.engineWaitReadyTimeout Bound on waiting for a newly scaled or pending engine pod to become Ready on the leader. Must be `> 0` and `<= 1h`, and must not exceed server.forwardRetry.responseHeaderTimeout. Default: "10m".
 ## @param supervisor.config.fleet.engineImageRegistry Engine container image registry.
 ## @param supervisor.config.fleet.engineStorageClass StorageClass for engine PVCs (empty = cluster default).
 ## @param supervisor.config.fleet.engineStorageSize PVC size for each engine.
@@ -385,6 +400,7 @@ supervisor:
       maxSessionsPerReplica: 8
       replicaIdleTtl: "5m"
       versionRetention: "24h"
+      engineWaitReadyTimeout: "10m"
       engineImageRegistry: "registry.dagger.io/engine"
       engineStorageClass: ""
       engineStorageSize: "50Gi"

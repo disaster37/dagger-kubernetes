@@ -25,6 +25,17 @@ data:
       max_data_conns: 2048
       internal_control_url: {{ printf "https://%s-control.%s.svc:%v" (include "dagger-kubernetes.fullname" .) (include "dagger-kubernetes.namespace" .) .Values.service.control.port | quote }}
       internal_data_host: {{ printf "%s-data.%s.svc:%v" (include "dagger-kubernetes.fullname" .) (include "dagger-kubernetes.namespace" .) .Values.service.data.port | quote }}
+      # Bounded follower->leader retry (P2-7). Non-idempotent writes are only
+      # replayed when the previous attempt provably never reached a leader.
+      # The per-attempt timeout is armed only when a retry can follow; the
+      # response-header timeout bounds slow leader-pinned writes (ADR-073).
+      forward_retry:
+        enabled: {{ .Values.supervisor.config.server.forwardRetry.enabled }}
+        max_attempts: {{ .Values.supervisor.config.server.forwardRetry.maxAttempts }}
+        per_attempt_timeout: {{ .Values.supervisor.config.server.forwardRetry.perAttemptTimeout | quote }}
+        total_budget: {{ .Values.supervisor.config.server.forwardRetry.totalBudget | quote }}
+        retry_after_seconds: {{ .Values.supervisor.config.server.forwardRetry.retryAfterSeconds }}
+        response_header_timeout: {{ .Values.supervisor.config.server.forwardRetry.responseHeaderTimeout | quote }}
     auth:
       internal:
         enabled: true
@@ -198,6 +209,7 @@ data:
       max_sessions_per_replica: {{ .Values.supervisor.config.fleet.maxSessionsPerReplica }}
       replica_idle_ttl: {{ .Values.supervisor.config.fleet.replicaIdleTtl | quote }}
       version_retention: {{ .Values.supervisor.config.fleet.versionRetention | quote }}
+      engine_wait_ready_timeout: {{ .Values.supervisor.config.fleet.engineWaitReadyTimeout | quote }}
       engine_image_registry: {{ .Values.supervisor.config.fleet.engineImageRegistry | quote }}
       engine_storage_class: {{ .Values.supervisor.config.fleet.engineStorageClass | quote }}
       engine_storage_size: {{ .Values.supervisor.config.fleet.engineStorageSize | quote }}

@@ -27,6 +27,7 @@ type Metrics struct {
 	RemoteCacheLookupMisses       *prometheus.CounterVec
 	RemoteCacheExportedBundles    *prometheus.CounterVec
 	RemoteCacheStoredBytes        *prometheus.GaugeVec
+	LeaderForwardTotal            *prometheus.CounterVec
 	OrgQuotaUsage                 *prometheus.GaugeVec
 	OrgQuotaLimit                 *prometheus.GaugeVec
 	OrgQuotaSoftExceededTotal     *prometheus.CounterVec
@@ -103,6 +104,11 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help:    "Duration of engine acquire requests",
 			Buckets: prometheus.DefBuckets,
 		}, []string{"org", "version"}),
+
+		LeaderForwardTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_leader_forward_total",
+			Help: "Total follower-to-leader forward outcomes by method and outcome",
+		}, []string{"method", "outcome"}),
 
 		ActiveLeases: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "dagger_kubernetes_active_leases",
@@ -276,6 +282,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.RemoteCacheLookupMisses,
 			m.RemoteCacheExportedBundles,
 			m.RemoteCacheStoredBytes,
+			m.LeaderForwardTotal,
 			m.WebhookSignatureInvalid,
 			m.GitHubTokenRefreshTotal,
 			m.LogSearchDuration,

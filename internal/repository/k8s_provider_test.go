@@ -528,21 +528,161 @@ func TestK8sScaleDownAlreadyZero(t *testing.T) {
 }
 
 func TestK8sWaitForReadyTimesOutOnMissingPod(t *testing.T) {
-	p, _ := defaultK8sProvider()
+	p, _ := defaultK8sProvider(func(c *K8sProviderConfig) {
+		c.WaitReadyTimeout = 100 * time.Millisecond
+	})
+	p.waitPollInterval = 10 * time.Millisecond
 
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-	defer cancel()
+	start := time.Now()
+	err := p.WaitForReady(context.Background(), "v0.20.0", "nonexistent-pod")
+	if !errors.Is(err, domain.ErrEngineProvisionTimeout) {
+		t.Fatalf("WaitForReady error = %v, want ErrEngineProvisionTimeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("WaitForReady took %s, want prompt timeout (~100ms)", elapsed)
+	}
+}
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- p.WaitForReady("v0.20.0", "nonexistent-pod")
-	}()
+func TestK8sWaitForReady(t *testing.T) {
+	now := time.Now()
+	ns := "dagger-kubernetes"
+	readyCond := func(at time.Time) []corev1.PodCondition {
+		return []corev1.PodCondition{{
+			Type:               corev1.PodReady,
+			Status:             corev1.ConditionFalse,
+			LastTransitionTime: metav1.NewTime(at),
+		}}
+	}
+	waiting := func(reason string) []corev1.ContainerStatus {
+		return []corev1.ContainerStatus{{
+			Name:  "engine",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: "pull failed"}},
+		}}
+	}
 
-	select {
-	case err := <-errCh:
-		t.Fatalf("WaitForReady returned unexpectedly: %v", err)
-	case <-ctx.Done():
-		// expected — WaitForReady loops for 5 min internally; our 1s context just proves it doesn't crash
+	tests := []struct {
+		name     string
+		pod      *corev1.Pod
+		wantErr  error
+		wantMsg  string
+		wantFast bool
+	}{
+		{
+			name: "ready pod",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "engine-0", Namespace: ns},
+				Status: corev1.PodStatus{
+					PodIP: "10.0.0.2",
+					Conditions: []corev1.PodCondition{{
+						Type: corev1.PodReady, Status: corev1.ConditionTrue,
+					}},
+				},
+			},
+		},
+		{
+			name: "ImagePullBackOff fails immediately",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "engine-0", Namespace: ns},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodPending, Conditions: readyCond(now), ContainerStatuses: waiting("ImagePullBackOff"),
+				},
+			},
+			wantErr:  domain.ErrEngineImagePull,
+			wantMsg:  "ImagePullBackOff",
+			wantFast: true,
+		},
+		{
+			name: "InvalidImageName fails immediately",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "engine-0", Namespace: ns},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodPending, Conditions: readyCond(now), ContainerStatuses: waiting("InvalidImageName"),
+				},
+			},
+			wantErr:  domain.ErrEngineImagePull,
+			wantMsg:  "InvalidImageName",
+			wantFast: true,
+		},
+		{
+			name: "fresh ErrImagePull keeps waiting until timeout",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "engine-0", Namespace: ns},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodPending, Conditions: readyCond(now), ContainerStatuses: waiting("ErrImagePull"),
+				},
+			},
+			wantErr:  domain.ErrEngineProvisionTimeout,
+			wantFast: true,
+		},
+		{
+			name: "stale ErrImagePull fails on image pull",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "engine-0", Namespace: ns},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodPending, Conditions: readyCond(now.Add(-imagePullGracePeriod - time.Second)), ContainerStatuses: waiting("ErrImagePull"),
+				},
+			},
+			wantErr:  domain.ErrEngineImagePull,
+			wantMsg:  "ErrImagePull",
+			wantFast: true,
+		},
+		{
+			name: "failed pod fails on image pull",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "engine-0", Namespace: ns},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodFailed, Reason: "Evicted",
+				},
+			},
+			wantErr:  domain.ErrEngineImagePull,
+			wantMsg:  "Evicted",
+			wantFast: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, cs := defaultK8sProvider(func(c *K8sProviderConfig) {
+				c.WaitReadyTimeout = 100 * time.Millisecond
+			})
+			p.waitPollInterval = 10 * time.Millisecond
+			if _, err := cs.CoreV1().Pods(ns).Create(context.Background(), tc.pod, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("create pod: %v", err)
+			}
+			start := time.Now()
+			err := p.WaitForReady(context.Background(), "v0.20.0", tc.pod.Name)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("WaitForReady: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("WaitForReady error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantMsg != "" && !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("error = %v, want message containing %q", err, tc.wantMsg)
+			}
+			if tc.wantFast && time.Since(start) > 2*time.Second {
+				t.Fatalf("WaitForReady took %s, want fast failure bounded by short timeout", time.Since(start))
+			}
+		})
+	}
+}
+
+func TestK8sWaitForReadyReturnsPromptlyOnCancel(t *testing.T) {
+	p, _ := defaultK8sProvider(func(c *K8sProviderConfig) {
+		c.WaitReadyTimeout = time.Minute
+	})
+	p.waitPollInterval = 10 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	err := p.WaitForReady(ctx, "v0.20.0", "nonexistent-pod")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForReady error = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("WaitForReady took %s, want prompt return on cancel", elapsed)
 	}
 }
 

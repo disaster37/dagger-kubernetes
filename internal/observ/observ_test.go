@@ -81,6 +81,7 @@ func TestNewMetricsRegisters(t *testing.T) {
 
 	m.EngineAcquireTotal.WithLabelValues("", "v0.21.4", "request").Inc()
 	m.EngineAcquireDuration.WithLabelValues("", "v0.21.4").Observe(0.1)
+	m.LeaderForwardTotal.WithLabelValues("POST", "success").Inc()
 	m.ActiveLeases.Inc()
 	m.ActiveReplicas.WithLabelValues("", "v0.21.4").Set(1)
 	m.OTelIngestTotal.WithLabelValues("traces", "success").Inc()
@@ -113,6 +114,19 @@ func TestNewMetricsRegisters(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("pipeline_disconnect_failed_total metric not registered")
+	}
+
+	found = false
+	for _, f := range fam {
+		if f.GetName() == "dagger_kubernetes_leader_forward_total" {
+			found = true
+			if len(f.GetMetric()) != 1 {
+				t.Fatalf("leader forward metric has %d series, want 1", len(f.GetMetric()))
+			}
+		}
+	}
+	if !found {
+		t.Fatal("leader_forward_total metric not registered")
 	}
 
 	found = false

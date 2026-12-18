@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/config"
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/cloudwego/hertz/pkg/route"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/sirupsen/logrus"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
@@ -424,6 +426,305 @@ func (p *faultyProvider) AllVersions() ([]string, error) {
 // AllScopes also fails: it depends on the same k8s listing as AllVersions.
 func (p *faultyProvider) AllScopes() ([]domain.FleetScope, error) {
 	return nil, fmt.Errorf("simulated k8s failure")
+}
+
+// provisionTestProvider scripts engine provisioning for handler tests.
+type provisionTestProvider struct {
+	*repository.StubProvider
+	replicas []domain.Replica
+	waitFn   func(ctx context.Context, version, podName string) error
+	ip       string
+	waitPod  string
+	scaleUps int
+}
+
+func (p *provisionTestProvider) GetReplicas(version string) ([]domain.Replica, error) {
+	return append([]domain.Replica(nil), p.replicas...), nil
+}
+
+func (p *provisionTestProvider) ScaleUp(version string, target int) error {
+	p.scaleUps++
+	return nil
+}
+
+func (p *provisionTestProvider) WaitForReady(ctx context.Context, version, podName string) error {
+	p.waitPod = podName
+	if p.waitFn != nil {
+		return p.waitFn(ctx, version, podName)
+	}
+	return nil
+}
+
+func (p *provisionTestProvider) GetReadyReplicaIP(version, podName string) (string, error) {
+	if p.ip != "" {
+		return p.ip, nil
+	}
+	return "10.0.0.50", nil
+}
+
+var _ domain.FleetProvider = (*provisionTestProvider)(nil)
+
+// installProvisionProvider wires provider into the env's fleet manager.
+func installProvisionProvider(env *testEnv, provider domain.FleetProvider) {
+	m := service.NewManager(provider, env.sessions, service.ManagerConfig{
+		MaxReplicasPerVersion: 3,
+		MaxSessionsPerReplica: 8,
+	}, env.server.logger, env.server.metrics)
+	env.server.fleetManager = m
+}
+
+func postEngine(t *testing.T, e *route.Engine, bearer, traceID string) *ut.ResponseRecorder {
+	t.Helper()
+	body := fmt.Sprintf(`{"image":"registry.dagger.io/engine:v0.21.4","trace_id":"%s"}`, traceID)
+	return ut.PerformRequest(e, "POST", "/v1/engines", &ut.Body{
+		Body: strings.NewReader(body),
+		Len:  len(body),
+	}, ut.Header{Key: "Content-Type", Value: "application/json"}, ut.Header{Key: "Authorization", Value: bearer})
+}
+
+func TestHandleEnginesSlowProvisionSucceeds(t *testing.T) {
+	env := newTestEnv(t)
+	env.server.cfg.ForwardRetry.PerAttemptTimeout = 100 * time.Millisecond
+	provider := &provisionTestProvider{
+		StubProvider: repository.NewStubProvider(),
+		waitFn: func(ctx context.Context, _, _ string) error {
+			select {
+			case <-time.After(3 * time.Second):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+	installProvisionProvider(env, provider)
+	e := newTestEngine(env.server)
+	bearer := env.loginAsAdmin(t)
+
+	resp := postEngine(t, e, bearer, "test-slow")
+	if got := resp.Result().StatusCode(); got != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", got, resp.Result().Body())
+	}
+	if provider.waitPod == "" {
+		t.Fatal("WaitForReady was not called")
+	}
+	found := false
+	for _, lease := range env.sessions.List() {
+		if lease.TraceID == "test-slow" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("provisioned lease was not registered in the session store")
+	}
+}
+
+func TestHandleEnginesProvisionContextDetachedFromClient(t *testing.T) {
+	env := newTestEnv(t)
+	waitCtxCh := make(chan context.Context, 1)
+	release := make(chan struct{})
+	provider := &provisionTestProvider{
+		StubProvider: repository.NewStubProvider(),
+		waitFn: func(ctx context.Context, _, _ string) error {
+			waitCtxCh <- ctx
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-release:
+				return nil
+			}
+		},
+	}
+	installProvisionProvider(env, provider)
+	bearer := env.loginAsAdmin(t)
+	body := `{"image":"registry.dagger.io/engine:v0.21.4","trace_id":"test-detach"}`
+	c := ut.CreateUtRequestContext("POST", "/v1/engines", &ut.Body{
+		Body: strings.NewReader(body),
+		Len:  len(body),
+	}, ut.Header{Key: "Content-Type", Value: "application/json"}, ut.Header{Key: "Authorization", Value: bearer})
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.server.handleEngines(reqCtx, c)
+	}()
+
+	var waitCtx context.Context
+	select {
+	case waitCtx = <-waitCtxCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for WaitForReady")
+	}
+	cancel()
+	if waitCtx.Err() != nil {
+		t.Fatalf("WaitForReady context was canceled with the client request: %v", waitCtx.Err())
+	}
+	if reqCtx.Err() == nil {
+		t.Fatal("request context should be canceled")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handleEngines did not finish after releasing WaitForReady")
+	}
+	if got := c.Response.StatusCode(); got != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", got, c.Response.Body())
+	}
+}
+
+func TestHandleEnginesProvisionTimeout(t *testing.T) {
+	env := newTestEnv(t)
+	env.server.cfg.EngineWaitReadyTimeout = 200 * time.Millisecond
+	provider := &provisionTestProvider{
+		StubProvider: repository.NewStubProvider(),
+		waitFn: func(ctx context.Context, _, _ string) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(200 * time.Millisecond):
+				return fmt.Errorf("%w: pod did not become ready", domain.ErrEngineProvisionTimeout)
+			}
+		},
+	}
+	installProvisionProvider(env, provider)
+	e := newTestEngine(env.server)
+	bearer := env.loginAsAdmin(t)
+
+	resp := postEngine(t, e, bearer, "test-timeout")
+	if got := resp.Result().StatusCode(); got != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504 (body %s)", got, resp.Result().Body())
+	}
+	if got := string(resp.Result().Header.Peek("Retry-After")); got != "1" {
+		t.Fatalf("Retry-After = %q, want 1", got)
+	}
+	var body ErrorResponse
+	if err := json.Unmarshal(resp.Result().Body(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Message != "engine provisioning timed out; retry to attach to the starting engine" {
+		t.Fatalf("message = %q", body.Message)
+	}
+	if got := testutil.ToFloat64(env.server.metrics.EngineAcquireTotal.WithLabelValues(env.orgID, "v0.21.4", "timeout")); got != 1 {
+		t.Fatalf("EngineAcquireTotal{timeout} = %v, want 1", got)
+	}
+}
+
+func TestHandleEnginesImagePullFailure(t *testing.T) {
+	env := newTestEnv(t)
+	provider := &provisionTestProvider{
+		StubProvider: repository.NewStubProvider(),
+		waitFn: func(ctx context.Context, _, _ string) error {
+			return fmt.Errorf("%w: ImagePullBackOff: back-off pulling image", domain.ErrEngineImagePull)
+		},
+	}
+	installProvisionProvider(env, provider)
+	e := newTestEngine(env.server)
+	bearer := env.loginAsAdmin(t)
+
+	resp := postEngine(t, e, bearer, "test-pull")
+	if got := resp.Result().StatusCode(); got != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (body %s)", got, resp.Result().Body())
+	}
+	var body ErrorResponse
+	if err := json.Unmarshal(resp.Result().Body(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !strings.Contains(body.Message, "engine image pull failed") || !strings.Contains(body.Message, "ImagePullBackOff") {
+		t.Fatalf("message = %q, want image-pull reason", body.Message)
+	}
+	if got := testutil.ToFloat64(env.server.metrics.EngineAcquireTotal.WithLabelValues(env.orgID, "v0.21.4", "image_pull")); got != 1 {
+		t.Fatalf("EngineAcquireTotal{image_pull} = %v, want 1", got)
+	}
+}
+
+func TestHandleEnginesCapacityStill429(t *testing.T) {
+	tests := []struct {
+		name     string
+		setup    func(*testEnv) *provisionTestProvider
+		wantCode int
+	}{
+		{
+			name: "engine capacity sentinel",
+			setup: func(env *testEnv) *provisionTestProvider {
+				provider := &provisionTestProvider{
+					StubProvider: repository.NewStubProvider(),
+					replicas:     []domain.Replica{{Name: "dagger-engine-v0-21-4-0", Ordinal: 0, Ready: true}},
+				}
+				// MaxSessionsPerReplica=0 leaves the ready replica unselectable
+				// so currentCount(1) >= MaxReplicasPerVersion(1) is hit.
+				m := service.NewManager(provider, env.sessions, service.ManagerConfig{
+					MaxReplicasPerVersion: 1,
+					MaxSessionsPerReplica: 1,
+				}, env.server.logger, env.server.metrics)
+				// Force capacity by treating the replica as full.
+				env.sessions.Register(env.orgID, "fp-full", "v0.21.4", "dagger-engine-v0-21-4-0", "inst-full", "trace-full", "")
+				env.server.fleetManager = m
+				return provider
+			},
+			wantCode: http.StatusTooManyRequests,
+		},
+		{
+			name: "org quota sentinel",
+			setup: func(env *testEnv) *provisionTestProvider {
+				provider := &provisionTestProvider{StubProvider: repository.NewStubProvider()}
+				m := service.NewManager(provider, env.sessions, service.ManagerConfig{
+					MaxReplicasPerVersion: 3,
+					MaxSessionsPerReplica: 8,
+				}, env.server.logger, env.server.metrics).WithEngineQuota(func(context.Context, string) (int64, error) {
+					return 0, fmt.Errorf("%w: synthetic org engine limit", domain.ErrOrgQuotaExceeded)
+				})
+				env.server.fleetManager = m
+				return provider
+			},
+			wantCode: http.StatusTooManyRequests,
+		},
+		{
+			name: "unexpected failure is 500",
+			setup: func(env *testEnv) *provisionTestProvider {
+				provider := &provisionTestProvider{
+					StubProvider: repository.NewStubProvider(),
+					waitFn: func(context.Context, string, string) error {
+						return errors.New("synthetic provisioning failure")
+					},
+				}
+				installProvisionProvider(env, provider)
+				return provider
+			},
+			wantCode: http.StatusInternalServerError,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			tc.setup(env)
+			e := newTestEngine(env.server)
+			bearer := env.loginAsAdmin(t)
+
+			resp := postEngine(t, e, bearer, "test-capacity")
+			if got := resp.Result().StatusCode(); got != tc.wantCode {
+				t.Fatalf("status = %d, want %d (body %s)", got, tc.wantCode, resp.Result().Body())
+			}
+			var body ErrorResponse
+			if err := json.Unmarshal(resp.Result().Body(), &body); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if tc.wantCode == http.StatusTooManyRequests && body.Message != "no engine capacity" {
+				t.Fatalf("message = %q, want no engine capacity", body.Message)
+			}
+			if tc.wantCode == http.StatusInternalServerError && body.Message != "engine provisioning failed" {
+				t.Fatalf("message = %q, want engine provisioning failed", body.Message)
+			}
+			outcome := "capacity"
+			if tc.wantCode == http.StatusInternalServerError {
+				outcome = "error"
+			}
+			if got := testutil.ToFloat64(env.server.metrics.EngineAcquireTotal.WithLabelValues(env.orgID, "v0.21.4", outcome)); got != 1 {
+				t.Fatalf("EngineAcquireTotal{%s} = %v, want 1", outcome, got)
+			}
+		})
+	}
 }
 
 func TestHandleFleetInfoError(t *testing.T) {

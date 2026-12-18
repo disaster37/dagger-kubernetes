@@ -326,6 +326,56 @@ func TestRenderedGraceKubeletAndAppAgree(t *testing.T) {
 	}
 }
 
+func TestRenderedForwardRetryKeys(t *testing.T) {
+	cm := findSupervisorConfigMap(t, render(t))
+	data, _ := cm["data"].(map[string]any)
+	var cfg map[string]any
+	if err := yaml.Unmarshal([]byte(data["config.app.yaml"].(string)), &cfg); err != nil {
+		t.Fatalf("decode config.app.yaml: %v", err)
+	}
+	tests := []struct {
+		path []string
+		want any
+	}{
+		{[]string{"server", "forward_retry", "enabled"}, true},
+		{[]string{"server", "forward_retry", "max_attempts"}, 3.0},
+		{[]string{"server", "forward_retry", "per_attempt_timeout"}, "2s"},
+		{[]string{"server", "forward_retry", "total_budget"}, "5s"},
+		{[]string{"server", "forward_retry", "retry_after_seconds"}, 1.0},
+		{[]string{"server", "forward_retry", "response_header_timeout"}, "15m"},
+		{[]string{"fleet", "engine_wait_ready_timeout"}, "10m"},
+	}
+	for _, tc := range tests {
+		if got := nested(cfg, tc.path...); got != tc.want {
+			t.Fatalf("%s = %#v, want %#v", strings.Join(tc.path, "."), got, tc.want)
+		}
+	}
+}
+
+// TestRenderedForwardRetryOverrides proves the configured forward retry and
+// provisioning wait knobs render into the supervisor ConfigMap.
+func TestRenderedForwardRetryOverrides(t *testing.T) {
+	cm := findSupervisorConfigMap(t, render(t,
+		"--set", "supervisor.config.server.forwardRetry.perAttemptTimeout=7s",
+		"--set", "supervisor.config.server.forwardRetry.responseHeaderTimeout=20m",
+		"--set", "supervisor.config.fleet.engineWaitReadyTimeout=12m",
+	))
+	data, _ := cm["data"].(map[string]any)
+	var cfg map[string]any
+	if err := yaml.Unmarshal([]byte(data["config.app.yaml"].(string)), &cfg); err != nil {
+		t.Fatalf("decode config.app.yaml: %v", err)
+	}
+	if got := nested(cfg, "server", "forward_retry", "per_attempt_timeout"); got != "7s" {
+		t.Fatalf("per_attempt_timeout = %#v, want 7s", got)
+	}
+	if got := nested(cfg, "server", "forward_retry", "response_header_timeout"); got != "20m" {
+		t.Fatalf("response_header_timeout = %#v, want 20m", got)
+	}
+	if got := nested(cfg, "fleet", "engine_wait_ready_timeout"); got != "12m" {
+		t.Fatalf("engine_wait_ready_timeout = %#v, want 12m", got)
+	}
+}
+
 // findTempoConfigMap picks the Tempo ConfigMap (data carries tempo.yaml).
 func findTempoConfigMap(t *testing.T, docs []map[string]any) map[string]any {
 	t.Helper()

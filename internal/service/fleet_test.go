@@ -32,6 +32,150 @@ func TestAcquireWithNoReplicas(t *testing.T) {
 	}
 }
 
+// recordingFleetProvider wraps StubProvider to script pending replicas and
+// observe ScaleUp / WaitForReady calls.
+type recordingFleetProvider struct {
+	*repository.StubProvider
+	replicas  []domain.Replica
+	scaleUps  []int
+	waitCalls []string
+	waitCtx   context.Context
+	waitErr   error
+	ip        string
+}
+
+func (p *recordingFleetProvider) GetReplicas(version string) ([]domain.Replica, error) {
+	if p.replicas != nil {
+		return append([]domain.Replica(nil), p.replicas...), nil
+	}
+	return p.StubProvider.GetReplicas(version)
+}
+
+func (p *recordingFleetProvider) ScaleUp(version string, target int) error {
+	p.scaleUps = append(p.scaleUps, target)
+	return p.StubProvider.ScaleUp(version, target)
+}
+
+func (p *recordingFleetProvider) WaitForReady(ctx context.Context, version, podName string) error {
+	p.waitCtx = ctx
+	p.waitCalls = append(p.waitCalls, podName)
+	if p.waitErr != nil {
+		return p.waitErr
+	}
+	p.replicas = []domain.Replica{{
+		Name: podName, Ordinal: 0, Version: version, PodIP: p.ip, Ready: true,
+	}}
+	return nil
+}
+
+func (p *recordingFleetProvider) GetReadyReplicaIP(version, podName string) (string, error) {
+	if p.ip != "" {
+		return p.ip, nil
+	}
+	return p.StubProvider.GetReadyReplicaIP(version, podName)
+}
+
+func TestAcquireForOrgWaitsForPendingReplica(t *testing.T) {
+	base := repository.NewStubProvider()
+	provider := &recordingFleetProvider{
+		StubProvider: base,
+		replicas: []domain.Replica{{
+			Name: "dagger-engine-v0-21-4-0", Ordinal: 0, Version: "v0.21.4", Ready: false,
+			StartedAt: time.Now().Add(-time.Minute),
+		}},
+		ip: "10.0.0.42",
+	}
+	sessions := NewStore(5 * time.Minute)
+	m := NewManager(provider, sessions, ManagerConfig{
+		MaxReplicasPerVersion: 3,
+		MaxSessionsPerReplica: 8,
+		ReplicaIdleTTL:        5 * time.Minute,
+	}, observ.NewTestLogger(), observ.NewMetrics(nil))
+
+	result, err := m.AcquireForOrg(context.Background(), "default", "v0.21.4")
+	if err != nil {
+		t.Fatalf("AcquireForOrg: %v", err)
+	}
+	if len(provider.scaleUps) != 0 {
+		t.Fatalf("ScaleUp called %v, want none (pending replica must be waited on)", provider.scaleUps)
+	}
+	if len(provider.waitCalls) != 1 || provider.waitCalls[0] != "dagger-engine-v0-21-4-0" {
+		t.Fatalf("WaitForReady calls = %v, want the pending pod", provider.waitCalls)
+	}
+	if result.PodName != "dagger-engine-v0-21-4-0" || result.PodIP != "10.0.0.42" {
+		t.Fatalf("result = %+v, want the pending pod + IP", result)
+	}
+	if provider.waitCtx == nil {
+		t.Fatal("WaitForReady did not receive the request context")
+	}
+}
+
+func TestAcquireForOrgWaitsForOldestPendingReplica(t *testing.T) {
+	base := repository.NewStubProvider()
+	now := time.Now()
+	provider := &recordingFleetProvider{
+		StubProvider: base,
+		replicas: []domain.Replica{
+			{Name: "dagger-engine-v0-21-4-1", Ordinal: 1, Ready: false, StartedAt: now},
+			{Name: "dagger-engine-v0-21-4-0", Ordinal: 0, Ready: false, StartedAt: now.Add(-time.Minute)},
+		},
+		ip: "10.0.0.7",
+	}
+	m := NewManager(provider, NewStore(5*time.Minute), ManagerConfig{
+		MaxReplicasPerVersion: 3,
+		MaxSessionsPerReplica: 8,
+	}, observ.NewTestLogger(), observ.NewMetrics(nil))
+
+	result, err := m.AcquireForOrg(context.Background(), "", "v0.21.4")
+	if err != nil {
+		t.Fatalf("AcquireForOrg: %v", err)
+	}
+	if result.PodName != "dagger-engine-v0-21-4-0" {
+		t.Fatalf("PodName = %q, want the oldest pending pod", result.PodName)
+	}
+	if len(provider.scaleUps) != 0 {
+		t.Fatalf("ScaleUp called %v, want none", provider.scaleUps)
+	}
+}
+
+func TestAcquireForOrgCapacityErrorWrapsSentinel(t *testing.T) {
+	base := repository.NewStubProvider()
+	provider := &recordingFleetProvider{
+		StubProvider: base,
+		replicas: []domain.Replica{
+			{Name: "dagger-engine-v0-21-4-0", Ordinal: 0, Ready: true},
+			{Name: "dagger-engine-v0-21-4-1", Ordinal: 1, Ready: true},
+		},
+	}
+	m := NewManager(provider, NewStore(5*time.Minute), ManagerConfig{
+		MaxReplicasPerVersion: 2,
+		MaxSessionsPerReplica: 0,
+	}, observ.NewTestLogger(), observ.NewMetrics(nil))
+
+	_, err := m.AcquireForOrg(context.Background(), "", "v0.21.4")
+	if !errors.Is(err, domain.ErrEngineCapacity) {
+		t.Fatalf("error = %v, want ErrEngineCapacity", err)
+	}
+}
+
+func TestAcquireForOrgPropagatesWaitError(t *testing.T) {
+	base := repository.NewStubProvider()
+	provider := &recordingFleetProvider{
+		StubProvider: base,
+		replicas:     []domain.Replica{},
+		waitErr:      fmt.Errorf("%w: synthetic timeout", domain.ErrEngineProvisionTimeout),
+	}
+	m := NewManager(provider, NewStore(5*time.Minute), ManagerConfig{
+		MaxReplicasPerVersion: 3,
+		MaxSessionsPerReplica: 8,
+	}, observ.NewTestLogger(), observ.NewMetrics(nil))
+
+	_, err := m.AcquireForOrg(context.Background(), "", "v0.21.4")
+	if !errors.Is(err, domain.ErrEngineProvisionTimeout) {
+		t.Fatalf("error = %v, want ErrEngineProvisionTimeout through AcquireForOrg", err)
+	}
+}
+
 func TestAcquireLeastPinned(t *testing.T) {
 	provider := repository.NewStubProvider()
 	sessions := NewStore(5 * time.Minute)

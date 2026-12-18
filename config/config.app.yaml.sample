@@ -34,6 +34,24 @@ server:
   max_data_conns: 2048                    # concurrent data-plane tunnels (default 2048).
   internal_control_url: ""                # in-cluster control URL injected into engine/runner pods, e.g. https://<release>-control.<namespace>.svc:8080.
   internal_data_host: ""                  # in-cluster data host returned to in-cluster callers, e.g. <release>-data.<namespace>.svc:8443.
+  # Follower->leader forward retry (P2-7). A leader-pinned request is retried
+  # only when the previous attempt provably never reached a leader
+  # (httpext.ErrNoLeader) or when the method is replay-safe (GET/HEAD/OPTIONS,
+  # DELETE). Non-idempotent writes are NEVER replayed after a transport error:
+  # the client sees 502/503/504 + Retry-After and must reconcile by re-reading
+  # state (at-least-once semantics — see ADR-072 / ADR-073). total_budget must
+  # stay below typical client/ingress timeouts (validated: > 0 and <= 30s).
+  # per_attempt_timeout is armed only when a retry can actually follow (not on
+  # slow/leader-pinned writes or the final attempt); response_header_timeout
+  # bounds every follower->leader wait for response headers and must be
+  # >= fleet.engine_wait_ready_timeout (validated: > 0, <= 1h).
+  forward_retry:
+    enabled: true
+    max_attempts: 3                  # attempts per forwarded request (>= 1).
+    per_attempt_timeout: "2s"        # per-attempt ceiling, only when a retry can follow.
+    total_budget: "5s"               # whole retry window for replay-safe retries.
+    retry_after_seconds: 1           # Retry-After returned with 503/504 responses.
+    response_header_timeout: "15m"   # follower->leader response-header wait (<= 1h, >= engine_wait_ready_timeout).
 
 # --- Authentication ----------------------------------------------------------
 auth:
@@ -338,6 +356,7 @@ fleet:
   max_sessions_per_replica: 8              # sessions pinned to one engine pod.
   replica_idle_ttl: "5m"                    # idle pod TTL before scale-down.
   version_retention: "24h"                   # idle version GC: delete a version's StatefulSet+Service after this long with zero replicas and no pinned sessions (<= 0 disables; positive values < 1m are rejected).
+  engine_wait_ready_timeout: "10m"          # bound on waiting for a newly scaled or pending engine pod to become Ready (0 < value <= 1h; must be <= server.forward_retry.response_header_timeout).
 
   # --- Engine pod template ---------------------------------------------------
   engine_image_registry: "registry.dagger.io/engine"  # base registry for engine images.

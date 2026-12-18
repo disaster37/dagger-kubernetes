@@ -851,6 +851,12 @@ subchart values.
 
 | Name | Type | Default | Description |
 |---|---|---|---|
+| `supervisor.config.server.forwardRetry.enabled` | bool | `true` | Retry the follower->leader forward hop across a leader change. `false` restores a single attempt. Default: true. |
+| `supervisor.config.server.forwardRetry.maxAttempts` | int | `3` | Attempt ceiling per forwarded request. Default: 3. |
+| `supervisor.config.server.forwardRetry.perAttemptTimeout` | string | `"2s"` | Per-attempt ceiling, armed only when a retry can follow (ADR-073). Must be `> 0`. Default: "2s". |
+| `supervisor.config.server.forwardRetry.totalBudget` | string | `"5s"` | Total retry budget; bounds only the retry loop, never the final wait for response headers. Must be `<= 30s`. Default: "5s". |
+| `supervisor.config.server.forwardRetry.retryAfterSeconds` | int | `1` | Retry-After hint (seconds) sent with 503/504 responses. Default: 1. |
+| `supervisor.config.server.forwardRetry.responseHeaderTimeout` | string | `"15m"` | Bound on the follower->leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= supervisor.config.fleet.engineWaitReadyTimeout`. Default: "15m". |
 | `supervisor.config.raft.tls.enabled` | bool | `true` | Enable mTLS for the Raft transport. |
 | `supervisor.config.raft.tls.clientAuth` | bool | `true` | Require and verify peer client certs (mTLS). |
 | `supervisor.config.raft.clusterDomain` | string | `"cluster.local"` | Cluster DNS suffix appended to peer addresses (`<pod>.<headless>.<ns>.svc.<clusterDomain>`). Default `"cluster.local"` produces fully-qualified names that bypass CoreDNS negative-cache poisoning (short `.svc` names go through the cache plugin which can serve stale NXDOMAIN for up to 30 s during bootstrap). Set to `""` only when your cluster DNS does not serve the `cluster.local` suffix. |
@@ -881,6 +887,7 @@ subchart values.
 | `supervisor.config.fleet.maxSessionsPerReplica` | int | `8` | Maximum concurrent sessions per engine replica. |
 | `supervisor.config.fleet.replicaIdleTtl` | string | `"5m"` | Idle TTL before scaling down an engine replica. |
 | `supervisor.config.fleet.versionRetention` | string | `"24h"` | Idle version GC: delete a version's StatefulSet + Service after this long with zero replicas and no pinned sessions (`<= 0` disables; positive values `< 1m` rejected). |
+| `supervisor.config.fleet.engineWaitReadyTimeout` | string | `"10m"` | Bound on waiting for a newly scaled or pending engine pod to become Ready on the leader. Must be `> 0` and `<= 1h`, and must not exceed `server.forwardRetry.responseHeaderTimeout`. Default: "10m". |
 | `supervisor.config.fleet.engineImageRegistry` | string | `"registry.dagger.io/engine"` | Engine container image registry. |
 | `supervisor.config.fleet.engineStorageClass` | string | `""` | StorageClass for engine PVCs (empty = cluster default). |
 | `supervisor.config.fleet.engineStorageSize` | string | `"50Gi"` | PVC size for each engine. |

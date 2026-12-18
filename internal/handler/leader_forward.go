@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/textproto"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +17,9 @@ import (
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/disaster37/go-raft/httpext"
 	rafttransport "github.com/disaster37/go-raft/transport"
+	"github.com/sirupsen/logrus"
 
+	"github.com/disaster/dagger-kubernetes/internal/domain"
 	"github.com/disaster/dagger-kubernetes/internal/repository"
 )
 
@@ -129,6 +133,10 @@ func (s *Server) getOrBuildForwarder() (*httpext.Forwarder, bool) {
 	if s.forwarder != nil && s.forwarderPort == s.internalControlPort {
 		return s.forwarder, true
 	}
+	headerTimeout := s.cfg.ForwardRetry.ResponseHeaderTimeout
+	if headerTimeout <= 0 {
+		headerTimeout = 2 * time.Minute
+	}
 	s.forwarder = httpext.NewForwarder(httpext.LeaderForwardConfig{
 		LeaderInfo:            &serverLeaderInfo{s: s},
 		TargetPort:            s.internalControlPort,
@@ -137,7 +145,7 @@ func (s *Server) getOrBuildForwarder() (*httpext.Forwarder, bool) {
 		TLSProvider:           s.effectiveForwardTLSProvider(),
 		PinnedRouteFn:         leaderPinnedRoute,
 		DialTimeout:           2 * time.Second,
-		ResponseHeaderTimeout: 2 * time.Minute,
+		ResponseHeaderTimeout: headerTimeout,
 	})
 	// A reverse proxy must pass redirects through unchanged: following them
 	// would drop the Set-Cookie headers on the OAuth callback's 302 and hand
@@ -184,8 +192,9 @@ func (s *Server) leaderForward() app.HandlerFunc {
 			return
 		}
 
-		fwd, ok := s.getOrBuildForwarder()
-		if !ok {
+		if _, ok := s.getOrBuildForwarder(); !ok {
+			s.metrics.LeaderForwardTotal.WithLabelValues(string(c.Method()), "no_leader").Inc()
+			s.setForwardRetryAfter(c)
 			s.leaderForwardFailure(c, consts.StatusServiceUnavailable, "no raft leader available")
 			c.Abort()
 			return
@@ -206,29 +215,23 @@ func (s *Server) leaderForward() app.HandlerFunc {
 			hdr[forwardedHostHeader] = []string{string(c.Host())}
 		}
 
-		var bodyReader io.Reader
+		var (
+			bodyBytes  []byte
+			bodyStream io.Reader
+		)
 		if c.Request.IsBodyStream() {
-			bodyReader = c.Request.BodyStream()
+			bodyStream = c.Request.BodyStream()
 		} else if raw := c.Request.Body(); len(raw) > 0 {
-			bodyReader = bytes.NewReader(raw)
+			bodyBytes = raw
 		}
 
-		resp, err := fwd.Forward(ctx, &httpext.ForwardRequest{
-			Method:     string(c.Method()),
-			RequestURI: string(c.Request.URI().RequestURI()),
-			Header:     hdr,
-			Body:       bodyReader,
-		})
+		resp, err := s.forwardWithRetry(ctx, string(c.Method()), string(c.Request.URI().RequestURI()), hdr, bodyBytes, bodyStream)
 		if err != nil {
-			if errors.Is(err, httpext.ErrNoLeader) {
-				s.leaderForwardFailure(c, consts.StatusServiceUnavailable, "no raft leader available")
-			} else {
-				s.logger.WithError(err).Error("leader forward failed")
-				s.leaderForwardFailure(c, consts.StatusBadGateway, "leader unreachable")
-			}
+			s.mapForwardError(ctx, c, err)
 			c.Abort()
 			return
 		}
+		s.metrics.LeaderForwardTotal.WithLabelValues(string(c.Method()), "success").Inc()
 
 		for k, values := range resp.Header {
 			if httpext.IsHopByHopHeader(k) {
@@ -247,6 +250,247 @@ func (s *Server) leaderForward() app.HandlerFunc {
 		// resp.Body when streaming finishes.
 		c.SetBodyStream(resp.Body, -1)
 		c.Abort()
+	}
+}
+
+// maxReplayableForwardBody caps the buffered body size that may be replayed on
+// a retry. Larger bodies are streamed, which makes them single-attempt.
+const maxReplayableForwardBody = 1 << 20
+
+// forwardFunc is the injectable forward primitive; (*httpext.Forwarder).Forward
+// satisfies it and tests substitute a fake.
+type forwardFunc func(ctx context.Context, req *httpext.ForwardRequest) (*httpext.ForwardResponse, error)
+
+// replaySafeMethod reports whether a method may be replayed after an ambiguous
+// failure, i.e. when the request may have reached the leader. GET/HEAD/OPTIONS
+// are read-only, and DELETE is idempotent by contract (removing an already
+// absent resource is a no-op). Every other method is a non-idempotent write and
+// is never replayed after a transport error: the client sees 502/503 and must
+// reconcile by re-reading state (at-least-once semantics, ADR-072).
+func replaySafeMethod(method string) bool {
+	switch method {
+	case "GET", "HEAD", "OPTIONS", "DELETE":
+		return true
+	default:
+		return false
+	}
+}
+
+// retryableForwardError reports whether err may be retried for method.
+// httpext.ErrNoLeader is retryable for every method because it is returned
+// before any request is sent (no leader is known), so the request was provably
+// never applied. Every other failure (a transport error, a dead connection, or
+// a malformed leader address) may have reached the leader, so it is retryable
+// only when the method itself is replay-safe.
+func retryableForwardError(method string, err error) bool {
+	if errors.Is(err, httpext.ErrNoLeader) {
+		return true
+	}
+	return replaySafeMethod(method)
+}
+
+// mapForwardError turns a failed follower->leader forward into an honest
+// client response and records the outcome metric (ADR-073 D3/D8):
+//
+//   - ErrNoLeader: 503 "no raft leader available" + Retry-After;
+//   - parent context gone (client disconnect): nothing written;
+//   - timeout class: 504 "leader forward timed out; the request may have been
+//     applied on the leader" + Retry-After;
+//   - ErrInvalidLeaderAddr: 502 "leader address unavailable";
+//   - anything else: 502 "leader unreachable".
+func (s *Server) mapForwardError(ctx context.Context, c *app.RequestContext, err error) {
+	method, path := string(c.Method()), string(c.Path())
+	if ctx.Err() != nil {
+		s.metrics.LeaderForwardTotal.WithLabelValues(method, "client_canceled").Inc()
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"method": method,
+			"path":   path,
+		}).Info("client disconnected during leader forward")
+		return
+	}
+	if errors.Is(err, httpext.ErrNoLeader) {
+		s.metrics.LeaderForwardTotal.WithLabelValues(method, "no_leader").Inc()
+		s.setForwardRetryAfter(c)
+		s.leaderForwardFailure(c, consts.StatusServiceUnavailable, "no raft leader available")
+		return
+	}
+	if isForwardTimeoutError(err) {
+		s.metrics.LeaderForwardTotal.WithLabelValues(method, "timeout").Inc()
+		s.setForwardRetryAfter(c)
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"method": method,
+			"path":   path,
+		}).Warn("leader forward timed out; the request may have been applied on the leader")
+		s.leaderForwardFailure(c, consts.StatusGatewayTimeout, "leader forward timed out; the request may have been applied on the leader")
+		return
+	}
+	s.metrics.LeaderForwardTotal.WithLabelValues(method, "unreachable").Inc()
+	if errors.Is(err, httpext.ErrInvalidLeaderAddr) {
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"method": method,
+			"path":   path,
+		}).Error("leader forward failed: invalid leader address")
+		s.leaderForwardFailure(c, consts.StatusBadGateway, "leader address unavailable")
+		return
+	}
+	s.logger.WithError(err).WithFields(logrus.Fields{
+		"method": method,
+		"path":   path,
+	}).Error("leader forward failed")
+	s.leaderForwardFailure(c, consts.StatusBadGateway, "leader unreachable")
+}
+
+// isForwardTimeoutError reports whether err is the timeout class: a context
+// deadline, a context cancel while the parent request is still alive (the
+// per-attempt timer fired), or a net/http timeout such as the forwarder's
+// ResponseHeaderTimeout.
+func isForwardTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Timeout() {
+		return true
+	}
+	return false
+}
+
+// forwardRetryPolicy returns the effective retry policy. A zero-value config
+// (tests, single-node dev) means a single attempt.
+func (s *Server) forwardRetryPolicy() domain.ForwardRetryConfig {
+	policy := s.cfg.ForwardRetry
+	if policy.MaxAttempts < 1 {
+		policy.MaxAttempts = 1
+	}
+	return policy
+}
+
+// forwarderFunc resolves the forward primitive: the injected test double when
+// set, otherwise the cached httpext.Forwarder. It returns false when no leader
+// info or internal port is available (nothing can be forwarded).
+func (s *Server) forwarderFunc() (forwardFunc, bool) {
+	if s.forwardFn != nil {
+		return s.forwardFn, true
+	}
+	fwd, ok := s.getOrBuildForwarder()
+	if !ok {
+		return nil, false
+	}
+	return fwd.Forward, true
+}
+
+// forwardWithRetry forwards a leader-pinned request to the leader, retrying
+// within the configured budget when (and only when) the failure is provably
+// safe to replay. A response — any status — is returned as-is and never
+// retried. See replaySafeMethod for the idempotency contract.
+func (s *Server) forwardWithRetry(ctx context.Context, method, requestURI string, hdr map[string][]string, body []byte, stream io.Reader) (*httpext.ForwardResponse, error) {
+	fwd, ok := s.forwarderFunc()
+	if !ok {
+		return nil, httpext.ErrNoLeader
+	}
+	policy := s.forwardRetryPolicy()
+	// A streamed body cannot be rewound, and an oversized buffered body is not
+	// kept in memory for a replay: both get a single attempt.
+	replayable := stream == nil && len(body) <= maxReplayableForwardBody
+	deadline := time.Now().Add(policy.TotalBudget)
+	for attempt := 1; ; attempt++ {
+		var bodyReader io.Reader
+		switch {
+		case stream != nil:
+			bodyReader = stream
+		case len(body) > 0:
+			bodyReader = bytes.NewReader(body)
+		}
+		// D1: only arm the per-attempt timer when another attempt can
+		// actually follow. On the final attempt, or for a body/method that
+		// cannot be replayed, the transport ResponseHeaderTimeout and the
+		// parent request context bound the attempt instead — a slow
+		// leader-pinned write must not be cut just because it exceeds the
+		// retry per-attempt timeout (ADR-073).
+		timeout := time.Duration(0)
+		if policy.Enabled && replayable && attempt < policy.MaxAttempts && replaySafeMethod(method) {
+			timeout = policy.PerAttemptTimeout
+		}
+		resp, err := forwardOnce(ctx, fwd, &httpext.ForwardRequest{
+			Method:     method,
+			RequestURI: requestURI,
+			Header:     hdr,
+			Body:       bodyReader,
+		}, timeout)
+		if err == nil {
+			return resp, nil
+		}
+		if !policy.Enabled || !replayable || attempt >= policy.MaxAttempts ||
+			!retryableForwardError(method, err) || time.Now().After(deadline) {
+			return nil, err
+		}
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"method":  method,
+			"path":    requestURI,
+			"attempt": attempt,
+		}).Debug("leader forward interrupted by a leader change; retrying")
+	}
+}
+
+// forwardOnce runs one forward attempt. The per-attempt timeout bounds only the
+// time until the leader's response HEADERS arrive: httpext.Forward returns as
+// soon as the headers are in, but the response body stays tied to the request
+// context for its whole lifetime, so a deadline (or an eager cancel) on the
+// attempt context would abort every forwarded body — including the SSE and
+// streamed OTLP routes this hop exists to preserve. On success the attempt
+// context is therefore released only when the caller closes the body (Hertz
+// closes it when response streaming finishes); on failure it is cancelled
+// immediately so a hung dial cannot leak.
+func forwardOnce(ctx context.Context, fwd forwardFunc, req *httpext.ForwardRequest, timeout time.Duration) (*httpext.ForwardResponse, error) {
+	if timeout <= 0 {
+		return fwd(ctx, req)
+	}
+	attemptCtx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(timeout, cancel)
+	resp, err := fwd(attemptCtx, req)
+	if err != nil {
+		timer.Stop()
+		cancel()
+		return nil, err
+	}
+	timer.Stop()
+	// Lost race: the timeout fired just as the headers arrived, so the body is
+	// already aborted — surface it as a retriable failure instead of a
+	// truncated 200.
+	if attemptCtx.Err() != nil {
+		cancel()
+		return nil, fmt.Errorf("forward attempt: %w", attemptCtx.Err())
+	}
+	if resp == nil {
+		cancel()
+		return resp, nil
+	}
+	if resp.Body != nil {
+		resp.Body = &releaseOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	} else {
+		cancel()
+	}
+	return resp, nil
+}
+
+// releaseOnCloseBody ties the per-attempt context's release to the response
+// body's lifetime, so a successful forward keeps its context alive for the
+// entire response stream instead of being cut off at the per-attempt timeout.
+type releaseOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *releaseOnCloseBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
+// setForwardRetryAfter advertises how long a client should wait before
+// retrying when no leader is reachable (503 only).
+func (s *Server) setForwardRetryAfter(c *app.RequestContext) {
+	if seconds := s.forwardRetryPolicy().RetryAfterSeconds; seconds > 0 {
+		c.Response.Header.Set("Retry-After", strconv.Itoa(seconds))
 	}
 }
 
