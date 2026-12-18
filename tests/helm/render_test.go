@@ -325,3 +325,84 @@ func TestRenderedGraceKubeletAndAppAgree(t *testing.T) {
 		t.Fatalf("app raft.termination_grace_period = %#v, want \"45s\"", got)
 	}
 }
+
+// findTempoConfigMap picks the Tempo ConfigMap (data carries tempo.yaml).
+func findTempoConfigMap(t *testing.T, docs []map[string]any) map[string]any {
+	t.Helper()
+	for _, doc := range docs {
+		if doc["kind"] != "ConfigMap" {
+			continue
+		}
+		data, _ := doc["data"].(map[string]any)
+		if _, ok := data["tempo.yaml"]; ok {
+			return doc
+		}
+	}
+	t.Fatal("tempo ConfigMap not rendered")
+	return nil
+}
+
+// TestRenderedTempoLargeTraceQueryConfig pins the Tempo settings that let a
+// large Dagger run's trace-by-ID response through: the gRPC message limits on
+// both the server and the querier's frontend-worker client (the 16 MiB default
+// made the query-frontend answer "response larger than the max" and the
+// pipeline view render no steps), the ingest bound they must cover, and the
+// memory limit that scales with it.
+func TestRenderedTempoLargeTraceQueryConfig(t *testing.T) {
+	docs := render(t)
+
+	cm := findTempoConfigMap(t, docs)
+	data, _ := cm["data"].(map[string]any)
+	raw, _ := data["tempo.yaml"].(string)
+	var cfg map[string]any
+	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("decode tempo.yaml: %v", err)
+	}
+
+	const wantMsgSize = 67108864 // 64 MiB
+	cases := []struct {
+		path []string
+		want float64
+	}{
+		{[]string{"server", "grpc_server_max_recv_msg_size"}, wantMsgSize},
+		{[]string{"server", "grpc_server_max_send_msg_size"}, wantMsgSize},
+		{[]string{"server", "http_listen_port"}, 3200},
+		{[]string{"querier", "frontend_worker", "grpc_client_config", "max_recv_msg_size"}, wantMsgSize},
+		{[]string{"querier", "frontend_worker", "grpc_client_config", "max_send_msg_size"}, wantMsgSize},
+		{[]string{"overrides", "defaults", "global", "max_bytes_per_trace"}, 32000000},
+	}
+	for _, tc := range cases {
+		got := nested(cfg, tc.path...)
+		// sigs.k8s.io/yaml decodes integers as float64; compare numerically.
+		gotF, gotOK := got.(float64)
+		if !gotOK || gotF != tc.want {
+			t.Fatalf("%s = %#v, want %v", strings.Join(tc.path, "."), got, tc.want)
+		}
+	}
+
+	// Inline lookup: findDoc is not available on every base this test compiles
+	// against, and a same-named helper would collide with it.
+	var sts map[string]any
+	for _, doc := range docs {
+		if doc["kind"] != "StatefulSet" {
+			continue
+		}
+		meta, _ := doc["metadata"].(map[string]any)
+		if meta["name"] == "test-release-tempo" {
+			sts = doc
+			break
+		}
+	}
+	if sts == nil {
+		t.Fatal("tempo StatefulSet not rendered")
+	}
+	containers, _ := nested(sts, "spec", "template", "spec", "containers").([]any)
+	if len(containers) == 0 {
+		t.Fatal("tempo StatefulSet has no containers")
+	}
+	container, _ := containers[0].(map[string]any)
+	memory, _ := nested(container, "resources", "limits", "memory").(string)
+	if memory != "4Gi" {
+		t.Fatalf("tempo memory limit = %q, want 4Gi (scales with max_bytes_per_trace)", memory)
+	}
+}

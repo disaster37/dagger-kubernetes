@@ -172,12 +172,14 @@ func TestAuthorizeTraceAdminSeesAll(t *testing.T) {
 	ctx := context.Background()
 
 	env.server.traceMeta.UpsertProvision(ctx, "", "trace-x", "admin", "")
-	// Admin sees unknown traces too (Tempo-only).
+	// Admin passes the authorizeTrace gate for traces only the backend knows
+	// about; the backend's own not-found answer is what returns 404 (an
+	// upstream failure would be an honest 502, never a blanket 404).
+	env.server.traces = &stubTraceRepo{err: domain.ErrNotFound}
 	bearer := env.loginAsAdmin(t)
 	resp := ut.PerformRequest(e, "GET", "/api/v1/traces/unknown-trace", nil, ut.Header{Key: "Authorization", Value: bearer})
-	// Unknown trace -> 404 from Tempo (not from authorizeTrace).
 	if resp.Result().StatusCode() != http.StatusNotFound {
-		t.Fatalf("admin unknown trace: %d, want 404 (from Tempo)", resp.Result().StatusCode())
+		t.Fatalf("admin unknown trace: %d, want 404 (from the trace backend)", resp.Result().StatusCode())
 	}
 }
 
