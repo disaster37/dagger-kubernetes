@@ -1,21 +1,36 @@
 package repository
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
 
 var hexTraceID = regexp.MustCompile(`^[a-fA-F0-9]{16,}$`)
 
+// tempoQueryTimeout bounds one Tempo by-ID query. It stays well above the
+// observed reconstruction time of a large Dagger run (~2s) so a healthy Tempo
+// always answers, while a dead backend (no ready endpoints, packets dropped)
+// fails fast instead of hanging every UI poll for half a minute.
+const tempoQueryTimeout = 10 * time.Second
+
 type SpanTreeReconstructor struct {
 	tempoURL   string
 	httpClient *http.Client
+	// group merges concurrent GetTrace calls for the same trace ID into one
+	// Tempo query: the UI polls detail + search together, and a large trace
+	// response is expensive for Tempo to assemble (memory spikes per query),
+	// so it must not be rebuilt once per caller.
+	group singleflight.Group
 }
 
 var _ domain.TraceRepository = (*SpanTreeReconstructor)(nil)
@@ -24,20 +39,49 @@ func NewSpanTreeReconstructor(tempoURL string) *SpanTreeReconstructor {
 	return &SpanTreeReconstructor{
 		tempoURL: tempoURL,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: tempoQueryTimeout,
 		},
 	}
 }
 
-func (r *SpanTreeReconstructor) GetTrace(traceID string) (*domain.TraceInfo, error) {
-	if !hexTraceID.MatchString(traceID) {
-		return nil, fmt.Errorf("invalid trace ID format")
-	}
-	resp, err := r.httpClient.Get(fmt.Sprintf("%s/api/traces/%s", r.tempoURL, traceID))
+func (r *SpanTreeReconstructor) GetTrace(ctx context.Context, traceID string) (*domain.TraceInfo, error) {
+	// The shared flight runs on a detached context bounded by the HTTP client
+	// timeout: the first caller's deadline must not cut a flight that other
+	// callers (e.g. the trace detail poll) still need.
+	v, err, _ := r.group.Do(traceID, func() (interface{}, error) {
+		return r.fetchTrace(context.WithoutCancel(ctx), traceID)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("query tempo trace: %w", err)
+		return nil, err
+	}
+	return v.(*domain.TraceInfo), nil
+}
+
+func (r *SpanTreeReconstructor) fetchTrace(ctx context.Context, traceID string) (*domain.TraceInfo, error) {
+	if !hexTraceID.MatchString(traceID) {
+		return nil, fmt.Errorf("invalid trace ID format: %w", domain.ErrValidation)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/traces/%s", r.tempoURL, traceID), http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("build tempo request: %w", err)
+	}
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err) {
+			return nil, fmt.Errorf("query tempo trace %s: %w: %v", traceID, domain.ErrTraceQueryTimeout, err)
+		}
+		return nil, fmt.Errorf("query tempo trace %s: %w: %v", traceID, domain.ErrTraceUpstreamUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	// An upstream failure is never a missing trace: only Tempo's own 404 maps
+	// to domain.ErrNotFound, every other non-2xx is an unavailable backend.
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return nil, fmt.Errorf("query tempo trace %s: %w", traceID, domain.ErrNotFound)
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
+		return nil, fmt.Errorf("query tempo trace %s: %w: status %d", traceID, domain.ErrTraceUpstreamUnavailable, resp.StatusCode)
+	}
 
 	var raw map[string]interface{}
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
@@ -45,6 +89,13 @@ func (r *SpanTreeReconstructor) GetTrace(traceID string) (*domain.TraceInfo, err
 	}
 
 	return r.reconstruct(traceID, raw), nil
+}
+
+// isTimeoutError reports whether err is a network timeout (the http.Client
+// timeout surfaces as a *url.Error wrapping an interface{ Timeout() bool }).
+func isTimeoutError(err error) bool {
+	var t interface{ Timeout() bool }
+	return errors.As(err, &t) && t.Timeout()
 }
 
 func (r *SpanTreeReconstructor) reconstruct(traceID string, raw map[string]interface{}) *domain.TraceInfo {

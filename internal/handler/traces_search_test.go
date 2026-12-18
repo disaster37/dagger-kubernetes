@@ -254,6 +254,22 @@ func TestHandleTracesSearch(t *testing.T) {
 			wantCalls: 0,
 		},
 		{
+			// An upstream failure is not a missing trace: the panel must surface
+			// an honest error, never a blanket "no steps" 404.
+			name:      "trace backend timeout maps to 504",
+			query:     "?span_id=child",
+			traceErr:  fmt.Errorf("%w: tempo slow", domain.ErrTraceQueryTimeout),
+			wantCode:  http.StatusGatewayTimeout,
+			wantCalls: 0,
+		},
+		{
+			name:      "trace backend unavailable maps to 502",
+			query:     "?span_id=child",
+			traceErr:  fmt.Errorf("%w: tempo 500", domain.ErrTraceUpstreamUnavailable),
+			wantCode:  http.StatusBadGateway,
+			wantCalls: 0,
+		},
+		{
 			name:      "invalid mode",
 			query:     "?mode=fuzzy",
 			trace:     searchTraceTree(),

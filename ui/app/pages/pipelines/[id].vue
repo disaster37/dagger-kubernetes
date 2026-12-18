@@ -16,6 +16,16 @@
       </div>
     </div>
 
+    <UAlert
+      v-if="dataError"
+      color="warning"
+      variant="soft"
+      class="mb-4"
+      icon="i-lucide-cloud-off"
+      title="Some live pipeline data is temporarily unavailable"
+      :description="dataError"
+    />
+
     <UCard v-if="metrics" class="mb-4 border-l-4 border-l-success">
       <h3 class="font-semibold">Engine metrics</h3>
       <div v-if="!hasMetricData" class="empty">No metrics</div>
@@ -87,7 +97,7 @@
 
     <UCard class="mb-4">
       <h3 class="font-semibold">Steps</h3>
-      <StepTree :trace-id="traceId" :trace="trace" :refresh-key="searchRefreshKey" />
+      <StepTree :trace-id="traceId" :trace="trace" :refresh-key="searchRefreshKey" :load-error="traceError" />
     </UCard>
 
     <UCard>
@@ -126,6 +136,27 @@ const logs = ref<TraceLogEntry[]>([])
 const metrics = ref<TraceMetrics | null>(null)
 const hasMetricData = computed(() => (metrics.value?.series ?? []).some(s => s.points.length > 0))
 
+// Fetch failure state. The page keeps polling and recovers on its own, but the
+// user must SEE why steps/logs are missing instead of an endless "No steps yet
+// — waiting for spans..." (a trace-backend outage is not an empty pipeline).
+const traceError = ref<string | null>(null)
+const logsError = ref<string | null>(null)
+
+const dataError = computed(() => {
+  const parts: string[] = []
+  if (traceError.value) parts.push(`steps (span data): ${traceError.value}`)
+  if (logsError.value) parts.push(`logs: ${logsError.value}`)
+  if (parts.length === 0) return null
+  return `${parts.join(' · ')} — retrying automatically every few seconds.`
+})
+
+// errorMessage extracts the server's honest error body (writeError writes
+// {"message": ...}) from an axios failure, falling back to the JS message.
+function errorMessage(e: unknown): string {
+  const err = e as { response?: { data?: { message?: string } } | undefined; message?: string }
+  return err?.response?.data?.message ?? err?.message ?? String(e)
+}
+
 // Bumped on every live logs_update / poll so StepTree refreshes its search
 // results (debounced there) while preserving focus + query.
 const searchRefreshKey = ref(0)
@@ -155,6 +186,11 @@ let traceDebounce: number | undefined
 let logsDebounce: number | undefined
 let nowTimer: number | undefined
 let disposed = false
+
+// Minimum interval between trace detail fetches (SSE-triggered or polled).
+// Bounds how often the backend reassembles a large trace tree.
+const traceRefetchMinIntervalMs = 2000
+let lastTraceFetchAt = 0
 
 const shortId = computed(() => (traceId.length > 12 ? `${traceId.slice(0, 12)}…` : traceId))
 
@@ -287,9 +323,16 @@ function onVisibilityChange() {
 
 function scheduleTraceRefetch() {
   if (traceDebounce) window.clearTimeout(traceDebounce)
+  // Trailing throttle: at most one refetch per traceRefetchMinIntervalMs.
+  // A running pipeline emits span batches continuously, and each refetch makes
+  // the backend reassemble the whole (potentially very large) trace tree;
+  // without a floor a burst of SSE events multiplies that cost. The 5 s poll
+  // remains the freshness floor when no events arrive.
+  const elapsed = Date.now() - lastTraceFetchAt
+  const wait = Math.max(300, traceRefetchMinIntervalMs - elapsed)
   traceDebounce = window.setTimeout(() => {
     void loadTrace()
-  }, 300)
+  }, wait)
 }
 
 function scheduleLogsRefetch() {
@@ -315,11 +358,14 @@ async function loadMetrics() {
 }
 
 async function loadTrace() {
+  lastTraceFetchAt = Date.now()
   try {
     trace.value = await fetchTrace(traceId)
+    traceError.value = null
     if (trace.value.root_span) normalizeChildren(trace.value.root_span)
     recomputeServices()
   } catch (e) {
+    traceError.value = errorMessage(e)
     console.error('Failed to fetch trace', e)
   }
 }
@@ -335,8 +381,10 @@ function normalizeChildren(node: SpanNode): void {
 async function loadLogs() {
   try {
     logs.value = await fetchTraceLogs(traceId)
+    logsError.value = null
     recomputeServices()
   } catch (e) {
+    logsError.value = errorMessage(e)
     console.error('Failed to fetch logs', e)
   }
 }

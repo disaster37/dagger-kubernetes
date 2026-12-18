@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"testing"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
@@ -72,7 +73,7 @@ func TestEnrichCheckTests(t *testing.T) {
 		{Name: "go", TraceID: "tr-1"},
 		{Name: "load"},
 	}}
-	env.server.enrichCheckTests(record)
+	env.server.enrichCheckTests(context.Background(), record)
 	if len(record.Checks[0].Tests) != 1 || record.Checks[0].Tests[0].Name != "TestGet" {
 		t.Fatalf("check tests = %+v, want TestGet", record.Checks[0].Tests)
 	}
@@ -83,13 +84,13 @@ func TestEnrichCheckTests(t *testing.T) {
 	// A trace that cannot be read is skipped, not an error.
 	env.server.traces = &stubTraceRepo{err: domain.ErrNotFound}
 	failing := &domain.CheckRunRecord{Checks: []domain.CheckItem{{Name: "go", TraceID: "gone"}}}
-	env.server.enrichCheckTests(failing)
+	env.server.enrichCheckTests(context.Background(), failing)
 	if len(failing.Checks[0].Tests) != 0 {
 		t.Fatalf("missing trace must yield no tests: %+v", failing.Checks[0].Tests)
 	}
 
 	// nil records / nil repo are no-ops.
-	env.server.enrichCheckTests(nil)
+	env.server.enrichCheckTests(context.Background(), nil)
 	env.server.traces = nil
-	env.server.enrichCheckTests(record)
+	env.server.enrichCheckTests(context.Background(), record)
 }

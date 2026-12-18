@@ -397,7 +397,7 @@ func (s *Server) handleOrgChecksList(ctx context.Context, c *app.RequestContext)
 		return
 	}
 	for _, record := range records {
-		s.enrichCheckTests(record)
+		s.enrichCheckTests(ctx, record)
 		sanitizeCheckRunForAPI(record)
 	}
 	writeJSON(c, records)
@@ -409,7 +409,7 @@ func (s *Server) handleCheckRunGet(ctx context.Context, c *app.RequestContext) {
 	if !ok {
 		return
 	}
-	s.enrichCheckTests(record)
+	s.enrichCheckTests(ctx, record)
 	sanitizeCheckRunForAPI(record)
 	writeJSON(c, record)
 }
@@ -417,7 +417,7 @@ func (s *Server) handleCheckRunGet(ctx context.Context, c *app.RequestContext) {
 // enrichCheckTests fills each CheckItem.Tests from its trace at read time. The
 // per-test view is never persisted (it would bloat the replicated Raft state);
 // a missing trace simply yields no tests.
-func (s *Server) enrichCheckTests(records ...*domain.CheckRunRecord) {
+func (s *Server) enrichCheckTests(ctx context.Context, records ...*domain.CheckRunRecord) {
 	if s.traces == nil {
 		return
 	}
@@ -430,7 +430,7 @@ func (s *Server) enrichCheckTests(records ...*domain.CheckRunRecord) {
 			if traceID == "" {
 				continue
 			}
-			trace, err := s.traces.GetTrace(traceID)
+			trace, err := s.traces.GetTrace(ctx, traceID)
 			if err != nil {
 				s.logger.WithError(err).WithField("trace_id", traceID).Debug("check test derivation failed")
 				continue
