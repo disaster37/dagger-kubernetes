@@ -1560,8 +1560,8 @@ grafana:
 ## @section PodDisruptionBudget
 
 ## @param podDisruptionBudget.enabled Enable the supervisor PodDisruptionBudget. Defaults to the Raft quorum, so a voluntary eviction can never take the cluster below a majority.
-## @param podDisruptionBudget.minAvailable Explicit minimum available pods. Leave empty to render the computed quorum (replicaCount/2 + 1). An integer below the quorum fails the render (that PDB would permit a voluntary quorum loss); percentages are passed through unvalidated.
-## @param podDisruptionBudget.maxUnavailable Explicit maximum unavailable pods. Leave empty (recommended) to use the computed quorum. A value that would allow quorum loss at the configured supervisor.replicaCount fails the render.
+## @param podDisruptionBudget.minAvailable Explicit minimum available pods as an integer. Leave empty to render the computed quorum (replicaCount/2 + 1). An integer below the quorum fails the render (that PDB would permit a voluntary quorum loss). Percentage values (e.g. "50%") are rejected: they cannot be validated against the Raft quorum.
+## @param podDisruptionBudget.maxUnavailable Explicit maximum unavailable pods as an integer. Leave empty (recommended) to use the computed quorum. A value that would allow quorum loss at the configured supervisor.replicaCount fails the render. Percentage values (e.g. "50%") are rejected: they cannot be validated against the Raft quorum.
 podDisruptionBudget:
   enabled: true
   minAvailable: ""

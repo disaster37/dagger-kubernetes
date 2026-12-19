@@ -117,10 +117,160 @@ func TestRaftTLSRejectsInvalidPKIMode(t *testing.T) {
 	}
 }
 
-func TestForwardRetryAndEngineWaitDefaults(t *testing.T) {
+// writeRaftYAML writes a raw config file and loads it through the real
+// validation path, so the returned error is exactly what the supervisor would
+// report at startup.
+func writeRaftYAML(t *testing.T, body string) (*domain.Config, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.app.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return Load(path)
+}
+
+func TestRaftAutopilotDefaults(t *testing.T) {
 	cfg, err := Load(filepath.Join(t.TempDir(), "config.app.yaml"))
 	if err != nil {
 		t.Fatalf("Load defaults: %v", err)
+	}
+	if got := cfg.Raft.Autopilot.DesiredPeerReapAfter; got != 0 {
+		t.Fatalf("raft.autopilot.desired_peer_reap_after default = %v, want 0 (derive 2x grace)", got)
+	}
+	if !cfg.Raft.Autopilot.CleanupDeadServers {
+		t.Fatal("raft.autopilot.cleanup_dead_servers default should be true")
+	}
+	if got := cfg.Raft.Join.RetryInterval; got != 2*time.Second {
+		t.Fatalf("raft.join.retry_interval default = %v, want 2s", got)
+	}
+}
+
+func TestRaftAutopilotDesiredPeerReapAfter(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		want    time.Duration
+		wantErr string
+	}{
+		{
+			name: "explicit value above 2x grace is accepted",
+			body: "raft:\n  termination_grace_period: \"60s\"\n  autopilot:\n    desired_peer_reap_after: \"120s\"\n",
+			want: 120 * time.Second,
+		},
+		{
+			name: "explicit value above 2x a custom grace is accepted",
+			body: "raft:\n  termination_grace_period: \"15s\"\n  autopilot:\n    desired_peer_reap_after: \"45s\"\n",
+			want: 45 * time.Second,
+		},
+		{
+			name:    "value below 2x grace is rejected with the upstream message",
+			body:    "raft:\n  termination_grace_period: \"60s\"\n  autopilot:\n    desired_peer_reap_after: \"30s\"\n",
+			wantErr: "autopilot.desired_peer_reap_after 30s must be at least 2 * termination_grace_period (2m0s)",
+		},
+		{
+			name:    "negative value is rejected",
+			body:    "raft:\n  autopilot:\n    desired_peer_reap_after: \"-5s\"\n",
+			wantErr: "autopilot.desired_peer_reap_after must be >= 0, got -5s",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := writeRaftYAML(t, tc.body)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected an error containing %q, got nil", tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if got := cfg.Raft.Autopilot.DesiredPeerReapAfter; got != tc.want {
+				t.Fatalf("desired_peer_reap_after = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRaftTLSMandatoryForStatefulSet(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{
+			name:    "plaintext StatefulSet deployment is rejected",
+			body:    "raft:\n  statefulset_name: \"supervisor\"\n  replicas: 3\n",
+			wantErr: true,
+		},
+		{
+			name:    "plaintext multi-node deployment is rejected",
+			body:    "raft:\n  replicas: 3\n  peers:\n    - id: \"a\"\n      address: \"a:8081\"\n",
+			wantErr: true,
+		},
+		{
+			// replicas stays at the default 1, so only the peer list makes
+			// this multi-node: the static-peers path must not bypass the
+			// TLS-mandatory rule (the store sets AllowInsecureMultiNode
+			// whenever TLS is off, which would neutralize upstream's own
+			// plaintext-multi-node refusal).
+			name:    "plaintext multi-node via static peers is rejected",
+			body:    "raft:\n  peers:\n    - id: \"a\"\n      address: \"a:8081\"\n    - id: \"b\"\n      address: \"b:8081\"\n",
+			wantErr: true,
+		},
+		{
+			name: "plaintext single-node dev deployment stays allowed",
+			body: "raft:\n  replicas: 1\n",
+		},
+		{
+			name: "plaintext single static peer stays allowed",
+			body: "raft:\n  peers:\n    - id: \"a\"\n      address: \"a:8081\"\n",
+		},
+		{
+			name: "TLS StatefulSet deployment is allowed",
+			body: "raft:\n  statefulset_name: \"supervisor\"\n  replicas: 3\n  tls:\n    enabled: true\n",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := writeRaftYAML(t, tc.body)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected a plaintext-transport rejection")
+				}
+				if !strings.Contains(err.Error(), "raft.tls.enabled must be true for multi-node Raft deployments") {
+					t.Fatalf("error = %v, want the TLS-mandatory message", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+		})
+	}
+}
+
+func TestRaftHardeningDefaults(t *testing.T) {
+	cfg, err := Load(filepath.Join(t.TempDir(), "config.app.yaml"))
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	// 2.0 keeps failover detection near 2s (election 2s/heartbeat 2s/lease 1s)
+	// instead of the 5s a WAN-tuned multiplier implies for in-cluster networking.
+	if got := cfg.Raft.PerformanceMultiplier; got != 2.0 {
+		t.Fatalf("raft.performance_multiplier default = %v, want 2.0", got)
+	}
+	if got := cfg.Raft.LivezWatchdogInterval; got != 10*time.Second {
+		t.Fatalf("raft.livez_watchdog_interval default = %v, want 10s", got)
+	}
+	if got := cfg.Raft.LivezWatchdogThreshold; got != 5*time.Minute {
+		t.Fatalf("raft.livez_watchdog_threshold default = %v, want 5m", got)
+	}
+	if cfg.Raft.AllowUnsafeReplicas {
+		t.Fatal("raft.allow_unsafe_replicas default must be false")
 	}
 	want := domain.ForwardRetryConfig{
 		Enabled:               true,
@@ -138,7 +288,7 @@ func TestForwardRetryAndEngineWaitDefaults(t *testing.T) {
 	}
 }
 
-func TestValidateForwardRetryConfig(t *testing.T) {
+func TestValidateRaftHardening(t *testing.T) {
 	base := func() *domain.Config {
 		return &domain.Config{
 			Server: domain.ServerConfig{
@@ -153,14 +303,62 @@ func TestValidateForwardRetryConfig(t *testing.T) {
 				},
 			},
 			Fleet: domain.FleetConfig{EngineWaitReadyTimeout: 10 * time.Minute},
+			Raft: domain.RaftConfig{
+				PerformanceMultiplier:  2.0,
+				LivezWatchdogInterval:  10 * time.Second,
+				LivezWatchdogThreshold: 5 * time.Minute,
+			},
 		}
 	}
+
 	tests := []struct {
 		name    string
 		mut     func(*domain.Config)
 		wantErr bool
 	}{
 		{name: "defaults are valid"},
+		{
+			name:    "zero multiplier rejected",
+			mut:     func(c *domain.Config) { c.Raft.PerformanceMultiplier = 0 },
+			wantErr: true,
+		},
+		{
+			name:    "negative multiplier rejected",
+			mut:     func(c *domain.Config) { c.Raft.PerformanceMultiplier = -1.5 },
+			wantErr: true,
+		},
+		{
+			name:    "multiplier above 10 rejected",
+			mut:     func(c *domain.Config) { c.Raft.PerformanceMultiplier = 11 },
+			wantErr: true,
+		},
+		{
+			name: "multiplier at the upper bound accepted",
+			mut:  func(c *domain.Config) { c.Raft.PerformanceMultiplier = 10 },
+		},
+		{
+			name:    "watchdog interval must be positive",
+			mut:     func(c *domain.Config) { c.Raft.LivezWatchdogInterval = 0 },
+			wantErr: true,
+		},
+		{
+			name:    "negative watchdog threshold rejected",
+			mut:     func(c *domain.Config) { c.Raft.LivezWatchdogThreshold = -time.Second },
+			wantErr: true,
+		},
+		{
+			name:    "watchdog threshold below three intervals rejected",
+			mut:     func(c *domain.Config) { c.Raft.LivezWatchdogThreshold = 20 * time.Second },
+			wantErr: true,
+		},
+		{
+			name: "watchdog threshold at three intervals accepted",
+			mut:  func(c *domain.Config) { c.Raft.LivezWatchdogThreshold = 30 * time.Second },
+		},
+		{
+			name: "zero watchdog threshold disables the check",
+			mut:  func(c *domain.Config) { c.Raft.LivezWatchdogThreshold = 0 },
+		},
 		{
 			name: "forward retry disabled skips the retry bounds",
 			mut: func(c *domain.Config) {
@@ -253,8 +451,18 @@ func TestValidateForwardRetryConfig(t *testing.T) {
 			if tc.mut != nil {
 				tc.mut(cfg)
 			}
-			if err := validateForwardRetry(cfg); (err != nil) != tc.wantErr {
-				t.Fatalf("validateForwardRetry error = %v, wantErr %v", err, tc.wantErr)
+			var errs []error
+			if err := validateRaftPerformanceMultiplier(cfg); err != nil {
+				errs = append(errs, err)
+			}
+			if err := validateRaftWatchdog(cfg); err != nil {
+				errs = append(errs, err)
+			}
+			if err := validateForwardRetry(cfg); err != nil {
+				errs = append(errs, err)
+			}
+			if (len(errs) > 0) != tc.wantErr {
+				t.Fatalf("validation errors = %v, wantErr %v", errs, tc.wantErr)
 			}
 		})
 	}

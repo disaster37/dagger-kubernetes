@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
@@ -48,6 +49,25 @@ func (s *Server) handleHealthz(ctx context.Context, c *app.RequestContext) {
 		state = healthzState(st.State)
 	}
 	c.JSON(consts.StatusOK, map[string]domain.ServiceState{"state": state})
+}
+
+// handleLivez is the kube liveness probe for the StatefulSet lifecycle. It is
+// deliberately never gated on membership, keyring, or drain state — those move
+// during a rolling update, and restarting a pod that is correctly draining or
+// being removed would turn a safe lifecycle transition into an outage.
+//
+// The only failure mode it reports is a wedged process: when the progress
+// watchdog's last successful local Raft read is older than the configured
+// threshold, the Raft goroutine is stuck and a restart is the only recovery.
+func (s *Server) handleLivez(ctx context.Context, c *app.RequestContext) {
+	if s.cfg.LivezWatchdogThreshold > 0 && s.cfg.ProgressOK != nil {
+		last := s.cfg.ProgressOK()
+		if last.IsZero() || time.Since(last) > s.cfg.LivezWatchdogThreshold {
+			c.JSON(consts.StatusServiceUnavailable, map[string]string{"status": "wedged"})
+			return
+		}
+	}
+	c.JSON(consts.StatusOK, map[string]string{"status": "ok"})
 }
 
 // handleReadyz is the kube readiness probe: 200 when the control plane is up

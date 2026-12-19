@@ -243,13 +243,16 @@ raft:
   snapshot_threshold: 1000
   snapshot_interval: "10m"
   trailing_logs: 256
-  performance_multiplier: 5.0      # scales election/heartbeat/lease timeouts.
+  performance_multiplier: 2.0      # scales hashicorp raft's election/heartbeat/lease defaults (1s/1s/500ms): 2.0 = election 2s / heartbeat 2s / lease 1s, so a leader failure is detected in ~2s. Higher values trade failover speed for tolerance of GC/CPU stalls (5.0 was sized for WAN-ish links and is wrong in-cluster). Must be > 0 and <= 10.
   raft_log_cache_size: 512         # in-memory Raft log cache size.
-  termination_grace_period: "60s"  # pod termination grace; drain reserves >=5s inside it.
+  termination_grace_period: "60s"  # pod termination grace; the drain budget is grace - 10s (10s stays reserved for HTTP/process cleanup). Minimum 15s for the StatefulSet lifecycle. The HTTP shutdown timeout is derived from what is left of this grace after the drain (cap 30s, floor 5s), so the process never overshoots the grace kubelet enforces.
+  livez_watchdog_interval: "10s"   # how often /livez probes local Raft state (process-only progress watchdog).
+  livez_watchdog_threshold: "5m"   # how stale the last successful probe may be before /livez answers 503 (wedged Raft goroutine). 0 disables the check; otherwise must be >= 3 x interval. Never membership-gated: a draining or removed pod stays live.
+  allow_unsafe_replicas: false     # explicit non-production opt-in for an even or sub-quorum voter count (2, 4, ...) with statefulset_name set. The default rejects it: an even count adds no failure tolerance.
   no_snapshot_restore_on_start: false
   transport_max_pool: 1   # Raft transport connection pool per peer. Smaller = fresher DNS, important when pod IPs change across restarts (StatefulSet rolling update, Cilium eBPF DNS cache).
   tls:
-    enabled: false         # binary default (plaintext single-node dev/test). Helm chart sets true.
+    enabled: false         # binary default (plaintext single-node dev/test only). MUST be true once statefulset_name is set, replicas > 1, or more than one static peer is configured: plaintext Raft transport is rejected at startup, and the Helm chart fails to render without it.
     dir: ""                # "" = <database.dir>/tls
     pki_mode: "self-signed"   # "self-signed" (new-install default) | "shared-ca" (legacy upgrades).
     validity: "8760h"      # leaf cert TTL (1y).
@@ -266,6 +269,17 @@ raft:
     rotation_check_interval: "30s"   # how often the leader checks whether a rotation is due.
     reload_poll_interval: "5s"       # manual-PEM mode: cert-manager/external file poll cadence.
     safety_margin: "168h"            # re-issue window before a leaf expires (7d).
+  autopilot:
+    enabled: true
+    cleanup_dead_servers: true                  # reap committed servers that stopped reporting.
+    dead_server_last_contact_threshold: "24h"
+    desired_peer_reap_after: "0s"               # desired-aware reaping threshold: 0 = derive 2 x termination_grace_period (120s at the 60s default). A positive value below 2 x grace is rejected. Reaping only ever targets committed servers absent from the live desired peer set.
+    min_quorum: 2
+    stabilization_time: "10s"
+    heartbeat_interval: "1s"
+  join:
+    retry_interval: "2s"                        # membership reconcile retry cadence.
+    max_concurrent: 20
 
 # --- Telemetry backend endpoints --------------------------------------------
 # Used by the Supervisor to query traces/logs/metrics for the UI and to

@@ -11,6 +11,29 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+// raftAdmissionAPIVersion is the admission API the Raft bootstrap-Secret guard
+// requires; offline `helm template` runs must declare it explicitly.
+const raftAdmissionAPIVersion = "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy"
+
+// renderErr runs `helm template` and returns the combined output of a failing
+// render, so the chart's fail-closed contract can be asserted.
+func renderErr(t *testing.T, extraArgs ...string) string {
+	t.Helper()
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not installed; skipping chart render assertions")
+	}
+	args := make([]string, 0, 7+len(extraArgs))
+	args = append(args, "template", "test-release", chartPath(t), "--namespace", "test-ns",
+		"--api-versions", raftAdmissionAPIVersion)
+	args = append(args, extraArgs...)
+	out, err := exec.Command(helm, args...).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected the render to fail, got success:\n%s", string(out))
+	}
+	return string(out)
+}
+
 // chartPath resolves the chart directory relative to this test file.
 func chartPath(t *testing.T) string {
 	t.Helper()
@@ -29,8 +52,9 @@ func render(t *testing.T, extraArgs ...string) []map[string]any {
 	if err != nil {
 		t.Skip("helm not installed; skipping chart render assertions")
 	}
-	args := make([]string, 0, 5+len(extraArgs))
-	args = append(args, "template", "test-release", chartPath(t), "--namespace", "test-ns")
+	args := make([]string, 0, 7+len(extraArgs))
+	args = append(args, "template", "test-release", chartPath(t), "--namespace", "test-ns",
+		"--api-versions", raftAdmissionAPIVersion)
 	args = append(args, extraArgs...)
 	cmd := exec.Command(helm, args...)
 	var stderr bytes.Buffer
@@ -133,7 +157,7 @@ func TestRenderedRaftConfiguration(t *testing.T) {
 		{"rotation_check_interval", []string{"raft", "tls", "rotation_check_interval"}, "30s"},
 		{"keyring_rotation_enabled", []string{"raft", "tls", "keyring_rotation_enabled"}, true},
 		{"ca_validity", []string{"raft", "tls", "ca_validity"}, "262800h"},
-		{"performance_multiplier", []string{"raft", "performance_multiplier"}, 5.0},
+		{"performance_multiplier", []string{"raft", "performance_multiplier"}, 2.0},
 		{"raft_log_cache_size", []string{"raft", "raft_log_cache_size"}, 512.0},
 		{"termination_grace_period", []string{"raft", "termination_grace_period"}, "60s"},
 	}
@@ -175,8 +199,8 @@ func TestRenderedStatefulSetLifecycle(t *testing.T) {
 	template, _ := spec["template"].(map[string]any)
 	podSpec, _ := template["spec"].(map[string]any)
 	grace, _ := podSpec["terminationGracePeriodSeconds"].(float64)
-	if grace != 60 {
-		t.Fatalf("terminationGracePeriodSeconds = %v, want 60", podSpec["terminationGracePeriodSeconds"])
+	if grace != 65 {
+		t.Fatalf("terminationGracePeriodSeconds = %v, want 65 (60s Raft grace + 5s preStop delay)", podSpec["terminationGracePeriodSeconds"])
 	}
 
 	containers, _ := podSpec["containers"].([]any)
@@ -187,8 +211,11 @@ func TestRenderedStatefulSetLifecycle(t *testing.T) {
 
 	preStop := nested(container, "lifecycle", "preStop", "exec", "command")
 	preStopText := strings.Join(stringSlice(preStop), " ")
-	if strings.Contains(preStopText, "leave") || strings.Contains(preStopText, "sleep") {
-		t.Fatalf("preStop must only send SIGTERM, got %q", preStopText)
+	if strings.Contains(preStopText, "leave") {
+		t.Fatalf("preStop must never call LeaveCluster, got %q", preStopText)
+	}
+	if !strings.Contains(preStopText, "sleep 5") {
+		t.Fatalf("preStop must wait 5s for endpoint removal before SIGTERM, got %q", preStopText)
 	}
 	if !strings.Contains(preStopText, "kill -TERM 1") {
 		t.Fatalf("preStop must send SIGTERM to PID 1, got %q", preStopText)
@@ -196,7 +223,9 @@ func TestRenderedStatefulSetLifecycle(t *testing.T) {
 
 	assertProbe(t, container, "startupProbe", "/startup")
 	assertProbe(t, container, "readinessProbe", "/readyz")
-	assertProbe(t, container, "livenessProbe", "/healthz")
+	// Liveness must never be membership-gated: a draining or removed pod would
+	// otherwise be restarted mid-drain.
+	assertProbe(t, container, "livenessProbe", "/livez")
 
 	pvcs, _ := spec["volumeClaimTemplates"].([]any)
 	if len(pvcs) == 0 {
@@ -252,11 +281,51 @@ func TestRenderedPersistenceDisabledIsDevOnly(t *testing.T) {
 	}
 }
 
-// TestRenderedGraceKubeletAndAppAgree proves a non-default grace value reaches
-// BOTH the kubelet (terminationGracePeriodSeconds) and the application config
-// (raft.termination_grace_period), so the drain bound and the SIGKILL deadline
-// can never diverge (companion plan Task 5: kubelet and application grace
-// durations agree).
+// TestRenderedGraceKubeletBudgetAndAppGraceAgree proves a non-default grace
+// value reaches the application config unchanged, while the kubelet grace is
+// the application drain budget plus the preStop endpoint-drain delay. That
+// keeps the preStop wait, the Raft drain, and the SIGKILL deadline ordered.
+func TestRenderedGraceKubeletBudgetAndAppGraceAgree(t *testing.T) {
+	docs := render(t, "--set", "supervisor.config.raft.terminationGracePeriodSeconds=45")
+
+	sts := findSupervisorStatefulSet(t, docs)
+	spec, _ := sts["spec"].(map[string]any)
+	template, _ := spec["template"].(map[string]any)
+	podSpec, _ := template["spec"].(map[string]any)
+	if grace, _ := podSpec["terminationGracePeriodSeconds"].(float64); grace != 50 {
+		t.Fatalf("kubelet terminationGracePeriodSeconds = %v, want 50 (45s app grace + 5s preStop)", podSpec["terminationGracePeriodSeconds"])
+	}
+
+	cm := findSupervisorConfigMap(t, docs)
+	data, _ := cm["data"].(map[string]any)
+	raw, _ := data["config.app.yaml"].(string)
+	var cfg map[string]any
+	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("decode config.app.yaml: %v", err)
+	}
+	if got := nested(cfg, "raft", "termination_grace_period"); got != "45s" {
+		t.Fatalf("app raft.termination_grace_period = %#v, want \"45s\"", got)
+	}
+
+	noWait := render(t, "--set", "supervisor.config.raft.terminationGracePeriodSeconds=45", "--set", "supervisor.preStopDelaySeconds=0")
+	noWaitSTS := findSupervisorStatefulSet(t, noWait)
+	noWaitSpec, _ := noWaitSTS["spec"].(map[string]any)
+	noWaitTemplate, _ := noWaitSpec["template"].(map[string]any)
+	noWaitPod, _ := noWaitTemplate["spec"].(map[string]any)
+	if grace, _ := noWaitPod["terminationGracePeriodSeconds"].(float64); grace != 45 {
+		t.Fatalf("kubelet grace with preStopDelaySeconds=0 = %v, want 45", noWaitPod["terminationGracePeriodSeconds"])
+	}
+	containers, _ := noWaitPod["containers"].([]any)
+	container, _ := containers[0].(map[string]any)
+	preStopText := strings.Join(stringSlice(nested(container, "lifecycle", "preStop", "exec", "command")), " ")
+	if strings.Contains(preStopText, "sleep") {
+		t.Fatalf("preStopDelaySeconds=0 must not render a sleep, got %q", preStopText)
+	}
+	if !strings.Contains(preStopText, "kill -TERM 1") {
+		t.Fatalf("preStop must still send SIGTERM to PID 1, got %q", preStopText)
+	}
+}
+
 // TestRenderedPersistenceLabels proves supervisor.persistence.labels is merged
 // into the db volumeClaimTemplate (and therefore every new Raft PVC) alongside
 // the chart selector labels, and stays absent from the default render. Keys
@@ -303,17 +372,194 @@ func TestRenderedPersistenceLabels(t *testing.T) {
 	}
 }
 
-func TestRenderedGraceKubeletAndAppAgree(t *testing.T) {
-	docs := render(t, "--set", "supervisor.config.raft.terminationGracePeriodSeconds=45")
+// findDoc returns the first manifest of the given kind and name.
+func findDoc(docs []map[string]any, kind, name string) map[string]any {
+	for _, doc := range docs {
+		if doc["kind"] != kind {
+			continue
+		}
+		metadata, _ := doc["metadata"].(map[string]any)
+		if metadata["name"] == name {
+			return doc
+		}
+	}
+	return nil
+}
 
-	sts := findSupervisorStatefulSet(t, docs)
-	spec, _ := sts["spec"].(map[string]any)
-	template, _ := spec["template"].(map[string]any)
-	podSpec, _ := template["spec"].(map[string]any)
-	if grace, _ := podSpec["terminationGracePeriodSeconds"].(float64); grace != 45 {
-		t.Fatalf("kubelet terminationGracePeriodSeconds = %v, want 45", podSpec["terminationGracePeriodSeconds"])
+func TestRenderedRaftSecretAdmissionGuard(t *testing.T) {
+	docs := render(t)
+	const guard = "test-release-dagger-kubernetes-test-ns-raft-secret-create"
+
+	policy := findDoc(docs, "ValidatingAdmissionPolicy", guard)
+	if policy == nil {
+		t.Fatal("ValidatingAdmissionPolicy not rendered by default")
+	}
+	spec, _ := policy["spec"].(map[string]any)
+	if got := spec["failurePolicy"]; got != "Fail" {
+		t.Fatalf("failurePolicy = %#v, want Fail (the guard must fail closed)", got)
 	}
 
+	// Only the managed bootstrap Secret is matched.
+	conditions, _ := spec["matchConditions"].([]any)
+	expressions := make([]string, 0, len(conditions))
+	for _, raw := range conditions {
+		condition, _ := raw.(map[string]any)
+		expression, _ := condition["expression"].(string)
+		expressions = append(expressions, expression)
+	}
+	if len(expressions) != 1 || !strings.Contains(expressions[0], `test-release-dagger-kubernetes-raft-ca`) {
+		t.Fatalf("matchConditions = %#v, want a single match on the managed raft CA Secret", expressions)
+	}
+	// DELETE admission requests leave object null and carry the existing Secret
+	// in oldObject. Reading object.metadata.name unconditionally makes the CEL
+	// expression error, and failurePolicy=Fail then denies every DELETE,
+	// including the documented break-glass recovery.
+	if !strings.Contains(expressions[0], "oldObject.metadata.name") {
+		t.Fatalf("matchConditions = %q, want DELETE to read oldObject.metadata.name (object is null on DELETE)", expressions[0])
+	}
+
+	rules, _ := nested(spec, "matchConstraints", "resourceRules").([]any)
+	if len(rules) != 1 {
+		t.Fatalf("matchConstraints.resourceRules = %#v, want one rule", rules)
+	}
+	rule, _ := rules[0].(map[string]any)
+	if ops := strings.Join(stringSlice(rule["operations"]), ","); ops != "CREATE,UPDATE,DELETE" {
+		t.Fatalf("operations = %q, want CREATE,UPDATE,DELETE (DELETE is the break-glass path)", ops)
+	}
+	if resources := strings.Join(stringSlice(rule["resources"]), ","); resources != "secrets" {
+		t.Fatalf("resources = %q, want secrets", resources)
+	}
+
+	validations, _ := spec["validations"].([]any)
+	if len(validations) != 3 {
+		t.Fatalf("validations = %d, want 3 (origin + namespace/labels + DELETE break-glass)", len(validations))
+	}
+	origin, _ := validations[0].(map[string]any)
+	originExpr, _ := origin["expression"].(string)
+	if !strings.Contains(originExpr, "system:serviceaccount:test-ns:test-release-dagger-kubernetes") {
+		t.Fatalf("origin validation = %q, want the supervisor ServiceAccount", originExpr)
+	}
+	// The SA check must not gate DELETE: validations are ANDed, so without the
+	// operation gate a break-glass identity (never the supervisor SA) would be
+	// denied by this rule even when the break-glass list names it, leaving the
+	// documented quorum-loss recovery path unusable.
+	if !strings.Contains(originExpr, `request.operation == "DELETE" ||`) {
+		t.Fatalf("origin validation = %q, want the SA check gated on operation != DELETE so the break-glass rule can admit a DELETE", originExpr)
+	}
+	labels, _ := validations[1].(map[string]any)
+	labelExpr, _ := labels["expression"].(string)
+	for _, want := range []string{
+		`object.metadata.namespace == "test-ns"`,
+		"app.kubernetes.io/name",
+		"app.kubernetes.io/instance",
+		"app.kubernetes.io/managed-by",
+		"helm.sh/chart",
+	} {
+		if !strings.Contains(labelExpr, want) {
+			t.Fatalf("label validation %q missing %q", labelExpr, want)
+		}
+	}
+
+	deleteGuard, _ := validations[2].(map[string]any)
+	deleteExpr, _ := deleteGuard["expression"].(string)
+	if !strings.Contains(deleteExpr, `request.operation != "DELETE"`) {
+		t.Fatalf("DELETE validation = %q, want the operation guard", deleteExpr)
+	}
+	// Fail closed: an empty break-glass list denies DELETE for everyone.
+	if !strings.Contains(deleteExpr, "request.userInfo.username in []") {
+		t.Fatalf("DELETE validation = %q, want an empty (deny-all) break-glass list by default", deleteExpr)
+	}
+
+	binding := findDoc(docs, "ValidatingAdmissionPolicyBinding", guard)
+	if binding == nil {
+		t.Fatal("ValidatingAdmissionPolicyBinding not rendered by default")
+	}
+	bindingSpec, _ := binding["spec"].(map[string]any)
+	if bindingSpec["policyName"] != guard {
+		t.Fatalf("binding policyName = %#v, want %s", bindingSpec["policyName"], guard)
+	}
+	if actions := strings.Join(stringSlice(bindingSpec["validationActions"]), ","); actions != "Deny,Audit" {
+		t.Fatalf("validationActions = %q, want Deny,Audit", actions)
+	}
+	nsSelector, _ := nested(bindingSpec, "matchResources", "namespaceSelector", "matchLabels").(map[string]any)
+	if nsSelector["kubernetes.io/metadata.name"] != "test-ns" {
+		t.Fatalf("binding namespace selector = %#v, want the release namespace", nsSelector)
+	}
+}
+
+func TestRenderedRaftSecretAdmissionGuardOptOut(t *testing.T) {
+	docs := render(t, "--set", "supervisor.config.raft.secretCreateGuard.enabled=false")
+	for _, doc := range docs {
+		switch doc["kind"] {
+		case "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding":
+			t.Fatal("the admission guard must not render when explicitly disabled")
+		}
+	}
+}
+
+func TestRenderedRaftSecretAdmissionGuardRequiresAPI(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not installed; skipping chart render assertions")
+	}
+	// Without the capability declaration the guard must fail closed rather
+	// than deploy unprotected.
+	out, err := exec.Command(helm, "template", "test-release", chartPath(t), "--namespace", "test-ns").CombinedOutput()
+	if err == nil {
+		t.Fatal("render must fail when the admission API capability is undeclared")
+	}
+	if !strings.Contains(string(out), "ValidatingAdmissionPolicy") {
+		t.Fatalf("render error = %s, want the admission capability explanation", string(out))
+	}
+}
+
+func TestRenderedRaftReapAfter(t *testing.T) {
+	t.Run("default derives from the grace period", func(t *testing.T) {
+		cfg := renderedRaftConfig(t, render(t))
+		if got := nested(cfg, "raft", "autopilot", "desired_peer_reap_after"); got != "0s" {
+			t.Fatalf("desired_peer_reap_after = %#v, want 0s (derive 2x grace)", got)
+		}
+		// The whole autopilot block (previously unrendered) must reach the app.
+		if got := nested(cfg, "raft", "autopilot", "cleanup_dead_servers"); got != true {
+			t.Fatalf("autopilot.cleanup_dead_servers = %#v, want true", got)
+		}
+		if got := nested(cfg, "raft", "join", "retry_interval"); got != "2s" {
+			t.Fatalf("join.retry_interval = %#v, want 2s", got)
+		}
+	})
+
+	t.Run("explicit value passes through", func(t *testing.T) {
+		cfg := renderedRaftConfig(t, render(t, "--set", "supervisor.config.raft.autopilot.desiredPeerReapAfter=300s"))
+		if got := nested(cfg, "raft", "autopilot", "desired_peer_reap_after"); got != "300s" {
+			t.Fatalf("desired_peer_reap_after = %#v, want 300s", got)
+		}
+	})
+
+	t.Run("below 2x grace fails the render", func(t *testing.T) {
+		out := renderErr(t, "--set", "supervisor.config.raft.autopilot.desiredPeerReapAfter=30s")
+		if !strings.Contains(out, "must be at least 2x") {
+			t.Fatalf("render error = %s, want the 2x-grace message", out)
+		}
+	})
+}
+
+func TestRenderedRaftTLSMandatory(t *testing.T) {
+	out := renderErr(t, "--set", "supervisor.config.raft.tls.enabled=false")
+	if !strings.Contains(out, "raft.tls.enabled must be true") {
+		t.Fatalf("render error = %s, want the TLS-mandatory message", out)
+	}
+}
+
+func TestRenderedRaftGraceFloor(t *testing.T) {
+	out := renderErr(t, "--set", "supervisor.config.raft.terminationGracePeriodSeconds=10")
+	if !strings.Contains(out, "must be >= 15") {
+		t.Fatalf("render error = %s, want the grace-floor message", out)
+	}
+}
+
+// renderedRaftConfig decodes raft.* from the rendered supervisor ConfigMap.
+func renderedRaftConfig(t *testing.T, docs []map[string]any) map[string]any {
+	t.Helper()
 	cm := findSupervisorConfigMap(t, docs)
 	data, _ := cm["data"].(map[string]any)
 	raw, _ := data["config.app.yaml"].(string)
@@ -321,8 +567,255 @@ func TestRenderedGraceKubeletAndAppAgree(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
 		t.Fatalf("decode config.app.yaml: %v", err)
 	}
-	if got := nested(cfg, "raft", "termination_grace_period"); got != "45s" {
-		t.Fatalf("app raft.termination_grace_period = %#v, want \"45s\"", got)
+	return cfg
+}
+
+func TestRenderedRaftSecretAdmissionBreakGlass(t *testing.T) {
+	docs := render(t,
+		"--set-json", `supervisor.config.raft.secretCreateGuard.deleteBreakGlassUsers=["system:admin","kubernetes-admin"]`)
+	policy := findDoc(docs, "ValidatingAdmissionPolicy", "test-release-dagger-kubernetes-test-ns-raft-secret-create")
+	if policy == nil {
+		t.Fatal("ValidatingAdmissionPolicy not rendered")
+	}
+	spec, _ := policy["spec"].(map[string]any)
+	validations, _ := spec["validations"].([]any)
+	if len(validations) != 3 {
+		t.Fatalf("validations = %d, want 3", len(validations))
+	}
+	deleteGuard, _ := validations[2].(map[string]any)
+	expr, _ := deleteGuard["expression"].(string)
+	for _, want := range []string{`"system:admin"`, `"kubernetes-admin"`} {
+		if !strings.Contains(expr, want) {
+			t.Fatalf("DELETE validation %q missing %s", expr, want)
+		}
+	}
+}
+
+func TestRenderedTopologySpread(t *testing.T) {
+	t.Run("default spreads hint across hostnames", func(t *testing.T) {
+		docs := render(t)
+		podSpec := supervisorPodSpec(t, docs)
+		constraints, _ := podSpec["topologySpreadConstraints"].([]any)
+		if len(constraints) != 1 {
+			t.Fatalf("topologySpreadConstraints = %#v, want exactly one", constraints)
+		}
+		constraint, _ := constraints[0].(map[string]any)
+		if got := constraint["whenUnsatisfiable"]; got != "ScheduleAnyway" {
+			t.Fatalf("whenUnsatisfiable = %#v, want ScheduleAnyway (single-node clusters must still schedule)", got)
+		}
+		if got := constraint["topologyKey"]; got != "kubernetes.io/hostname" {
+			t.Fatalf("topologyKey = %#v, want kubernetes.io/hostname", got)
+		}
+		if got, _ := constraint["maxSkew"].(float64); got != 1 {
+			t.Fatalf("maxSkew = %#v, want 1", constraint["maxSkew"])
+		}
+		selector, _ := nested(constraint, "labelSelector", "matchLabels").(map[string]any)
+		if selector["app.kubernetes.io/component"] != "supervisor" {
+			t.Fatalf("labelSelector = %#v, want the supervisor selector labels", selector)
+		}
+		if _, ok := constraint["minDomains"]; ok {
+			t.Fatal("minDomains must not be rendered: it would make a single-node cluster unschedulable")
+		}
+	})
+
+	t.Run("disabled omits the constraint", func(t *testing.T) {
+		docs := render(t, "--set", "supervisor.topologySpread.enabled=false")
+		if constraints, ok := supervisorPodSpec(t, docs)["topologySpreadConstraints"]; ok {
+			t.Fatalf("topologySpreadConstraints = %#v, want none when disabled", constraints)
+		}
+	})
+
+	t.Run("strict opt-in renders DoNotSchedule", func(t *testing.T) {
+		docs := render(t, "--set", "supervisor.topologySpread.whenUnsatisfiable=DoNotSchedule")
+		constraints, _ := supervisorPodSpec(t, docs)["topologySpreadConstraints"].([]any)
+		if len(constraints) != 1 {
+			t.Fatalf("topologySpreadConstraints = %#v, want one", constraints)
+		}
+		constraint, _ := constraints[0].(map[string]any)
+		if got := constraint["whenUnsatisfiable"]; got != "DoNotSchedule" {
+			t.Fatalf("whenUnsatisfiable = %#v, want DoNotSchedule", got)
+		}
+	})
+
+	t.Run("invalid whenUnsatisfiable fails the render", func(t *testing.T) {
+		out := renderErr(t, "--set", "supervisor.topologySpread.whenUnsatisfiable=Sometimes")
+		if !strings.Contains(out, "whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule") {
+			t.Fatalf("render error = %s, want the whenUnsatisfiable message", out)
+		}
+	})
+}
+
+func TestRenderedQuorumGuard(t *testing.T) {
+	t.Run("replicas 2 fails the render", func(t *testing.T) {
+		out := renderErr(t, "--set", "supervisor.replicaCount=2")
+		if !strings.Contains(out, "must be an odd number >= 3") {
+			t.Fatalf("render error = %s, want the quorum-guard message", out)
+		}
+	})
+
+	t.Run("replicas 4 fails the render", func(t *testing.T) {
+		out := renderErr(t, "--set", "supervisor.replicaCount=4")
+		if !strings.Contains(out, "must be an odd number >= 3") {
+			t.Fatalf("render error = %s, want the quorum-guard message", out)
+		}
+	})
+
+	t.Run("explicit unsafe opt-in renders with a warning", func(t *testing.T) {
+		docs := render(t, "--set", "supervisor.replicaCount=2", "--set", "supervisor.config.raft.allowUnsafeVoterCount=true")
+		if findSupervisorStatefulSet(t, docs) == nil {
+			t.Fatal("the StatefulSet must still render with the unsafe opt-in")
+		}
+		cfg := renderedRaftConfig(t, docs)
+		if got := nested(cfg, "raft", "allow_unsafe_replicas"); got != true {
+			t.Fatalf("allow_unsafe_replicas = %#v, want true (the loader mirrors the chart opt-in)", got)
+		}
+	})
+}
+
+func TestRenderedPodDisruptionBudget(t *testing.T) {
+	t.Run("default renders the quorum", func(t *testing.T) {
+		docs := render(t)
+		pdb := findDoc(docs, "PodDisruptionBudget", "test-release-dagger-kubernetes")
+		if pdb == nil {
+			t.Fatal("PodDisruptionBudget not rendered")
+		}
+		spec, _ := pdb["spec"].(map[string]any)
+		if got, _ := spec["minAvailable"].(float64); got != 2 {
+			t.Fatalf("minAvailable = %#v, want 2 (quorum of 3)", spec["minAvailable"])
+		}
+		if _, ok := spec["maxUnavailable"]; ok {
+			t.Fatalf("maxUnavailable = %#v, want unset when the quorum default is used", spec["maxUnavailable"])
+		}
+	})
+
+	t.Run("quorum-loss maxUnavailable fails the render", func(t *testing.T) {
+		out := renderErr(t, "--set", "podDisruptionBudget.maxUnavailable=2")
+		if !strings.Contains(out, "permits quorum loss") {
+			t.Fatalf("render error = %s, want the quorum-loss message", out)
+		}
+	})
+
+	t.Run("safe maxUnavailable renders", func(t *testing.T) {
+		docs := render(t, "--set", "podDisruptionBudget.maxUnavailable=1")
+		spec, _ := findDoc(docs, "PodDisruptionBudget", "test-release-dagger-kubernetes")["spec"].(map[string]any)
+		if got, _ := spec["maxUnavailable"].(float64); got != 1 {
+			t.Fatalf("maxUnavailable = %#v, want 1", spec["maxUnavailable"])
+		}
+	})
+
+	t.Run("quorum-loss minAvailable fails the render", func(t *testing.T) {
+		out := renderErr(t, "--set", "podDisruptionBudget.minAvailable=1")
+		if !strings.Contains(out, "permits quorum loss") {
+			t.Fatalf("render error = %s, want the quorum-loss message", out)
+		}
+	})
+
+	t.Run("explicit minAvailable wins", func(t *testing.T) {
+		docs := render(t, "--set", "podDisruptionBudget.minAvailable=3")
+		spec, _ := findDoc(docs, "PodDisruptionBudget", "test-release-dagger-kubernetes")["spec"].(map[string]any)
+		if got, _ := spec["minAvailable"].(float64); got != 3 {
+			t.Fatalf("minAvailable = %#v, want 3", spec["minAvailable"])
+		}
+	})
+
+	t.Run("percent minAvailable is rejected", func(t *testing.T) {
+		out := renderErr(t, "--set", "podDisruptionBudget.minAvailable=50%")
+		if !strings.Contains(out, "must be an integer") {
+			t.Fatalf("render error = %s, want the integer-required message", out)
+		}
+	})
+
+	t.Run("percent maxUnavailable is rejected", func(t *testing.T) {
+		out := renderErr(t, "--set", "podDisruptionBudget.maxUnavailable=50%")
+		if !strings.Contains(out, "must be an integer") {
+			t.Fatalf("render error = %s, want the integer-required message", out)
+		}
+	})
+}
+
+// supervisorPodSpec returns the supervisor StatefulSet pod spec.
+func supervisorPodSpec(t *testing.T, docs []map[string]any) map[string]any {
+	t.Helper()
+	sts := findSupervisorStatefulSet(t, docs)
+	spec, _ := sts["spec"].(map[string]any)
+	template, _ := spec["template"].(map[string]any)
+	podSpec, _ := template["spec"].(map[string]any)
+	return podSpec
+}
+
+func TestRenderedRaftPerformanceMultiplierValidation(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "zero rejected", value: "0"},
+		{name: "above ten rejected", value: "11"},
+		{name: "negative rejected", value: "-1"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out := renderErr(t, "--set", "supervisor.config.raft.performanceMultiplier="+tc.value)
+			if !strings.Contains(out, "performanceMultiplier must be > 0 and <= 10") {
+				t.Fatalf("render error = %s, want the multiplier-range message", out)
+			}
+		})
+	}
+}
+
+func TestRenderedDurationParser(t *testing.T) {
+	// terminationGracePeriodSeconds is pinned to 3000 so the 2x-grace floor is
+	// 6000s: whether the parsed reap value passes or fails makes the parser's
+	// result observable.
+	tests := []struct {
+		name      string
+		reapAfter string
+		grace     string
+		wantErr   string
+	}{
+		{name: "1.5h parses to 5400 and fails the 2x-grace floor", reapAfter: "1.5h", grace: "3000", wantErr: "must be at least 2x"},
+		{name: "unitless 90 is rejected", reapAfter: "90", grace: "3000", wantErr: "is not a valid Go duration"},
+		{name: "negative value is rejected", reapAfter: "-300s", grace: "3000", wantErr: "must not be negative"},
+		{name: "2d parses to 172800 and passes", reapAfter: "2d", grace: "3000"},
+		{name: "100s with the default grace fails", reapAfter: "100s", wantErr: "must be at least 2x"},
+		{name: "120s with the default grace passes", reapAfter: "120s"},
+		{name: "0s derives from the grace", reapAfter: "0s"},
+		{name: "1h30m parses to 5400 and fails", reapAfter: "1h30m", grace: "3000", wantErr: "must be at least 2x"},
+		{name: "garbage is rejected", reapAfter: "abc", grace: "3000", wantErr: "is not a valid Go duration"},
+		{name: "bare hour passes with a large grace", reapAfter: "7d", grace: "300"},
+		// Regression: the old parser truncated float seconds with int, so
+		// "999ms" became 0 and bypassed the 2x-grace check entirely. The
+		// untruncated float (0.999s) is below the 120s floor and must fail.
+		{name: "999ms is below the 2x-grace floor and fails (no int truncation bypass)", reapAfter: "999ms", wantErr: "must be at least 2x"},
+		{name: "1500ms parses to 1.5s and fails the 2x-grace floor", reapAfter: "1500ms", grace: "3000", wantErr: "must be at least 2x"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"--set", "supervisor.config.raft.autopilot.desiredPeerReapAfter=" + tc.reapAfter}
+			if tc.grace != "" {
+				args = append(args, "--set", "supervisor.config.raft.terminationGracePeriodSeconds="+tc.grace)
+			}
+			if tc.wantErr == "" {
+				render(t, args...)
+				return
+			}
+			out := renderErr(t, args...)
+			if !strings.Contains(out, tc.wantErr) {
+				t.Fatalf("render error = %s, want %q", out, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRenderedLivezWatchdogKeys(t *testing.T) {
+	cfg := renderedRaftConfig(t, render(t))
+	if got := nested(cfg, "raft", "livez_watchdog_interval"); got != "10s" {
+		t.Fatalf("livez_watchdog_interval = %#v, want 10s", got)
+	}
+	if got := nested(cfg, "raft", "livez_watchdog_threshold"); got != "5m" {
+		t.Fatalf("livez_watchdog_threshold = %#v, want 5m", got)
+	}
+	if got := nested(cfg, "raft", "allow_unsafe_replicas"); got != false {
+		t.Fatalf("allow_unsafe_replicas = %#v, want false", got)
 	}
 }
 

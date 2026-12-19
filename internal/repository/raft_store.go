@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,6 +42,8 @@ type RaftStore struct {
 	tlsDir   string
 
 	draining atomic.Bool
+
+	reapThreshold time.Duration
 
 	diagMu                sync.Mutex
 	lastDesiredRead       time.Time
@@ -127,6 +130,10 @@ type RaftStoreConfig struct {
 	AutopilotEnabled   bool
 	CleanupDeadServers bool
 	MinQuorum          int
+	// DesiredPeerReapAfter is the minimum no-contact age before autopilot may
+	// reap a committed server that is absent from the desired peer set. 0
+	// derives 2 * TerminationGracePeriod (upstream behaviour).
+	DesiredPeerReapAfter time.Duration
 
 	// Clientset enables Kubernetes Secret CA bootstrap, stale-PVC generation
 	// fencing, and StatefulSet replica-count authorization.
@@ -277,6 +284,9 @@ func NewRaftStore(cfg *RaftStoreConfig, logger *logrus.Logger) (*RaftStore, erro
 	if cfg.JoinReconcileTimeout > 0 {
 		rcfg.Join.ReconcileTimeout = cfg.JoinReconcileTimeout
 	}
+	// The upstream DaggerKubernetesConfig adapter has no field for the
+	// desired-peer reap threshold, so it is applied after the adapter.
+	rcfg.Autopilot.DesiredPeerReapAfter = cfg.DesiredPeerReapAfter
 
 	fsm := NewFSM()
 	fsm.state.sessionSink = cfg.SessionSink
@@ -340,6 +350,9 @@ func NewRaftStore(cfg *RaftStoreConfig, logger *logrus.Logger) (*RaftStore, erro
 		desired:  desiredPeers,
 		dir:      cfg.Dir,
 		tlsDir:   cfg.TLSDir,
+		// The effective reap threshold is fixed for the node's lifetime: an
+		// explicit value wins, otherwise twice the termination grace.
+		reapThreshold: reapAfterOrDefault(cfg.TerminationGracePeriod, cfg.DesiredPeerReapAfter),
 	}, nil
 }
 
@@ -474,6 +487,34 @@ func (s *RaftStore) RemoveServer(id string, timeout time.Duration) error {
 	return s.node.RemoveServer(id, timeout)
 }
 
+// CommittedConfiguration returns the membership that the retained log proves
+// committed, plus its configuration index. available=false means "no
+// evidence": callers must treat removal, drain, and reaping decisions as
+// unavailable rather than as an empty cluster.
+func (s *RaftStore) CommittedConfiguration() (raft.Configuration, uint64, bool) {
+	return s.node.CommittedConfiguration()
+}
+
+// RemoveServerAt removes a server, refusing to act on a stale view: the caller
+// passes the configuration index it observed. Leader-only. Removals of
+// undesired live targets get one bounded catch-up before the call reports
+// ErrRemovalTargetNotCaughtUp.
+func (s *RaftStore) RemoveServerAt(ctx context.Context, id string, previousConfigurationIndex uint64) (uint64, error) {
+	index, err := s.node.RemoveServerAt(ctx, id, previousConfigurationIndex)
+	if err != nil {
+		return index, mapMembershipError(err)
+	}
+	return index, nil
+}
+
+// TransferLeadershipTo transfers leadership to a specific peer (bounded).
+func (s *RaftStore) TransferLeadershipTo(ctx context.Context, id, address string) error {
+	if err := s.node.TransferLeadershipTo(ctx, id, address); err != nil {
+		return mapMembershipError(err)
+	}
+	return nil
+}
+
 // ReconcileMembership ensures the cluster configuration matches the desired
 // voter list (idempotent). Leader-only.
 func (s *RaftStore) ReconcileMembership(desired []discovery.Peer, timeout time.Duration) (added, updated, removed []string, err error) {
@@ -536,9 +577,45 @@ func mapApplyError(err error) error {
 		return domain.ErrNotLeader
 	case errors.Is(err, goraft.ErrRaftTimeout), errors.Is(err, raft.ErrEnqueueTimeout), errors.Is(err, context.DeadlineExceeded):
 		return domain.ErrRaftTimeout
-	default:
-		return fmt.Errorf("raft apply: %w", err)
 	}
+	if mapped, ok := membershipSentinel(err); ok {
+		return mapped
+	}
+	return fmt.Errorf("raft apply: %w", err)
+}
+
+// mapMembershipError translates go-raft membership-operation refusals into
+// domain sentinels. Every mapped error is a fail-closed refusal: membership is
+// unchanged whenever one of these is returned.
+func mapMembershipError(err error) error {
+	switch {
+	case errors.Is(err, goraft.ErrNotLeader), errors.Is(err, raft.ErrNotLeader), errors.Is(err, raft.ErrLeadershipLost):
+		return domain.ErrNotLeader
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return fmt.Errorf("%w: %w", domain.ErrRaftTimeout, err)
+	}
+	if mapped, ok := membershipSentinel(err); ok {
+		return mapped
+	}
+	return fmt.Errorf("raft membership: %w", err)
+}
+
+// membershipSentinel maps the v1.1.2 membership sentinels onto their domain
+// equivalents, keeping both errors in the chain so logs stay diagnosable.
+func membershipSentinel(err error) (error, bool) {
+	switch {
+	case errors.Is(err, goraft.ErrCommittedConfigurationUnavailable):
+		return fmt.Errorf("%w: %w", domain.ErrCommittedConfigurationUnavailable, err), true
+	case errors.Is(err, goraft.ErrNotDesiredLeader):
+		return fmt.Errorf("%w: %w", domain.ErrNotDesiredLeader, err), true
+	case errors.Is(err, goraft.ErrSelfRemovalForbidden):
+		return fmt.Errorf("%w: %w", domain.ErrSelfRemovalForbidden, err), true
+	case errors.Is(err, goraft.ErrDesiredServerRemoval):
+		return fmt.Errorf("%w: %w", domain.ErrDesiredServerRemoval, err), true
+	case errors.Is(err, goraft.ErrRemovalTargetNotCaughtUp):
+		return fmt.Errorf("%w: %w", domain.ErrRemovalTargetNotCaughtUp, err), true
+	}
+	return nil, false
 }
 
 // SetMetaHook installs the FSM meta-change callback (used by tests and by the
@@ -567,6 +644,29 @@ func (s *RaftStore) IsLeader() bool {
 // LeaderAddress returns the current leader's Raft transport address, or "".
 func (s *RaftStore) LeaderAddress() string {
 	return s.node.LeaderAddress()
+}
+
+// ProgressProbe is a process-liveness probe: it fails only when the local Raft
+// state cannot be read within ctx (a wedged Raft goroutine or mutex), never on
+// membership, drain, or keyring state. It is deliberately NOT gated on
+// IsCleanState: a draining or removed pod is progressing normally, and
+// restarting it mid-drain would turn a safe lifecycle transition into an
+// outage.
+func (s *RaftStore) ProgressProbe(ctx context.Context) error {
+	if s.node == nil {
+		return fmt.Errorf("raft progress probe: %w", domain.ErrRaftTimeout)
+	}
+	done := make(chan struct{}, 1)
+	go func() {
+		_ = s.node.Stats()
+		done <- struct{}{}
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("raft progress probe: %w", ctx.Err())
+	}
 }
 
 // IsCleanState reports whether the Raft consensus layer is in a clean state.
@@ -682,6 +782,14 @@ func (s *RaftStore) RaftDiagnostics(ctx context.Context) (*domain.RaftDiagnostic
 		Voter:        s.node.IsVoter(),
 	}
 	diag.LeaderAddress, diag.LeaderID = s.node.LeaderWithID()
+	diag.ReapAfterSeconds = s.reapThreshold.Seconds()
+	stats := s.node.Stats()
+	diag.LastSnapshotIndex = parseStatUint(stats["last_snapshot_index"])
+	diag.LastSnapshotTerm = parseStatUint(stats["last_snapshot_term"])
+	if _, cfgIndex, available := s.node.CommittedConfiguration(); available {
+		diag.CommittedAvailable = true
+		diag.CommittedConfigurationIndex = cfgIndex
+	}
 
 	if cfg, err := s.node.GetConfiguration(); err == nil {
 		diag.Servers = make([]domain.RaftServerDiagnostic, 0, len(cfg.Servers))
@@ -704,6 +812,29 @@ func (s *RaftStore) RaftDiagnostics(ctx context.Context) (*domain.RaftDiagnostic
 	diag.Tombstoned = s.tombstoneExists()
 
 	return diag, nil
+}
+
+// parseStatUint decodes an unsigned hashicorp-raft stat value, returning 0 for
+// an absent or unparsable entry (diagnostics-only, never load-bearing).
+func parseStatUint(raw string) uint64 {
+	value, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return value
+}
+
+// reapAfterOrDefault mirrors go-raft's desiredPeerReapThreshold: an explicit
+// positive value wins, otherwise twice the termination grace period (60s when
+// the grace is unset) is the no-contact age before reaping may act.
+func reapAfterOrDefault(grace, configured time.Duration) time.Duration {
+	if configured > 0 {
+		return configured
+	}
+	if grace <= 0 {
+		grace = 60 * time.Second
+	}
+	return 2 * grace
 }
 
 // populateClusterIdentity reads the stable cluster ID and generation from the

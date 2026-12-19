@@ -380,6 +380,14 @@ come from env/secrets, never the file.
 > `"7d"`, `"1w"`, `"1.5d12h"` and `"168h"` are all valid for keys like
 > `auth.jwt.refresh_ttl`, `history.gc.max_age` or `lease_ttl`.
 >
+> **Chart duration values are stricter.** The Helm chart parses every
+> `*Seconds`/duration value it renders (probe timings, `raft.termination_grace_period`,
+> `history.gc.*`) with an explicit grammar: a required unit and a non-negative
+> value (`300ms`, `30s`, `60m`, `10h`, `7d`, `1w`, optionally fractional like
+> `1.5h`). `helm template` **fails** on a unitless number (`"300"`), a negative
+> value, or garbage, instead of silently rendering a nonsense timeout. The Go
+> binary keeps the Viper `mapstructure` behaviour above.
+>
 > **Map keys may contain dots** — registry hostnames in
 > `fleet.engine_registry_mirrors` (`docker.io`, `ghcr.io`,
 > `public.ecr.aws`) and label keys in `fleet.engine_pvc_labels` /
@@ -443,10 +451,19 @@ inline comments. The sections below summarise the most important ones.
 |                 | `snapshot_threshold`                      | `1000`                                                   | Raft log snapshot threshold.                                                                                                                  |
 |                 | `snapshot_interval`                       | `10m`                                                    | Raft snapshot interval.                                                                                                                       |
 |                 | `trailing_logs`                           | `256`                                                    | Raft trailing logs after snapshot.                                                                                                            |
-|                 | `performance_multiplier`                  | `5.0`                                                    | Scales election/heartbeat/lease timeouts.                                                                                                     |
+|                 | `performance_multiplier`                  | `2.0`                                                    | Scales election/heartbeat/lease timeouts (`0 < m <= 10`, enforced at startup and at chart render). Lowered from `5.0`: a slow multiplier delays failure detection and lengthens every failover; raise it only for genuinely slow disks/CPU. |
 |                 | `raft_log_cache_size`                     | `512`                                                    | In-memory Raft log cache size.                                                                                                                |
-|                 | `termination_grace_period`                | `60s`                                                    | Pod termination grace. The signal handler reserves at least 5s for HTTP/server cleanup.                                                        |
-|                 | `tls.enabled`                             | `false` (chart: `true`)                                  | mTLS for the Raft transport (recommended for multi-node).                                                                                     |
+|                 | `termination_grace_period`                | `60s`                                                    | Pod termination grace. The drain context is `grace - 10s` (10s reserved for HTTP/process cleanup; preStop has no wait): 60s → 50s drain, 15s → 5s, 120s → 110s. The chart requires ≥ 15s. |
+|                 | `livez_watchdog_interval`                 | `10s`                                                    | Cadence of the local process-progress probe behind `/livez` (must be `> 0`).                                                                  |
+|                 | `livez_watchdog_threshold`                 | `5m`                                                     | How stale the last successful probe may get before `/livez` returns 503 `wedged` (`0` disables; otherwise must be `>= 3 x` the interval).     |
+|                 | `allow_unsafe_replicas`                   | `false`                                                  | Allow an even or sub-quorum voter count (2, 4, …). Non-production only: such a cluster loses quorum on a single failure. The chart refuses to render without it and renders a `NOTES.txt` warning. |
+|                 | `autopilot.enabled` / `cleanup_dead_servers` | `true` / `true`                                       | Autopilot dead-server cleanup. Reaping is desired-aware: it only targets committed servers absent from the live desired peer set (see `desired_peer_reap_after`). |
+|                 | `autopilot.dead_server_last_contact_threshold` | `24h`                                              | No-contact age before autopilot considers a server dead.                                                                                      |
+|                 | `autopilot.desired_peer_reap_after`       | `0s`                                                     | Minimum no-contact age before reaping a committed non-desired server. `0` derives `2 x termination_grace_period` (120s at the default 60s); a positive value below that floor is rejected at startup and at chart render. |
+|                 | `autopilot.min_quorum` / `stabilization_time` / `heartbeat_interval` | `2` / `10s` / `1s`                    | Minimum voters preserved by autopilot, membership-change spacing, leader heartbeat check.                                                      |
+|                 | `join.retry_interval` / `join.max_concurrent` | `2s` / `20`                                          | Membership reconcile retry cadence and worker bound.                                                                                          |
+|                 | `tls.enabled`                             | `false` (chart: `true`)                                  | mTLS for the Raft transport. **Mandatory for the StatefulSet lifecycle**: with `statefulset_name` set, `replicas > 1`, or more than one static peer the supervisor refuses to start without it and the chart fails to render (plaintext Raft would carry password hashes, token ciphertexts, the JWT secret and the token-encryption key in the clear). |
+|                 | `tls.trust_anchor_ca_cert`                | —                                                        | **Not supported**: `AdditionalTrustAnchorPEM` is only used when seeding a keyring with an external legacy anchor, which this project never does (runbook-only, ADR-071). |
 |                 | `tls.dir`                                 | `<database.dir>/tls`                                     | Internal raft CA + per-pod leaf cert directory.                                                                                               |
 |                 | `tls.pki_mode`                            | `self-signed`                                            | Transport PKI: `self-signed` (new-install default) or `shared-ca` (legacy upgrades).                                                          |
 |                 | `tls.validity`                            | `8760h`                                                  | Leaf cert TTL.                                                                                                                                |
@@ -632,9 +649,17 @@ Health + metrics endpoints (control port). All four are **unauthenticated by
 design** (SEC-012/013) so kubelet probes and Prometheus can reach them without
 credentials:
 
-- `GET /healthz`  — liveness
-- `GET /readyz`   — readiness
-- `GET /startup`  — startup probe
+- `GET /livez`    — liveness for the Raft lifecycle. Never membership-gated
+  (a draining, removed, or keyring-waiting pod is not restarted mid-transition),
+  but not unconditionally 200 either: a process-progress watchdog returns
+  `503 {"status":"wedged"}` when no Raft progress probe has succeeded within
+  `raft.livez_watchdog_threshold` (default `5m`, `0` disables). The chart's
+  liveness probe calls it.
+- `GET /healthz`  — liveness for the HTTP/status rollup (200 always; a down
+  sidecar is reported as `degraded`, never a restart)
+- `GET /readyz`   — readiness (503 while the Raft consensus layer is not in a
+  clean state: not caught up, draining, removed, or a keyring install failure)
+- `GET /startup`  — startup probe (200 once the node has joined the cluster)
 - `GET /metrics`  — Prometheus exposition; carry no user data but do expose
   deployment telemetry, so keep the control port restricted to probes, the
   scraper, and the ingress (see [Security notes](#security-notes))
@@ -2269,10 +2294,36 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   tombstone. Retained PVCs of removed ordinals clean-rejoin automatically from
   the tombstone and the latest versioned Secret bundle; empty PVCs never
   bootstrap a second cluster.
-- **Termination / preStop:** preStop only sends `SIGTERM` to PID 1. The
-  application owns the bounded drain, reserving at least 5 seconds inside
-  `raft.termination_grace_period` for HTTP cleanup. There is no `sleep` and no
+- **Termination / preStop:** the preStop hook waits
+  `supervisor.preStopDelaySeconds` (default `5s`) for kube-proxy/ingress
+  endpoint propagation, then sends `SIGTERM` to PID 1; the pod's kubelet
+  `terminationGracePeriodSeconds` is the app grace plus that delay. The
+  application owns the bounded drain, and its budget is
+  `drainBudget = termination_grace_period - 10s` measured from SIGTERM: the
+  preStop wait elapses before SIGTERM, so it never subtracts from the
+  app-level budget, and **10 seconds** stay reserved for HTTP/process
+  cleanup: 60s grace (default) → 50s drain, 15s (chart minimum) → 5s,
+  120s → 110s. The chart fails to render below 15s. There is no
   leave command in the hook, and ordinary SIGTERM never calls `LeaveCluster`.
+- **Probes and readiness:** `/startup` follows `IsStarted`, `/readyz` follows
+  `IsCleanState` (503 while draining, removed, not caught up, or after a
+  keyring install failure), and `/livez` is never membership-gated but reports
+  `503 {"status":"wedged"}` when the process-progress watchdog sees no Raft
+  progress for `raft.livez_watchdog_threshold` (default `5m`) — the chart's
+  liveness probe targets `/livez` so a correctly draining pod is not killed
+  mid-transition while a genuinely wedged process is restarted.
+- **Verified leadership handoff (ADR-072):** a still-desired ordinal's drain no
+  longer trusts a fire-and-forget transfer. go-raft v1.1.2's
+  `transferLeadershipToTarget` logs and returns, so `DrainForShutdown` reports
+  `restart` even when leadership never moved. The supervisor therefore re-runs
+  the transfer every `1s` inside the remaining drain budget (per attempt `10s`)
+  and only stops once `IsLeader()` is false; a handoff that never completes
+  increments `dagger_kubernetes_raft_leadership_transfer_failures_total` and the
+  pod exits as an ordinary restart (a peer re-elects) instead of blocking
+  termination. v1.1.3 reports this itself via `ErrLeadershipTransferIncomplete`,
+  the `transfer-incomplete` drain mode and upstream's
+  `raft_leadership_transfer_failures_total{reason}`; the downstream metric keeps
+  the alert working on v1.1.2.
 - **Follower→leader forwarding retries (`server.forward_retry`, ADR-072 / ADR-073):** a
   forwarded request that lands on a follower while the leader is changing is
   retried up to `max_attempts` within `total_budget`; `per_attempt_timeout`
@@ -2298,10 +2349,82 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   once and never retried. `dagger_kubernetes_leader_forward_total{method,outcome}`
   counts every forward outcome (`success`, `no_leader`, `timeout`,
   `unreachable`, `client_canceled`).
+- **Forward loop-prevention markers:** the follower sets
+  `X-Dagger-Kubernetes-Leader-Forwarded` (and `X-Dagger-Kubernetes-Forwarded-Host`)
+  on the hop. The **public listener strips both before routing**, so a client
+  can never smuggle them in to pin a request to a follower; the internal listener
+  still honors the marker to break a forward loop. A request that arrives already
+  marked on the internal listener is served locally, exactly like a follower
+  landing on a stale leader address.
+- **`/livez` progress watchdog (ADR-072):** `/livez` stays 200 whenever the pod is
+  merely busy with lifecycle state, but it is **no longer unconditionally 200**. A
+  local 5s-bounded Raft read (`ProgressProbe` — a `Stats()` read that a wedged
+  Raft mutex can never satisfy) runs every `raft.livez_watchdog_interval`
+  (default `10s`). If no probe has succeeded for `raft.livez_watchdog_threshold`
+  (default `5m`, `0` disables), `/livez` returns `503 {"status":"wedged"}` and
+  the kubelet restarts the container — the only failure liveness should ever act
+  on: the process is not making progress at all. Membership state (draining,
+  removed, not caught up, keyring install failure) still belongs to `/readyz`,
+  never to `/livez`.
+- **Quorum guard (ADR-072):** the chart refuses to render an even or sub-quorum
+  voter count (`supervisor.replicaCount` must be odd and `>= 3` when the
+  StatefulSet lifecycle is enabled) and renders a `PodDisruptionBudget` whose
+  `minAvailable` defaults to `replicas/2 + 1` — exactly quorum — validated at
+  render time. The supervisor enforces the same rule at startup for non-chart
+  deployments; `raft.allow_unsafe_replicas: true` is the explicit, non-production
+  escape hatch and renders a `NOTES.txt` warning. A PDB that lets two voters go
+  down at once is a quorum-loss outage, not a maintenance window.
+- **Topology spread (ADR-072):** `supervisor.topologySpread` renders a
+  `topologySpreadConstraints` block (default `kubernetes.io/hostname`,
+  `maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`) so voters do not silently
+  pile onto one node/zone. `ScheduleAnyway` is deliberate: `DoNotSchedule` on a
+  two-AZ cluster would leave the second voter unschedulable and block scale-up.
+  No `minDomains` is rendered (it needs Kubernetes ≥ 1.28 and would make
+  single-node clusters unschedulable).
+- **Bootstrap-Secret break-glass (ADR-072):** the admission policy guards
+  `CREATE`, `UPDATE` **and `DELETE`** of the managed `<release>-raft-ca` Secret.
+  Deleting it is what lets a forged re-create start a second cluster, so the
+  `DELETE` rule was added; `supervisor.config.raft.secretCreateGuard.deleteBreakGlassUsers`
+  lists the usernames (typically a break-glass admin) allowed to delete it, so a
+  corrupted Secret can still be replaced without disabling the policy. Everyone
+  else's delete is denied and audited.
+- **Reaping (go-raft v1.1.2 behaviour change):** dead-server reaping is now
+  desired-aware. Autopilot only reaps a server that is *committed*, absent from
+  the live desired peer set, and older than
+  `raft.autopilot.desired_peer_reap_after` (`0s` = `2 x
+  termination_grace_period`, i.e. 120s at the 60s default). It refuses to act
+  when the committed membership cannot be proven, and it skips rather than
+  guesses. Operators watching removal behaviour should chart
+  `dagger_kubernetes_raft_desired_reaper_threshold_seconds`,
+  `..._desired_reaper_skipped_total{reason}`, `..._desired_reaper_removals_total`,
+  `..._removal_catchup_sent_total`, `..._removal_target_not_caught_up_total`,
+  `..._committed_configuration_available` and
+  `..._committed_configuration_scan_errors_total`. Setting
+  `raft.autopilot.cleanup_dead_servers: false` restores the pre-v1.1.2
+  conservative behaviour for embedders that require it.
 - **Secret ownership:** the upstream versioned `SecretBootstrapProvider` is the
   only Raft keyring Secret writer (post-commit STAGED / ACTIVE_DUAL / settled
   publication). The supervisor's 30s CA loop only synchronizes the separate
-  Minting CA Secret and trust-bundle ConfigMap.
+  Minting CA Secret and trust-bundle ConfigMap. There is no second writer and
+  no downstream keyring-rotation gate: the library's exact
+  `(term, applied_index, digest)` installation gate governs every phase.
+  Importing an external legacy CA (`ImportGeneratedBootstrap`,
+  `AdditionalTrustAnchorPEM`, trust-only keyrings) is a **runbook-only**
+  operation this project never performs in code (ADR-071).
+- **Bootstrap-Secret admission guard:** the chart renders a
+  `ValidatingAdmissionPolicy` + binding (`failurePolicy: Fail`, `Deny` + `Audit`)
+  that restricts `CREATE`/`UPDATE` of the managed `<release>-raft-ca`
+  bootstrap Secret to the supervisor ServiceAccount in the release namespace,
+  requiring absent-or-exact Helm labels on `CREATE`. Only a missing Secret may
+  start a cluster, so a forged create is a second cluster. The policy requires
+  `admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy`; the chart fails
+  to render without it, and every offline `helm template` passes
+  `--api-versions` for it. `supervisor.config.raft.secretCreateGuard.enabled=false`
+  is explicit and non-production only (it renders a `NOTES.txt` warning).
+  **Residual risk:** the supervisor ServiceAccount keeps a namespace-wide
+  Secret create grant because it must create per-org engine-token and per-run
+  env Secrets; deleting, bypassing, or disabling the policy therefore reopens
+  arbitrary Secret creation in the release namespace by that account.
 - **Diagnostics:** `GET /api/v1/status` (authenticated) includes a `raft`
   snapshot with cluster/node ID, committed servers, desired replicas and
   generation, leader/indexes, keyring term/index/digest/active/presentation key
@@ -2318,11 +2441,17 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   `dagger_kubernetes_raft_ready == 0` for 5m,
   `dagger_kubernetes_raft_desired_current_voter_mismatch == 1` for 5m,
   `rate(dagger_kubernetes_raft_drain_timeouts_total[10m]) > 0`,
+  `increase(dagger_kubernetes_raft_leadership_transfer_failures_total[30m]) > 0`
+  (a shutdown exited with leadership still local: the next election is
+  unplanned),
   `rate(dagger_kubernetes_raft_keyring_install_failures_total[10m]) > 0`,
   `max_over_time(dagger_kubernetes_raft_rotation_gate_blockers[5m]) > 0`
   (servers holding a keyring transition back),
   repeated `dagger_kubernetes_raft_bootstrap_attempts_total` growth while
-  unstarted, and `increase(dagger_kubernetes_raft_cluster_id_changes_total[5m]) > 0`
+  unstarted, `dagger_kubernetes_raft_committed_configuration_available == 0`
+  for 5m (removal, drain and reaping all refuse to act without committed
+  evidence), and
+  `increase(dagger_kubernetes_raft_cluster_id_changes_total[5m]) > 0`
   as **critical** (a changed cluster ID means a replacement cluster, never a
   normal lifecycle event).
 - **Data directory** `database.dir` holds `raft.db` (bolt log + stable store),
@@ -3585,6 +3714,27 @@ What the platform does **not** do (by design): set `disableDaggerInDagger`
   (`kubectl delete sts <name> --cascade=orphan`, then `helm upgrade`) or do a
   fresh install. Engine PVCs use the equivalent
   `supervisor.config.fleet.enginePvcLabels`.
+- **Quorum loss / bootstrap-Secret recovery (break-glass):** the chart's
+  `ValidatingAdmissionPolicy` denies `DELETE` of `<release>-raft-ca` unless the
+  requesting identity is listed in
+  `supervisor.config.raft.secretCreateGuard.deleteBreakGlassUsers`. The
+  documented recovery for a corrupted or lost bootstrap Secret is:
+  1. set `deleteBreakGlassUsers: ["<your break-glass admin identity>"]`, run
+     `helm upgrade`, wait for the policy binding to update;
+  2. delete and recreate the Secret as that identity (or re-run the chart's
+     bootstrap path with `supervisor.config.raft.recoveryMode: true` on **one**
+     pod only — never on the whole StatefulSet);
+  3. unset `deleteBreakGlassUsers` again. Leaving it populated means anyone with
+     that identity can start a second cluster by deleting the Secret.
+  Disabling `secretCreateGuard.enabled` is *not* the recovery path: it removes
+  the ownership check that makes a forged bootstrap visible. Do not do it in
+  production, and expect a `NOTES.txt` warning if you do.
+- **Snapshots:** a settled keyring rotation is persisted on the leader
+  immediately and on followers at their next snapshot (`snapshot_interval`,
+  default `10m`). go-raft v1.1.3 adds `Node.SnapshotNow` to force it; on the
+  pinned v1.1.2 the supervisor surfaces the snapshot position per node in
+  `GET /api/v1/status` (`.raft.last_snapshot_index`) so a lagging follower is
+  visible instead of inferred.
 - **Backups:** the cache store and telemetry backends use persistent
   volumes. Back up the following PVCs:
   - MinIO PV (S3 cache, image cache, CLI cache)
@@ -3607,6 +3757,11 @@ What the platform does **not** do (by design): set `disableDaggerInDagger`
 - [ ] Configure object storage (S3/GCS) for Loki and Tempo in production
 - [ ] Use external OAuth provider (GitHub) with org restrictions for UI access
 - [ ] Rotate tokens regularly
+- [ ] Keep `supervisor.replicaCount` odd and `>= 3` (the chart refuses anything else) and leave `podDisruptionBudget.enabled` on, so a node drain can never take the Raft cluster below quorum
+- [ ] Leave `supervisor.topologySpread.enabled` on (`topology.kubernetes.io/zone` for multi-AZ clusters) so voters do not share a node
+- [ ] Keep `supervisor.config.raft.performanceMultiplier` at `2.0` unless the storage is genuinely slow, and raise `terminationGracePeriodSeconds` together with it
+- [ ] Do not leave `supervisor.config.raft.secretCreateGuard.enabled` disabled, and leave `deleteBreakGlassUsers` empty outside a documented quorum-loss recovery
+- [ ] Alert on `dagger_kubernetes_raft_leadership_transfer_failures_total` and on `/livez` 503s (wedged Raft goroutine)
 
 ---
 

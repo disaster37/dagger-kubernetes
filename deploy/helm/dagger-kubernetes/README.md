@@ -467,6 +467,20 @@ grafana:
   There is **no HPA**: the supervisor is a quorum-based Raft store, so the
   voter count must follow `supervisor.replicaCount` exactly and cannot track
   an autoscaler.
+  **Quorum guard:** the render fails on an even or sub-quorum
+  `supervisor.replicaCount` (2, 4, …) unless
+  `supervisor.config.raft.allowUnsafeVoterCount: true` is set explicitly (a
+  2-voter cluster loses quorum on any single pod failure; the release notes warn).
+  `podDisruptionBudget.enabled` (default `true`) renders a PDB whose
+  `minAvailable` is the computed quorum (`replicaCount/2 + 1`); an explicit
+  integer value that would allow quorum loss fails the render, so a node drain
+  or eviction can never take the cluster below a majority. Percentage values
+  (e.g. `"50%"`) are rejected for both `minAvailable` and `maxUnavailable`:
+  they cannot be validated against the Raft quorum.
+  `supervisor.topologySpread` (default on, `kubernetes.io/hostname`,
+  `ScheduleAnyway`) spreads voters across nodes instead of letting them pile onto
+  one; switch `topologyKey` to `topology.kubernetes.io/zone` to spread across
+  zones.
 - **Loki**: use `deploymentMode: SimpleScalable` with S3/GCS object storage for
   multi-replica setups. SingleBinary is sufficient for up to ~20 GB/day.
 - **Tempo**: use object storage (S3/GCS) for persistence beyond pod lifetime.
@@ -557,6 +571,9 @@ grafana:
 | `dataIngress.tls.secretName` | cert-manager (Let's Encrypt) secret for the data plane | `""` |
 | `ingress.enabled` | Enable control-plane Ingress | `true` |
 | `service.control.host` / `service.data.host` | Routable hostname when exposed via LoadBalancer/NodePort (no ingress) | `""` |
+| `podDisruptionBudget.enabled` | Render a supervisor PodDisruptionBudget so a voluntary eviction can never take the cluster below quorum | `true` |
+| `podDisruptionBudget.minAvailable` | Explicit minimum available pods as an integer; empty renders the computed quorum (`replicaCount/2 + 1`). An integer below quorum fails the render; percentage values are rejected (cannot be validated against the quorum) | `""` |
+| `podDisruptionBudget.maxUnavailable` | Explicit maximum unavailable pods as an integer; empty (recommended) uses the computed quorum. A value that would allow quorum loss fails the render; percentage values are rejected (cannot be validated against the quorum) | `""` |
 | `serviceMonitor.enabled` | Enable Prometheus ServiceMonitor | `false` |
 
 ### Tool toggles
@@ -673,6 +690,15 @@ RBAC-restricted to the supervisor ServiceAccount (see [Security](#security)).
 
 **Follower reads:** every pod waits until *a* leader exists, then serves stale
 local reads; writes on a follower return `ErrNotLeader` (503) and clients retry.
+
+**Forward retries:** the follower→leader hop is retried across a leader change
+(`server.forward_retry`: 3 attempts, 2s each, 5s total). A request is only
+replayed when it provably never left the pod (`ErrNoLeader`) or when the method
+is replay-safe (`GET`/`HEAD`/`OPTIONS`/`DELETE`): a `POST`/`PUT`/`PATCH` is never
+blind-replayed on a transport error — the client gets `502`/`503` with
+`Retry-After` and reconciles by re-reading state. The forward markers
+(`X-Dagger-Kubernetes-Leader-Forwarded`, `X-Dagger-Kubernetes-Forwarded-Host`) are
+stripped on the public listener, so a client cannot pin a request to a follower.
 
 **Leader forwarding / relay (ADR-041):** the `-control` and `-data` Services
 select **all** pods. A follower serves reads locally, forwards leader-pinned
@@ -820,6 +846,7 @@ subchart values.
 | `supervisor.image.pullPolicy` | string | `IfNotPresent` | Image pull policy. |
 | `supervisor.image.pullSecrets` | array | `[]` | Image pull secrets for private registries. |
 | `supervisor.replicaCount` | int | `3` | Number of supervisor pods. Single source of truth for the Raft cluster size: each supervisor pod is one Raft voter, so the voter count is derived from this value (never asked separately). Use an odd number >= 3 for quorum fault tolerance (a 2-node cluster has no failure tolerance). |
+| `supervisor.preStopDelaySeconds` | int | `5` | Seconds the preStop hook waits before sending SIGTERM to PID 1. Gives kube-proxy and the ingress time to drop the terminating pod from Service endpoints before the server stops accepting connections, which prevents brief 502s during rolling updates. The pod's terminationGracePeriodSeconds is the Raft grace period plus this delay. |
 | `supervisor.probes.scheme` | string | `HTTPS` | Scheme for the startup/readiness/liveness probes (HTTP or HTTPS). The control plane serves HTTPS: the dataplane keypair is fail-closed-mandatory and reused for the control plane, so probes must reach it over TLS. The knob exists for a future plain-HTTP control plane. |
 | `supervisor.resources.requests.cpu` | string | `250m` | Supervisor CPU request. |
 | `supervisor.resources.requests.memory` | string | `256Mi` | Supervisor memory request. |
@@ -846,6 +873,10 @@ subchart values.
 | `supervisor.dns.enabled` | bool | `true` | Bypass NodeLocal DNSCache for the supervisor pod: render `dnsPolicy: None` + `dnsConfig` pointing at kube-dns (CoreDNS) directly. `false` renders neither key (cluster default DNS). |
 | `supervisor.dns.nameserver` | string | `"10.43.0.10"` | kube-dns (CoreDNS) service ClusterIP used by the bypass (k3s `10.43.0.10`, kubeadm `10.96.0.10`). Fail-closed: required when `supervisor.dns.enabled` is true. |
 | `supervisor.dns.ndots` | int | `1` | `resolv.conf` `ndots` for the supervisor pod. |
+| `supervisor.topologySpread.enabled` | bool | `true` | Render a `topologySpreadConstraints` block so Raft voters spread across nodes instead of piling onto one. |
+| `supervisor.topologySpread.topologyKey` | string | `kubernetes.io/hostname` | Node label the constraint spreads across (`topology.kubernetes.io/zone` for zone spreading). |
+| `supervisor.topologySpread.maxSkew` | int | `1` | Maximum allowed difference in voter count between topology domains. |
+| `supervisor.topologySpread.whenUnsatisfiable` | string | `ScheduleAnyway` | `ScheduleAnyway` (default) prefers spreading but always schedules — required on single-node and two-AZ clusters; `DoNotSchedule` is strict and leaves voters Pending while the skew cannot be met. |
 
 ### Supervisor configuration
 
@@ -857,8 +888,16 @@ subchart values.
 | `supervisor.config.server.forwardRetry.totalBudget` | string | `"5s"` | Total retry budget; bounds only the retry loop, never the final wait for response headers. Must be `<= 30s`. Default: "5s". |
 | `supervisor.config.server.forwardRetry.retryAfterSeconds` | int | `1` | Retry-After hint (seconds) sent with 503/504 responses. Default: 1. |
 | `supervisor.config.server.forwardRetry.responseHeaderTimeout` | string | `"15m"` | Bound on the follower->leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= supervisor.config.fleet.engineWaitReadyTimeout`. Default: "15m". |
-| `supervisor.config.raft.tls.enabled` | bool | `true` | Enable mTLS for the Raft transport. |
+| `supervisor.config.raft.tls.enabled` | bool | `true` | Enable mTLS for the Raft transport. **Must stay true**: plaintext Raft is rejected for the StatefulSet lifecycle (the render fails and the supervisor refuses to start with a `statefulset_name`, `replicas > 1`, or more than one static peer). |
 | `supervisor.config.raft.tls.clientAuth` | bool | `true` | Require and verify peer client certs (mTLS). |
+| `supervisor.config.raft.terminationGracePeriodSeconds` | int | `60` | Application Raft drain grace period. The Raft drain budget is this value minus 10s (reserved for HTTP/process cleanup), so the chart requires at least 15s. The pod kubelet terminationGracePeriodSeconds is this value plus supervisor.preStopDelaySeconds. |
+| `supervisor.config.raft.autopilot.desiredPeerReapAfter` | string | `"0s"` | Minimum no-contact age before autopilot may reap a committed server absent from the live desired peer set. `0s` derives 2x the termination grace (120s at the default 60s); a positive value below 2x fails the render. |
+| `supervisor.config.raft.secretCreateGuard.enabled` | bool | `true` | Render the `ValidatingAdmissionPolicy` + binding that restricts `CREATE`/`UPDATE` of the `<release>-raft-ca` bootstrap Secret to the supervisor ServiceAccount (release namespace, absent-or-exact Helm labels). Requires `admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy`; disabling is non-production only. |
+| `supervisor.config.raft.secretCreateGuard.deleteBreakGlassUsers` | array | `[]` | Kubernetes identities allowed to `DELETE` the managed Raft bootstrap Secret (guarded by the same policy) during a documented quorum-loss recovery. Empty denies `DELETE` for everyone, which is the fail-closed setting: set it only for the recovery, then unset it. |
+| `supervisor.config.raft.performanceMultiplier` | float | `2.0` | Scales Raft election/heartbeat/lease defaults (1s/1s/500ms): `2.0` → election 2s / heartbeat 2s / lease 1s, detecting a dead leader in ~2s. Must be `> 0` and `<= 10`; the render fails otherwise. Raise only for slow disks/CPU (and raise the grace period with it). |
+| `supervisor.config.raft.livezWatchdogInterval` | string | `"10s"` | Cadence of the local Raft progress probe behind `/livez`. Must be a duration `> 0`. |
+| `supervisor.config.raft.livezWatchdogThreshold` | string | `"5m"` | How stale the last successful probe may be before `/livez` answers `503 {"status":"wedged"}` (restart the pod). `0s` disables; otherwise it must be at least `3x` the interval. |
+| `supervisor.config.raft.allowUnsafeVoterCount` | bool | `false` | Allow an even or sub-quorum `supervisor.replicaCount` (2, 4, …). The render fails by default: an even voter count adds no failure tolerance and a 2-voter cluster loses quorum on any single pod failure. Explicit non-production exception (renders a `NOTES.txt` warning). |
 | `supervisor.config.raft.clusterDomain` | string | `"cluster.local"` | Cluster DNS suffix appended to peer addresses (`<pod>.<headless>.<ns>.svc.<clusterDomain>`). Default `"cluster.local"` produces fully-qualified names that bypass CoreDNS negative-cache poisoning (short `.svc` names go through the cache plugin which can serve stale NXDOMAIN for up to 30 s during bootstrap). Set to `""` only when your cluster DNS does not serve the `cluster.local` suffix. |
 | `supervisor.config.telemetry.collectorUrl` | string | `""` | OTel collector URL (auto-wired to `<release>-opentelemetry-collector.<namespace>.svc:4318` when the opentelemetry-collector subchart is enabled; the Service name follows the subchart's own fullname rules and honors its `fullnameOverride`/`nameOverride`). |
 | `supervisor.config.telemetry.tempoUrl` | string | `""` | Tempo URL for trace queries (auto-wired to `<release>-tempo.<namespace>.svc:3200` when the tempo subchart is enabled; the Service name follows the subchart's own fullname rules and honors its `fullnameOverride`/`nameOverride`). |

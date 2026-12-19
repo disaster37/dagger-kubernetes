@@ -36,6 +36,7 @@ func newTestServer(t *testing.T) (s *Server, addr string) {
 // newTestEngine creates a route.Engine and registers all handlers for testing.
 func newTestEngine(s *Server) *route.Engine {
 	e := route.NewEngine(config.NewOptions(nil))
+	e.GET("/livez", s.handleLivez)
 	e.GET("/healthz", s.handleHealthz)
 	e.GET("/readyz", s.handleReadyz)
 	e.POST("/v1/engines", s.handleEngines)

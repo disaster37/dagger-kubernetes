@@ -572,3 +572,89 @@ when supervisor.dataplane.tls.certPath/tls.keyPath are set explicitly. */}}
 {{- .Values.supervisor.dataplane.tls.keyPath | default "" -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Resolve the ValidatingAdmissionPolicy name that guards the managed Raft
+bootstrap Secret: <fullname>-<namespace>-raft-secret-create (truncated to 63
+characters, the DNS-1123 label limit). */}}
+{{- define "dagger-kubernetes.raftSecretGuardName" -}}
+{{- printf "%s-%s-raft-secret-create" (include "dagger-kubernetes.fullname" .) .Release.Namespace | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/* Parse a Go duration string into seconds using exactly the grammar the
+supervisor loader accepts (go-raft config.ParseExtendedDuration): one or more
+<number><unit> components where the unit is ns/us/µs/ms/s/m/h/d/w. Unitless
+strings ("90"), negative values ("-300s"), and garbage ("abc") fail the render,
+because the supervisor would reject them at startup and the pod would
+crash-loop. The old parser silently read "90" as 90 and "-300s" as 300. */}}
+{{- define "dagger-kubernetes.durationSeconds" -}}
+{{- $s := toString . -}}
+{{- if hasPrefix "-" $s -}}
+{{- fail (printf "duration %q must not be negative" $s) -}}
+{{- end -}}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h|d|w))+$" $s) -}}
+{{- fail (printf "duration %q is not a valid Go duration (optional d/w units allowed, unit required, e.g. \"90s\", \"1.5h\", \"7d\"); the supervisor loader would reject it at startup" $s) -}}
+{{- end -}}
+{{- $total := 0.0 -}}
+{{- range $part := regexFindAll "[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h|d|w)" $s -1 -}}
+{{- $num := float64 (regexReplaceAll "(ns|us|µs|ms|s|m|h|d|w)$" $part "") -}}
+{{- $unit := regexReplaceAll "^[0-9.]+" $part "" -}}
+{{- if eq $unit "w" -}}{{- $total = addf $total (mulf $num 604800) -}}
+{{- else if eq $unit "d" -}}{{- $total = addf $total (mulf $num 86400) -}}
+{{- else if eq $unit "h" -}}{{- $total = addf $total (mulf $num 3600) -}}
+{{- else if eq $unit "m" -}}{{- $total = addf $total (mulf $num 60) -}}
+{{- else if eq $unit "s" -}}{{- $total = addf $total $num -}}
+{{- else if eq $unit "ms" -}}{{- $total = addf $total (divf $num 1000) -}}
+{{- else if or (eq $unit "us") (eq $unit "µs") -}}{{- $total = addf $total (divf $num 1000000) -}}
+{{- else -}}{{- $total = addf $total (divf $num 1000000000) -}}
+{{- end -}}
+{{- end -}}
+{{- $total -}}
+{{- end -}}
+
+{{/* Validate the Raft lifecycle contract at render time. Every failure here is a
+deployment that could not survive a bootstrap, a rolling update, or a keyring
+rotation, so it must never reach the cluster:
+- plaintext Raft is not supported for the StatefulSet lifecycle;
+- the drain budget (grace - 10s of cleanup) must leave at least 5s;
+- an explicit desired-peer reap threshold must not outrun 2x the grace period
+  (upstream rejects it too);
+- the admission guard fails closed when its API is unavailable. */}}
+{{- define "dagger-kubernetes.validateRaft" -}}
+{{- $raft := .Values.supervisor.config.raft -}}
+{{- if not $raft.tls.enabled -}}
+{{- fail "supervisor.config.raft.tls.enabled must be true: plaintext StatefulSet lifecycle is not supported" -}}
+{{- end -}}
+{{- $grace := int $raft.terminationGracePeriodSeconds -}}
+{{- if lt $grace 15 -}}
+{{- fail (printf "supervisor.config.raft.terminationGracePeriodSeconds must be >= 15: %ds left %ds for the Raft drain (10s cleanup); at least 5s is required" $grace (sub $grace 10)) -}}
+{{- end -}}
+{{- $preStop := int (.Values.supervisor.preStopDelaySeconds | default 0) -}}
+{{- if lt $preStop 0 -}}
+{{- fail (printf "supervisor.preStopDelaySeconds must be >= 0, got %d" $preStop) -}}
+{{- end -}}
+{{- $minReapF := float64 (mul $grace 2) -}}
+{{- $reapSec := float64 (include "dagger-kubernetes.durationSeconds" $raft.autopilot.desiredPeerReapAfter) -}}
+{{- if and (gt $reapSec 0.0) (lt $reapSec $minReapF) -}}
+{{- fail (printf "supervisor.config.raft.autopilot.desiredPeerReapAfter (%vs) must be at least 2x supervisor.config.raft.terminationGracePeriodSeconds (%ds)" $reapSec $grace) -}}
+{{- end -}}
+{{- if $raft.secretCreateGuard.enabled -}}
+{{- if not (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy") -}}
+{{- fail "supervisor.config.raft.secretCreateGuard requires the admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy API; install it on a supported cluster with deploy-time permission to create cluster-scoped admission resources, or explicitly disable the guard for a non-production deployment" -}}
+{{- end -}}
+{{- end -}}
+{{- $multiplier := float64 $raft.performanceMultiplier -}}
+{{- if or (le $multiplier 0.0) (gt $multiplier 10.0) -}}
+{{- fail (printf "supervisor.config.raft.performanceMultiplier must be > 0 and <= 10, got %v" $raft.performanceMultiplier) -}}
+{{- end -}}
+{{- $replicas := int .Values.supervisor.replicaCount -}}
+{{- if and (not ($raft.allowUnsafeVoterCount | default false)) (or (lt $replicas 3) (eq (mod $replicas 2) 0)) -}}
+{{- fail (printf "supervisor.replicaCount must be an odd number >= 3 for a quorum-safe Raft cluster (got %d); set supervisor.config.raft.allowUnsafeVoterCount=true only as an explicit non-production exception" $replicas) -}}
+{{- end -}}
+{{- $when := .Values.supervisor.topologySpread.whenUnsatisfiable | default "ScheduleAnyway" -}}
+{{- if not (or (eq $when "ScheduleAnyway") (eq $when "DoNotSchedule")) -}}
+{{- fail (printf "supervisor.topologySpread.whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule, got %q" $when) -}}
+{{- end -}}
+{{- if lt (int (.Values.supervisor.topologySpread.maxSkew | default 1)) 1 -}}
+{{- fail (printf "supervisor.topologySpread.maxSkew must be >= 1, got %v" .Values.supervisor.topologySpread.maxSkew) -}}
+{{- end -}}
+{{- end -}}

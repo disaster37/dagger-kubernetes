@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -118,7 +119,7 @@ func (lb *leaderBackend) reset() {
 // middleware and a catch-all local handler that echoes the request.
 func newLeaderForwardEngine(s *Server) *route.Engine {
 	e := route.NewEngine(config.NewOptions(nil))
-	e.Use(s.leaderForward())
+	e.Use(s.leaderForward(true))
 	e.Any("/*path", func(_ context.Context, c *app.RequestContext) {
 		c.String(consts.StatusOK, "local:%s:%s", string(c.Method()), string(c.Path()))
 	})
@@ -603,7 +604,7 @@ func TestLeaderForwardStreamsSSE(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	h := server.Default(server.WithListener(ln))
-	h.Use(s.leaderForward())
+	h.Use(s.leaderForward(true))
 	h.GET("/api/v1/traces/:traceID/live", func(_ context.Context, c *app.RequestContext) {
 		c.String(consts.StatusOK, "local-live")
 	})
@@ -667,6 +668,106 @@ func TestLeaderForwardStreamsSSE(t *testing.T) {
 		t.Fatalf("read rest of stream: %v", err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out reading the second SSE event")
+	}
+}
+
+// TestLeaderForwardRetryPolicyPreservesStreamedBody proves the per-attempt
+// timeout of the forward retry policy bounds only the time to the leader's
+// response headers: a forwarded body that keeps streaming past the timeout
+// must arrive complete, on the first attempt. A deadline (or an eager cancel)
+// on the attempt context would abort every forwarded response body, because
+// httpext.Forward ties the body to that context for its whole lifetime.
+func TestLeaderForwardRetryPolicyPreservesStreamedBody(t *testing.T) {
+	ca, err := repository.NewMintingCA(time.Hour)
+	if err != nil {
+		t.Fatalf("NewMintingCA: %v", err)
+	}
+	certPEM, keyPEM, err := ca.IssuePeerCertificate(
+		"supervisor-internal", "dagger-kubernetes",
+		[]string{"localhost"},
+		[]net.IP{net.ParseIP("127.0.0.1")},
+		time.Hour,
+	)
+	if err != nil {
+		t.Fatalf("IssuePeerCertificate: %v", err)
+	}
+	leaf, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+	var hits atomic.Int64
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("event: one\ndata: {\"n\":1}\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		// The second chunk arrives well after the per-attempt timeout below.
+		time.Sleep(600 * time.Millisecond)
+		_, _ = w.Write([]byte("event: two\ndata: {\"n\":2}\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	backend.TLS = &tls.Config{Certificates: []tls.Certificate{leaf}}
+	backend.StartTLS()
+	t.Cleanup(backend.Close)
+	backendHostPort := strings.TrimPrefix(backend.URL, "https://")
+	_, backendPort, err := net.SplitHostPort(backendHostPort)
+	if err != nil {
+		t.Fatalf("split backend: %v", err)
+	}
+
+	env := newTestEnv(t)
+	s := env.server
+	s.leaderInfo = &fakeLeaderInfo{leader: false, addr: backendHostPort}
+	s.mintingCA = ca
+	s.internalControlPort, err = strconv.Atoi(backendPort)
+	if err != nil {
+		t.Fatalf("parse backend port: %v", err)
+	}
+	s.cfg.ForwardRetry = domain.ForwardRetryConfig{
+		Enabled:           true,
+		MaxAttempts:       3,
+		PerAttemptTimeout: 300 * time.Millisecond,
+		TotalBudget:       10 * time.Second,
+		RetryAfterSeconds: 1,
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	h := server.Default(server.WithListener(ln))
+	h.Use(s.leaderForward(true))
+	h.GET("/api/v1/traces/:traceID/live", func(_ context.Context, c *app.RequestContext) {
+		c.String(consts.StatusOK, "local-live")
+	})
+	go h.Spin()
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = h.Shutdown(shutdownCtx)
+	})
+	time.Sleep(200 * time.Millisecond)
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/api/v1/traces/abc/live")
+	if err != nil {
+		t.Fatalf("GET live stream: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read forwarded stream: %v", err)
+	}
+	if !strings.Contains(string(body), "event: two") {
+		t.Fatalf("stream = %q, want both SSE events (the body must outlive the per-attempt timeout)", body)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("backend hits = %d, want 1 (a successful forward must not be retried)", got)
 	}
 }
 
@@ -1061,6 +1162,13 @@ type fakeForwarder struct {
 	lastHeader http.Header
 }
 
+// reset clears the recorded attempts so one fake can drive several subtests.
+func (f *fakeForwarder) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attempts, f.bodies, f.lastHeader = 0, nil, nil
+}
+
 func (f *fakeForwarder) forward(_ context.Context, req *httpext.ForwardRequest) (*httpext.ForwardResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1085,11 +1193,6 @@ func (f *fakeForwarder) forward(_ context.Context, req *httpext.ForwardRequest) 
 	}, nil
 }
 
-// TestForwardWithRetryPolicy pins the ADR-072 idempotency contract of the
-// retry loop: ErrNoLeader is retried for any method (the request provably
-// never left the pod), transport errors are retried only for replay-safe
-// methods with a replayable body, streamed/oversized bodies are
-// single-attempt, and a received response is never retried.
 func TestForwardWithRetryPolicy(t *testing.T) {
 	transportErr := errors.New("dial tcp 10.0.0.1:8082: connect: connection refused")
 	defaultPolicy := domain.ForwardRetryConfig{
@@ -1229,5 +1332,40 @@ func TestForwardWithRetryPolicy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestLeaderForwardRetryAfter asserts the follower answers 503 with a
+// Retry-After hint (never a silent 502) once the forward retries are
+// exhausted, and that the marker header cannot pin a public request locally.
+func TestLeaderForwardRetryAfter(t *testing.T) {
+	env := newTestEnv(t)
+	s := env.server
+	s.leaderInfo = &fakeLeaderInfo{leader: false, addr: "127.0.0.1:8082"}
+	s.internalControlPort = 8082
+	s.cfg.ForwardRetry = domain.ForwardRetryConfig{
+		Enabled:           true,
+		MaxAttempts:       2,
+		PerAttemptTimeout: time.Second,
+		TotalBudget:       2 * time.Second,
+		RetryAfterSeconds: 3,
+	}
+	fake := &fakeForwarder{errs: []error{httpext.ErrNoLeader, httpext.ErrNoLeader}}
+	s.forwardFn = fake.forward
+
+	h := server.Default(server.WithHostPorts("127.0.0.1:0"))
+	s.registerRoutes(h, false)
+	// The public boundary strips the marker: a client cannot pin itself.
+	w := ut.PerformRequest(h.Engine, "POST", "/api/v1/users",
+		&ut.Body{Body: strings.NewReader("payload"), Len: len("payload")},
+		ut.Header{Key: leaderForwardedHeader, Value: "1"})
+	if w.Result().StatusCode() != consts.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", w.Result().StatusCode())
+	}
+	if got := string(w.Result().Header.Peek("Retry-After")); got != "3" {
+		t.Fatalf("Retry-After = %q, want %q", got, "3")
+	}
+	if fake.attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", fake.attempts)
 	}
 }

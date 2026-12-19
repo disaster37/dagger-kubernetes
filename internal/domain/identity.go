@@ -58,6 +58,14 @@ var (
 	ErrNotLeader           = errors.New("not the raft leader")
 	ErrConflict            = errors.New("resource already exists")
 	ErrRaftTimeout         = errors.New("raft apply timeout")
+	// Membership-operation sentinels mirrored from go-raft so services and
+	// handlers can classify removal/reaping failures without importing the
+	// library. They describe fail-closed refusals, never partial success.
+	ErrCommittedConfigurationUnavailable = errors.New("raft committed configuration unavailable")
+	ErrNotDesiredLeader                  = errors.New("raft leader is not in the desired peer set")
+	ErrSelfRemovalForbidden              = errors.New("raft must not remove itself")
+	ErrDesiredServerRemoval              = errors.New("raft refuses to remove a desired server")
+	ErrRemovalTargetNotCaughtUp          = errors.New("raft removal target did not catch up to its committed removal")
 	// ErrSessionRevoked indicates IdP revalidation determined the principal is no
 	// longer authorized (removed from allowed groups, or deleted from the IdP).
 	// Handlers map it to 401 with a distinct message so the SPA can force re-login.

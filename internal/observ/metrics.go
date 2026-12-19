@@ -49,12 +49,22 @@ type Metrics struct {
 	RaftReadiness                      prometheus.Gauge
 	RaftDesiredCurrentMismatch         prometheus.Gauge
 	RaftDrainTimeoutsTotal             prometheus.Counter
+	RaftLeadershipTransferFailures     prometheus.Counter
 	RaftKeyringInstallFailuresTotal    prometheus.Counter
 	RaftSecretPublicationFailuresTotal prometheus.Counter
 	RaftBootstrapAttemptsTotal         prometheus.Counter
 	RaftCleanRejoinsTotal              prometheus.Counter
 	RaftClusterIDChangesTotal          prometheus.Counter
 	RaftRotationGateBlockers           prometheus.Gauge
+
+	// Committed-membership and desired-aware reaping (go-raft v1.1.2).
+	RaftCommittedConfigurationAvailable  prometheus.Gauge
+	RaftCommittedConfigurationScanErrors prometheus.Counter
+	RaftDesiredReaperThresholdSeconds    prometheus.Gauge
+	RaftDesiredReaperSkipped             *prometheus.CounterVec
+	RaftDesiredReaperRemovals            prometheus.Counter
+	RaftRemovalCatchupSent               prometheus.Counter
+	RaftRemovalTargetNotCaughtUp         prometheus.Counter
 }
 
 // DeleteOrgSeries removes every Prometheus series labelled with org (and the
@@ -237,6 +247,10 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "dagger_kubernetes_raft_drain_timeouts_total",
 			Help: "Total graceful drain operations that timed out or failed",
 		}),
+		RaftLeadershipTransferFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_leadership_transfer_failures_total",
+			Help: "Total shutdowns where leadership was still local at the drain deadline",
+		}),
 		RaftKeyringInstallFailuresTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "dagger_kubernetes_raft_keyring_install_failures_total",
 			Help: "Total Raft keyring installation failures observed by this node",
@@ -260,6 +274,34 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		RaftRotationGateBlockers: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "dagger_kubernetes_raft_rotation_gate_blockers",
 			Help: "Number of servers currently blocking a keyring rotation gate",
+		}),
+		RaftCommittedConfigurationAvailable: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "dagger_kubernetes_raft_committed_configuration_available",
+			Help: "1 when the committed Raft membership can be proven from retained logs, 0 when there is no evidence",
+		}),
+		RaftCommittedConfigurationScanErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_committed_configuration_scan_errors_total",
+			Help: "Total failed attempts to derive the committed Raft membership from retained logs",
+		}),
+		RaftDesiredReaperThresholdSeconds: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "dagger_kubernetes_raft_desired_reaper_threshold_seconds",
+			Help: "No-contact age required before a non-desired Raft server may be reaped",
+		}),
+		RaftDesiredReaperSkipped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_desired_reaper_skipped_total",
+			Help: "Total desired-aware reaping passes that declined to act, by reason",
+		}, []string{"reason"}),
+		RaftDesiredReaperRemovals: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_desired_reaper_removals_total",
+			Help: "Total committed servers reaped because they are absent from the desired peer set",
+		}),
+		RaftRemovalCatchupSent: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_removal_catchup_sent_total",
+			Help: "Total final commit notifications sent to a removal target before its removal",
+		}),
+		RaftRemovalTargetNotCaughtUp: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_raft_removal_target_not_caught_up_total",
+			Help: "Total removals whose live target could not be caught up to its committed removal",
 		}),
 	}
 
@@ -296,12 +338,20 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.RaftReadiness,
 			m.RaftDesiredCurrentMismatch,
 			m.RaftDrainTimeoutsTotal,
+			m.RaftLeadershipTransferFailures,
 			m.RaftKeyringInstallFailuresTotal,
 			m.RaftSecretPublicationFailuresTotal,
 			m.RaftBootstrapAttemptsTotal,
 			m.RaftCleanRejoinsTotal,
 			m.RaftClusterIDChangesTotal,
 			m.RaftRotationGateBlockers,
+			m.RaftCommittedConfigurationAvailable,
+			m.RaftCommittedConfigurationScanErrors,
+			m.RaftDesiredReaperThresholdSeconds,
+			m.RaftDesiredReaperSkipped,
+			m.RaftDesiredReaperRemovals,
+			m.RaftRemovalCatchupSent,
+			m.RaftRemovalTargetNotCaughtUp,
 		)
 	}
 

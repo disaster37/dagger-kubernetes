@@ -86,7 +86,7 @@ raft:
     ca_validity: "262800h"     # CA certificate validity (30 years)
 
   # Performance tuning
-  performance_multiplier: 5.0    # scales election/heartbeat/lease timeouts (default 5.0)
+  performance_multiplier: 2.0    # scales election/heartbeat/lease timeouts (default 2.0; must be > 0 and <= 10)
   raft_log_cache_size: 512       # in-memory log cache size
   no_snapshot_restore_on_start: false  # restore from latest snapshot on start (required for correct recovery after log compaction)
   termination_grace_period: "60s"     # pod termination grace period

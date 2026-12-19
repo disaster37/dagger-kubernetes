@@ -55,6 +55,10 @@ type helmVariant struct {
 	forbid []string
 }
 
+// raftAdmissionAPIVersion is the admission API the Raft bootstrap-Secret guard
+// requires. `helm template` runs offline, so it must be declared explicitly.
+const raftAdmissionAPIVersion = "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy"
+
 // helmTemplateMatrix lists the --set combinations from the original CI.
 // The TLS variants exercise the three data-plane server-certificate cases
 // (embedded default, cert-manager via dataCert, custom secret via
@@ -373,6 +377,7 @@ func (m *DaggerKubernetes) Test(ctx context.Context) (*dagger.File, error) {
 		WithExec([]string{
 			"go", "test",
 			"-race",
+			"-timeout", "15m",
 			"-coverprofile=coverage.out",
 			"-covermode=atomic",
 			"./...",
@@ -468,7 +473,12 @@ func (m *DaggerKubernetes) Helm(ctx context.Context) error {
 		WithExec([]string{"helm", "dependency", "update", chartDir})
 
 	for i, variant := range helmTemplateMatrix {
-		cmd := append([]string{"helm", "template", "dagger-kubernetes", chartDir, "--debug"}, variant.sets...)
+		// The Raft bootstrap-Secret admission guard is on by default and fails
+		// closed without its API, so every offline template run declares it.
+		cmd := append([]string{
+			"helm", "template", "dagger-kubernetes", chartDir, "--debug",
+			"--api-versions", raftAdmissionAPIVersion,
+		}, variant.sets...)
 		ctr := base.WithExec(cmd)
 		if _, err := ctr.Sync(ctx); err != nil {
 			return fmt.Errorf("helm template variant %d: %w", i, err)

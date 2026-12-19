@@ -1,4 +1,7 @@
 {{- if .Values.podDisruptionBudget.enabled }}
+{{- include "dagger-kubernetes.validateRaft" . }}
+{{- $replicas := int .Values.supervisor.replicaCount }}
+{{- $quorum := add (div $replicas 2) 1 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -8,9 +11,29 @@ metadata:
     {{- include "dagger-kubernetes.supervisorLabels" . | nindent 4 }}
 spec:
   {{- if .Values.podDisruptionBudget.minAvailable }}
+  {{- $minAvailable := toString .Values.podDisruptionBudget.minAvailable }}
+  {{- if not (regexMatch "^[0-9]+$" $minAvailable) }}
+  {{- fail (printf "podDisruptionBudget.minAvailable must be an integer (got %q): percentage values cannot be validated against the Raft quorum, so they are rejected — set an explicit integer >= the quorum (%d) or leave it empty to render the computed quorum" $minAvailable $quorum) }}
+  {{- end }}
+  {{- if lt (int $minAvailable) $quorum }}
+  {{- fail (printf "podDisruptionBudget.minAvailable %s permits quorum loss with supervisor.replicaCount %d: at least %d pod(s) must stay available to keep the Raft majority" $minAvailable $replicas $quorum) }}
+  {{- end }}
   minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- else if .Values.podDisruptionBudget.maxUnavailable }}
+  {{- $maxUnavailableStr := toString .Values.podDisruptionBudget.maxUnavailable }}
+  {{- if not (regexMatch "^[0-9]+$" $maxUnavailableStr) }}
+  {{- fail (printf "podDisruptionBudget.maxUnavailable must be an integer (got %q): percentage values cannot be validated against the Raft quorum, so they are rejected — set an explicit integer that keeps replicas - maxUnavailable >= the quorum (%d) or leave it empty to render the computed quorum" $maxUnavailableStr $quorum) }}
+  {{- end }}
+  {{- $maxUnavailable := int $maxUnavailableStr }}
+  {{- if lt (sub $replicas $maxUnavailable) $quorum }}
+  {{- fail (printf "podDisruptionBudget.maxUnavailable %d permits quorum loss with supervisor.replicaCount %d: at most %d pod(s) may be voluntarily disrupted while keeping the Raft majority (%d of %d)" $maxUnavailable $replicas (sub $replicas $quorum) $quorum $replicas) }}
+  {{- end }}
+  maxUnavailable: {{ $maxUnavailable }}
   {{- else }}
-  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable | default 1 }}
+  # Default: the Raft quorum. A voluntary eviction can never take the cluster
+  # below a majority, so a node drain waits for the remaining voters instead of
+  # gambling on an election.
+  minAvailable: {{ $quorum }}
   {{- end }}
   selector:
     matchLabels:

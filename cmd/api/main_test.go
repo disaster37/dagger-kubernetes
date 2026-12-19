@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/aes"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -683,15 +684,49 @@ func TestValidateRaftConfig(t *testing.T) {
 			name: "single node plaintext ok",
 		},
 		{
-			name: "multi-node with peers ok",
+			// The StatefulSet lifecycle never runs plaintext (session 2026-12-14):
+			// multi-node configurations must enable transport TLS.
+			name: "multi-node plaintext rejected",
 			mut: func(c *domain.Config) {
 				c.Raft.Replicas = 3
 				c.Raft.Peers = []domain.RaftPeer{{ID: "a", Address: "a:8081"}}
 			},
+			wantErr: true,
 		},
 		{
-			name:    "multi-node requires statefulset or peers",
-			mut:     func(c *domain.Config) { c.Raft.Replicas = 3 },
+			name: "statefulset plaintext rejected",
+			mut: func(c *domain.Config) {
+				c.Raft.Replicas = 1
+				c.Raft.StatefulSetName = "sts"
+			},
+			wantErr: true,
+		},
+		{
+			// replicas stays 1, so only the peer list makes this multi-node:
+			// the static-peers path must not bypass the TLS-mandatory rule.
+			name: "multi-node plaintext via static peers rejected",
+			mut: func(c *domain.Config) {
+				c.Raft.Replicas = 1
+				c.Raft.Peers = []domain.RaftPeer{{ID: "a", Address: "a:8081"}, {ID: "b", Address: "b:8081"}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "multi-node with peers and TLS ok",
+			mut: func(c *domain.Config) {
+				c.Raft.Replicas = 3
+				c.Raft.TLS.Enabled = true
+				c.Raft.TLS.CASecret = "raft-ca"
+				c.Raft.Peers = []domain.RaftPeer{{ID: "a", Address: "a:8081"}}
+			},
+		},
+		{
+			name: "multi-node requires statefulset or peers",
+			mut: func(c *domain.Config) {
+				c.Raft.Replicas = 3
+				c.Raft.TLS.Enabled = true
+				c.Raft.TLS.CASecret = "raft-ca"
+			},
 			wantErr: true,
 		},
 		{
@@ -703,6 +738,9 @@ func TestValidateRaftConfig(t *testing.T) {
 				c.Raft.StatefulSetName = "sts"
 				c.Raft.HeadlessService = "headless"
 				c.Raft.Namespace = "ns"
+				// TLS is mandatory; the CA Secret is shared without a clientset.
+				c.Raft.TLS.Enabled = true
+				c.Raft.TLS.CASecret = "raft-ca"
 			},
 			clientset: nil,
 		},
@@ -738,6 +776,8 @@ func TestValidateRaftConfig(t *testing.T) {
 			name: "loopback advertise multi-node rejected",
 			mut: func(c *domain.Config) {
 				c.Raft.Replicas = 3
+				c.Raft.TLS.Enabled = true
+				c.Raft.TLS.CASecret = "raft-ca"
 				c.Raft.AdvertiseAddr = "127.0.0.1:8081"
 				c.Raft.Peers = []domain.RaftPeer{{ID: "a", Address: "a:8081"}}
 			},
@@ -747,8 +787,58 @@ func TestValidateRaftConfig(t *testing.T) {
 			name: "routable advertise multi-node ok",
 			mut: func(c *domain.Config) {
 				c.Raft.Replicas = 3
+				c.Raft.TLS.Enabled = true
+				c.Raft.TLS.CASecret = "raft-ca"
 				c.Raft.AdvertiseAddr = "node-0.headless.ns.svc.cluster.local:8081"
 				c.Raft.Peers = []domain.RaftPeer{{ID: "a", Address: "a:8081"}}
+			},
+		},
+		{
+			name: "statefulset two voters rejected",
+			mut: func(c *domain.Config) {
+				c.Raft.Replicas = 2
+				c.Raft.StatefulSetName = "sts"
+				c.Raft.TLS.Enabled = true
+				c.Raft.TLS.CASecret = "raft-ca"
+			},
+			wantErr: true,
+		},
+		{
+			name: "statefulset four voters rejected",
+			mut: func(c *domain.Config) {
+				c.Raft.Replicas = 4
+				c.Raft.StatefulSetName = "sts"
+				c.Raft.TLS.Enabled = true
+				c.Raft.TLS.CASecret = "raft-ca"
+			},
+			wantErr: true,
+		},
+		{
+			name: "statefulset two voters allowed with the unsafe opt-in",
+			mut: func(c *domain.Config) {
+				c.Raft.Replicas = 2
+				c.Raft.StatefulSetName = "sts"
+				c.Raft.AllowUnsafeReplicas = true
+				c.Raft.TLS.Enabled = true
+				c.Raft.TLS.CASecret = "raft-ca"
+			},
+		},
+		{
+			name: "static peers bypass the statefulset quorum guard",
+			mut: func(c *domain.Config) {
+				c.Raft.Replicas = 2
+				c.Raft.TLS.Enabled = true
+				c.Raft.TLS.CASecret = "raft-ca"
+				c.Raft.Peers = []domain.RaftPeer{{ID: "a", Address: "a:8081"}, {ID: "b", Address: "b:8081"}}
+			},
+		},
+		{
+			name: "statefulset three voters ok",
+			mut: func(c *domain.Config) {
+				c.Raft.Replicas = 3
+				c.Raft.StatefulSetName = "sts"
+				c.Raft.TLS.Enabled = true
+				c.Raft.TLS.CASecret = "raft-ca"
 			},
 		},
 	}
@@ -1375,13 +1465,14 @@ func TestDrainTimeoutForGrace(t *testing.T) {
 		grace time.Duration
 		want  time.Duration
 	}{
-		{"default grace", 60 * time.Second, 55 * time.Second},
-		{"explicit grace", 45 * time.Second, 40 * time.Second},
-		{"unset grace falls back to 60s", 0, 55 * time.Second},
-		{"negative grace falls back to 60s", -1 * time.Second, 55 * time.Second},
-		{"grace below 5s splits in half", 3 * time.Second, 1500 * time.Millisecond},
-		{"grace exactly 10s reserves 5s", 10 * time.Second, 5 * time.Second},
-		{"grace exactly 5s splits in half", 5 * time.Second, 2500 * time.Millisecond},
+		{"default grace", 60 * time.Second, 50 * time.Second},
+		{"chart minimum grace", 15 * time.Second, 5 * time.Second},
+		{"large grace", 120 * time.Second, 110 * time.Second},
+		{"unset grace falls back to 60s", 0, 50 * time.Second},
+		{"negative grace falls back to 60s", -1 * time.Second, 50 * time.Second},
+		{"grace exactly 10s falls back to half", 10 * time.Second, 5 * time.Second},
+		{"grace below 10s splits in half", 6 * time.Second, 3 * time.Second},
+		{"tiny grace uses the 5s floor", 2 * time.Second, 1 * time.Second},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1389,12 +1480,149 @@ func TestDrainTimeoutForGrace(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("drainTimeoutForGrace(%v) = %v, want %v", tc.grace, got, tc.want)
 			}
-			if tc.grace > 5*time.Second && got >= tc.grace {
+			if tc.grace > 10*time.Second && got >= tc.grace {
 				t.Fatalf("drain timeout %v must stay below grace %v", got, tc.grace)
 			}
 			if got <= 0 {
 				t.Fatalf("drain timeout must be positive, got %v", got)
 			}
 		})
+	}
+}
+
+// stubLeadershipTransferrer stands in for a Raft node that only hands off
+// leadership after stepDownAfter attempts; a non-positive stepDownAfter means
+// it never steps down.
+type stubLeadershipTransferrer struct {
+	leader        bool
+	attempts      int
+	stepDownAfter int
+	err           error
+}
+
+func (s *stubLeadershipTransferrer) IsLeader() bool { return s.leader }
+
+func (s *stubLeadershipTransferrer) TransferLeadership(_ context.Context, _ time.Duration) error {
+	s.attempts++
+	if s.stepDownAfter > 0 && s.attempts >= s.stepDownAfter {
+		s.leader = false
+	}
+	return s.err
+}
+
+func TestRetryLeadershipTransfer(t *testing.T) {
+	tests := []struct {
+		name          string
+		deadline      time.Duration
+		stepDownAfter int
+		err           error
+		wantErr       bool
+		wantAttempts  int
+	}{
+		{name: "succeeds on the second attempt", deadline: 5 * time.Second, stepDownAfter: 2, wantAttempts: 2},
+		{name: "deadline already passed", deadline: -time.Second, stepDownAfter: 1, wantErr: true, wantAttempts: 0},
+		{name: "never steps down exhausts the budget", deadline: 20 * time.Millisecond, stepDownAfter: 0, wantErr: true, wantAttempts: -1},
+		{name: "not leader error keeps retrying", deadline: 40 * time.Millisecond, stepDownAfter: 0, err: domain.ErrNotLeader, wantErr: true, wantAttempts: -1},
+		{name: "already stepped down during drain", deadline: 5 * time.Second, stepDownAfter: 1, wantAttempts: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &stubLeadershipTransferrer{leader: true, stepDownAfter: tc.stepDownAfter, err: tc.err}
+			logger := logrus.New()
+			logger.SetOutput(io.Discard)
+
+			err := retryLeadershipTransfer(time.Now().Add(tc.deadline), time.Millisecond, store, logger)
+
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected an error, got nil")
+				}
+				if !errors.Is(err, domain.ErrRaftTimeout) {
+					t.Fatalf("error must wrap domain.ErrRaftTimeout, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if store.IsLeader() && !tc.wantErr {
+				t.Fatal("leadership must have moved on success")
+			}
+			if tc.wantAttempts >= 0 && store.attempts != tc.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", store.attempts, tc.wantAttempts)
+			}
+			if tc.wantAttempts < 0 && store.attempts < 1 {
+				t.Fatalf("attempts = %d, want at least 1", store.attempts)
+			}
+		})
+	}
+}
+
+func TestShutdownBudgetForGrace(t *testing.T) {
+	tests := []struct {
+		name    string
+		grace   time.Duration
+		elapsed time.Duration
+		want    time.Duration
+	}{
+		{name: "full grace is capped at 30s", grace: 60 * time.Second, elapsed: 0, want: 30 * time.Second},
+		{name: "drain reserve contract leaves 10s", grace: 60 * time.Second, elapsed: 50 * time.Second, want: 10 * time.Second},
+		{name: "nearly spent budget floors at 5s", grace: 60 * time.Second, elapsed: 55 * time.Second, want: 5 * time.Second},
+		{name: "overrun budget floors at 5s", grace: 60 * time.Second, elapsed: 61 * time.Second, want: 5 * time.Second},
+		{name: "short grace stays below the cap", grace: 15 * time.Second, elapsed: 0, want: 15 * time.Second},
+		{name: "unset grace defaults to 60s", grace: 0, elapsed: 0, want: 30 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shutdownBudgetForGrace(tc.grace, tc.elapsed); got != tc.want {
+				t.Fatalf("shutdownBudgetForGrace(%v, %v) = %v, want %v", tc.grace, tc.elapsed, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStartProgressWatchdog(t *testing.T) {
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+
+	tests := []struct {
+		name      string
+		probeErr  error
+		wantFresh bool
+	}{
+		{name: "succeeding probe refreshes the timestamp", wantFresh: true},
+		{name: "failing probe leaves the timestamp stale", probeErr: errors.New("raft mutex wedged")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			watchdog := startProgressWatchdog(ctx, time.Millisecond, func(context.Context) error {
+				return tc.probeErr
+			}, logger)
+			// The watchdog seeds at start, so a stale value needs the seed to age.
+			seed := watchdog.OK()
+			if seed.IsZero() {
+				t.Fatal("watchdog must seed a successful probe at start")
+			}
+			time.Sleep(20 * time.Millisecond)
+			if tc.wantFresh {
+				if !watchdog.OK().After(seed) {
+					t.Fatal("a succeeding probe must advance the timestamp")
+				}
+			} else if !watchdog.OK().Equal(seed) {
+				t.Fatalf("a failing probe must not advance the timestamp: got %v, want %v", watchdog.OK(), seed)
+			}
+		})
+	}
+}
+
+func TestStartProgressWatchdogDisabled(t *testing.T) {
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	watchdog := startProgressWatchdog(context.Background(), 0, func(context.Context) error {
+		t.Fatal("a disabled watchdog must not probe")
+		return nil
+	}, logger)
+	if watchdog.OK().IsZero() {
+		t.Fatal("a disabled watchdog still seeds the timestamp")
 	}
 }

@@ -278,6 +278,12 @@ type ServerConfig struct {
 	// Ready on the leader (fleet.engine_wait_ready_timeout). Zero applies the
 	// default (10m).
 	EngineWaitReadyTimeout time.Duration
+	// ProgressOK reports the last successful process-progress probe (the
+	// /livez watchdog). nil disables the watchdog.
+	ProgressOK func() time.Time
+	// LivezWatchdogThreshold is how stale ProgressOK may be before /livez
+	// answers 503. 0 disables the staleness check.
+	LivezWatchdogThreshold time.Duration
 }
 
 // Server is the control-plane HTTP server + mTLS data-plane listener.
@@ -726,7 +732,7 @@ func (s *Server) configure() (*server.Hertz, error) {
 	}
 	h := server.Default(opts...)
 
-	s.registerRoutes(h)
+	s.registerRoutes(h, false)
 
 	return h, nil
 }
@@ -811,12 +817,21 @@ func (s *Server) controlTLSConfig() (*tls.Config, error) {
 // is shared by the public control listener and the internal-only control
 // listener (ADR-041), so both serve the identical stack (request log,
 // security headers, CORS, leaderForward, per-handler auth) with no drift.
-func (s *Server) registerRoutes(h *server.Hertz) {
+func (s *Server) registerRoutes(h *server.Hertz, internal bool) {
 	h.Use(s.requestLog())
 	h.Use(s.securityHeaders())
 	h.Use(s.corsMiddleware())
 	h.Use(s.secguardMiddleware())
-	h.Use(s.leaderForward())
+	if !internal {
+		// Public boundary: a client must never be able to impersonate the
+		// follower->leader hop (loop-prevention marker, original Host, client
+		// IP attribution). Only the internal mTLS listener may set them.
+		h.Use(func(ctx context.Context, c *app.RequestContext) {
+			stripForwardMarkers(c)
+			c.Next(ctx)
+		})
+	}
+	h.Use(s.leaderForward(internal))
 
 	// Data-plane + telemetry endpoints.
 	h.POST("/v1/engines", s.handleEngines)
@@ -985,6 +1000,7 @@ func (s *Server) registerRoutes(h *server.Hertz) {
 	h.GET("/api/v1/metrics", s.handleMetricsProxy)
 	h.Any("/api/v1/metrics/*s", s.handleMetricsProxy)
 
+	h.GET("/livez", s.handleLivez)
 	h.GET("/healthz", s.handleHealthz)
 	h.GET("/readyz", s.handleReadyz)
 	h.GET("/startup", s.handleStartup)

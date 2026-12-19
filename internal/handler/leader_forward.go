@@ -165,11 +165,25 @@ func (s *Server) shouldRelayRemoteCacheWS(c *app.RequestContext, marker string) 
 // serveLocally reports whether the request must be served by this pod rather
 // than forwarded: no leader info, this pod is the leader, the route is not
 // leader-pinned, or the request already carries the loop-prevention marker.
-func (s *Server) serveLocally(c *app.RequestContext, marker string) bool {
+// The marker is honored only on the internal listener (trustMarker): a public
+// client must never be able to pin a leader-pinned request to a follower by
+// sending the header itself (the public boundary strips it first, and this flag
+// is the second line of defense).
+func (s *Server) serveLocally(c *app.RequestContext, marker string, trustMarker bool) bool {
 	return s.leaderInfo == nil ||
 		s.leaderInfo.IsLeader() ||
 		!leaderPinnedRoute(string(c.Method()), string(c.Path())) ||
-		marker != ""
+		(trustMarker && marker != "")
+}
+
+// stripForwardMarkers removes the forward markers a request must never carry
+// when it enters from the public listener: a client could otherwise present
+// itself as an already-forwarded request (served stale by a follower) or forge
+// the original client IP/Host attribution that the internal hop sets.
+func stripForwardMarkers(c *app.RequestContext) {
+	c.Request.Header.Del(leaderForwardedHeader)
+	c.Request.Header.Del(forwardedHostHeader)
+	c.Request.Header.Del(forwardedClientIPHeader)
 }
 
 // leaderForward is the global middleware that forwards leader-pinned requests
@@ -178,7 +192,10 @@ func (s *Server) serveLocally(c *app.RequestContext, marker string) bool {
 // when the request already carries the loop-prevention header; otherwise it
 // streams the request to the leader's internal control plane and streams the
 // response back (preserving incremental SSE and 64 MiB OTLP bodies).
-func (s *Server) leaderForward() app.HandlerFunc {
+//
+// trustMarker is true only for the internal (pod-to-pod mTLS) listener, which
+// is the only hop allowed to send the loop-prevention marker.
+func (s *Server) leaderForward(trustMarker bool) app.HandlerFunc {
 	return func(ctx context.Context, c *app.RequestContext) {
 		marker := string(c.Request.Header.Peek(leaderForwardedHeader))
 		if s.shouldRelayRemoteCacheWS(c, marker) {
@@ -186,7 +203,7 @@ func (s *Server) leaderForward() app.HandlerFunc {
 			c.Abort()
 			return
 		}
-		if s.serveLocally(c, marker) {
+		if s.serveLocally(c, marker, trustMarker) {
 			c.Request.Header.Del(leaderForwardedHeader)
 			c.Next(ctx)
 			return

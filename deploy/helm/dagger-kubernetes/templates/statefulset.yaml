@@ -2,6 +2,7 @@
 {{- if and .Values.supervisor.autoscaling .Values.supervisor.autoscaling.enabled }}
 {{- fail "supervisor.autoscaling was removed: a quorum-based Raft cluster cannot follow HPA-driven scaling (quorum disturbance on scale-down, split-brain single-voter clusters on scale-out). Delete the supervisor.autoscaling keys from your values; the Raft voter count follows supervisor.replicaCount." }}
 {{- end }}
+{{- include "dagger-kubernetes.validateRaft" . }}
 {{- if hasKey .Values.supervisor.config.raft "replicas" }}
 {{- fail "supervisor.config.raft.replicas was removed: the Raft voter count is now derived from supervisor.replicaCount (each supervisor pod is one Raft voter). Delete the supervisor.config.raft.replicas key from your values." }}
 {{- end }}
@@ -51,7 +52,7 @@ spec:
           - name: ndots
             value: {{ .Values.supervisor.dns.ndots | quote }}
       {{- end }}
-      terminationGracePeriodSeconds: {{ .Values.supervisor.config.raft.terminationGracePeriodSeconds | default 60 }}
+      terminationGracePeriodSeconds: {{ add (int (.Values.supervisor.config.raft.terminationGracePeriodSeconds | default 60)) (int (.Values.supervisor.preStopDelaySeconds | default 0)) }}
       {{- with .Values.supervisor.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -152,6 +153,9 @@ spec:
                   - /bin/sh
                   - -c
                   - |
+                    {{- if gt (int (.Values.supervisor.preStopDelaySeconds | default 0)) 0 }}
+                    sleep {{ int .Values.supervisor.preStopDelaySeconds }}
+                    {{- end }}
                     kill -TERM 1
           volumeMounts:
             - name: config
@@ -203,8 +207,10 @@ spec:
             failureThreshold: 3
             timeoutSeconds: 5
           livenessProbe:
+            # /livez is never membership-gated: a pod that is draining, removed,
+            # or waiting for a keyring install must not be restarted mid-drain.
             httpGet:
-              path: /healthz
+              path: /livez
               port: control
               scheme: {{ .Values.supervisor.probes.scheme }}
             initialDelaySeconds: 30
@@ -255,6 +261,20 @@ spec:
       {{- with .Values.supervisor.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.supervisor.topologySpread.enabled }}
+      # Spread the Raft voters so a single node failure (or a node drain) cannot
+      # take a majority with it. ScheduleAnyway (the default) always schedules,
+      # which is required on a single-node cluster: the constraint is a
+      # preference there, not a hard requirement. No minDomains: it would make
+      # a 1-node cluster unschedulable.
+      topologySpreadConstraints:
+        - maxSkew: {{ .Values.supervisor.topologySpread.maxSkew | default 1 }}
+          topologyKey: {{ .Values.supervisor.topologySpread.topologyKey | default "kubernetes.io/hostname" | quote }}
+          whenUnsatisfiable: {{ .Values.supervisor.topologySpread.whenUnsatisfiable | default "ScheduleAnyway" | quote }}
+          labelSelector:
+            matchLabels:
+              {{- include "dagger-kubernetes.supervisorSelectorLabels" . | nindent 14 }}
       {{- end }}
       {{- with .Values.supervisor.tolerations }}
       tolerations:

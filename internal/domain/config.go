@@ -300,7 +300,7 @@ type RaftConfig struct {
 	TrailingLogs      uint64        `mapstructure:"trailing_logs"`
 	TLS               RaftTLSConfig `mapstructure:"tls"`
 
-	// PerformanceMultiplier scales election/heartbeat/lease timeouts. Default: 5.0.
+	// PerformanceMultiplier scales election/heartbeat/lease timeouts. Default: 2.0.
 	PerformanceMultiplier float64 `mapstructure:"performance_multiplier"`
 	// RaftLogCacheSize is the in-memory log cache size. Default: 512.
 	RaftLogCacheSize int `mapstructure:"raft_log_cache_size"`
@@ -323,6 +323,17 @@ type RaftConfig struct {
 	// each connection, reducing the window where stale cached connections
 	// point to old pod IPs (Cilium eBPF DNS proxy delays).
 	TransportMaxPool int `mapstructure:"transport_max_pool"`
+
+	// LivezWatchdogInterval is how often the process-only /livez progress
+	// watchdog probes the local Raft state. Default: 10s.
+	LivezWatchdogInterval time.Duration `mapstructure:"livez_watchdog_interval"`
+	// LivezWatchdogThreshold is how stale the last successful probe may be
+	// before /livez answers 503 (a wedged Raft goroutine, not a membership
+	// change). 0 disables the check. Default: 5m.
+	LivezWatchdogThreshold time.Duration `mapstructure:"livez_watchdog_threshold"`
+	// AllowUnsafeReplicas permits an even or sub-quorum voter count (2, 4, ...)
+	// for a StatefulSet-managed cluster. Explicit non-production opt-in only.
+	AllowUnsafeReplicas bool `mapstructure:"allow_unsafe_replicas"`
 
 	// Autopilot configuration.
 	Autopilot AutopilotConfig `mapstructure:"autopilot"`
@@ -379,9 +390,14 @@ type AutopilotConfig struct {
 	Enabled                        bool          `mapstructure:"enabled"`
 	CleanupDeadServers             bool          `mapstructure:"cleanup_dead_servers"`
 	DeadServerLastContactThreshold time.Duration `mapstructure:"dead_server_last_contact_threshold"`
-	MinQuorum                      int           `mapstructure:"min_quorum"`
-	StabilizationTime              time.Duration `mapstructure:"stabilization_time"`
-	HeartbeatInterval              time.Duration `mapstructure:"heartbeat_interval"`
+	// DesiredPeerReapAfter is the minimum no-contact age before autopilot may
+	// reap a committed server that is absent from the live desired peer set.
+	// 0 derives 2 * termination_grace_period upstream; a positive value below
+	// that floor is rejected (reaping must never outrun a graceful drain).
+	DesiredPeerReapAfter time.Duration `mapstructure:"desired_peer_reap_after"`
+	MinQuorum            int           `mapstructure:"min_quorum"`
+	StabilizationTime    time.Duration `mapstructure:"stabilization_time"`
+	HeartbeatInterval    time.Duration `mapstructure:"heartbeat_interval"`
 }
 
 // JoinDomainConfig holds join-related configuration.

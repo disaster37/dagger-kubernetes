@@ -70,7 +70,7 @@ func NewCluster(t *testing.T, name string) *Cluster {
 
 // Run executes a command with the cluster kubeconfig and returns stdout.
 func (c *Cluster) Run(ctx context.Context, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // the E2E harness intentionally runs cluster CLIs with test-supplied arguments
 	cmd.Env = append(os.Environ(), fmt.Sprintf("KUBECONFIG=%s", c.Kubeconfig))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -138,7 +138,7 @@ type chartMeta struct {
 // repositories, deduplicated by URL (several dependencies often share one
 // repository).
 func chartDependencyRepos(chartDir string) ([]chartRepository, error) {
-	raw, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
+	raw, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml")) //nolint:gosec // chartDir is the repository chart path supplied by the test harness
 	if err != nil {
 		return nil, fmt.Errorf("read Chart.yaml: %w", err)
 	}

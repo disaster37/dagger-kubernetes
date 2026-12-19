@@ -50,6 +50,16 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # The broad Secret rule above is required: the supervisor ServiceAccount
+  # creates per-org engine-token Secrets and per-run env Secrets in the release
+  # namespace (k8s_provider.go). This name-scoped rule documents the managed
+  # Raft bootstrap Secret (<fullname>-raft-ca) as the one Raft-owned Secret that
+  # the supervisor's keyring provider reads and rewrites (bootstrap claim,
+  # versioned keyring publication, generation fencing).
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ include "dagger-kubernetes.supervisorRaftCASecret" . | quote }}]
+    verbs: ["get", "update", "patch"]
   # Cloud Checks / workflow runners create and cancel batch/v1 Jobs.
   - apiGroups: ["batch"]
     resources: ["jobs"]

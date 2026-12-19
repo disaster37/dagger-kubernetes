@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/disaster37/go-raft/discovery"
 	"github.com/disaster37/go-raft/keyring"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -143,6 +144,55 @@ func TestManualPEMDisablesInBandRotation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.cfg.manualPEMEnabled(); got != tc.want {
 				t.Fatalf("manualPEMEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDesiredPeerReapAfterAppliedPostAdapter(t *testing.T) {
+	// The upstream DaggerKubernetesConfig adapter exposes no field for the
+	// desired-peer reap threshold, so NewRaftStore must set it after the
+	// adapter. The diagnostics snapshot reports the effective value, which is
+	// the only observable proof of the wiring.
+	tests := []struct {
+		name       string
+		grace      time.Duration
+		configured time.Duration
+		want       float64
+	}{
+		{name: "unset derives 2x grace", grace: 60 * time.Second, want: 120},
+		{name: "explicit value wins", grace: 60 * time.Second, configured: 300 * time.Second, want: 300},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := NewRaftStore(&RaftStoreConfig{
+				Dir:                    t.TempDir(),
+				NodeID:                 "node-0",
+				BindAddr:               freeTCPAddr(t),
+				Replicas:               1,
+				StorageBackend:         inmemBackend(),
+				AllowInsecureMultiNode: true,
+				TerminationGracePeriod: tc.grace,
+				DesiredPeerReapAfter:   tc.configured,
+				JoinInterval:           50 * time.Millisecond,
+				DesiredPeers:           &stubDesiredPeers{peers: []discovery.Peer{testPeer("node-0")}, gen: 1},
+			}, testLogger())
+			if err != nil {
+				t.Fatalf("NewRaftStore: %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := store.WaitForLeader(ctx); err != nil {
+				t.Fatalf("wait for leader: %v", err)
+			}
+			diag, err := store.RaftDiagnostics(ctx)
+			if err != nil {
+				t.Fatalf("RaftDiagnostics: %v", err)
+			}
+			if diag.ReapAfterSeconds != tc.want {
+				t.Fatalf("reap_after_seconds = %v, want %v", diag.ReapAfterSeconds, tc.want)
 			}
 		})
 	}
