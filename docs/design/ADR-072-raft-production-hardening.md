@@ -60,7 +60,10 @@ handoff can never eat the server's own cleanup budget.
 ADR records:
 
 - `httpext.ErrNoLeader` is retried for **every** method: it is returned before
-  the request is sent, so the request provably never reached a leader.
+  the request is sent, so the request provably never reached a leader. These
+  attempts are spaced across the remaining `total_budget` (and the wait honors
+  the request context); without spacing, an immediate `ErrNoLeader` exhausted
+  `max_attempts` in microseconds instead of covering a leader election.
 - Every other failure (transport error, dead connection, malformed leader
   address) may have been applied by the leader, so it is retried only when the
   method is replay-safe: `GET`, `HEAD`, `OPTIONS` and `DELETE` (idempotent by

@@ -53,6 +53,12 @@ was rejected because it defeats fast failover during elections; replaying
 `POST` on timeout was rejected because it violates ADR-072 and can duplicate
 provisioning; per-route overrides were rejected as unnecessary complexity.
 
+An `ErrNoLeader` attempt is different: it returns before sending the request,
+so every method may retry it. These attempts are spaced across the remaining
+`total_budget`, with a context-aware wait, rather than tight-looping through
+`max_attempts` before an election can finish. This spacing does not make any
+transport error replayable for a non-idempotent write.
+
 ### D2 — Configurable forward response-header timeout
 
 New `server.forward_retry.response_header_timeout` (default `15m`, validated
@@ -128,7 +134,7 @@ response attaches to the in-flight pod instead of multiplying replicas.
 | Follower→leader dial | 2s hardcoded | catches dead pods |
 | Follower→leader per-attempt cancel | `2s`, only when a retry can follow | fast leader-change failover |
 | Follower→leader response-header wait | `15m` (`response_header_timeout`) | must be `>= engine_wait_ready_timeout` |
-| Retry window | `5s` (`total_budget`, `<= 30s`) | bounds only replay-safe retries |
+| Retry window | `5s` (`total_budget`, `<= 30s`) | spaces provably unsent `ErrNoLeader` retries; never bounds the final response-header wait |
 | Leader provisioning wait | `10m` (`engine_wait_ready_timeout`) plus 2m context slack | image pull failures fail fast where detectable |
 | Ingress / gateway timeouts | 3600s | comfortably above the 15m forward header wait |
 

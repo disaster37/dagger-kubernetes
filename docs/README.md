@@ -2326,8 +2326,10 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   the alert working on v1.1.2.
 - **Follower→leader forwarding retries (`server.forward_retry`, ADR-072 / ADR-073):** a
   forwarded request that lands on a follower while the leader is changing is
-  retried up to `max_attempts` within `total_budget`; `per_attempt_timeout`
-  is armed **only when another attempt can follow** (a replay-safe method
+  retried up to `max_attempts` within `total_budget`; `ErrNoLeader` attempts
+  are spaced across the remaining budget with a context-aware wait so an
+  immediate error cannot exhaust all attempts before an election finishes;
+  `per_attempt_timeout` is armed **only when another attempt can follow** (a replay-safe method
   before the final attempt), so slow leader-pinned writes such as
   `POST /v1/engines` are bounded by `response_header_timeout` (default `15m`)
   and the request context, never cut at the 2s per-attempt ceiling.

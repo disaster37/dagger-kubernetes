@@ -396,6 +396,28 @@ func (s *Server) forwarderFunc() (forwardFunc, bool) {
 	return fwd.Forward, true
 }
 
+// waitForwardNoLeaderRetry spaces attempts that failed before sending across
+// the remaining retry budget. Without this wait, an immediately returned
+// ErrNoLeader exhausts max_attempts in microseconds instead of covering an
+// election. attemptsLeft counts the attempts after the one that just failed.
+func waitForwardNoLeaderRetry(ctx context.Context, deadline time.Time, attemptsLeft int) error {
+	if attemptsLeft <= 0 {
+		return nil
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(remaining / time.Duration(attemptsLeft))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // forwardWithRetry forwards a leader-pinned request to the leader, retrying
 // within the configured budget when (and only when) the failure is provably
 // safe to replay. A response — any status — is returned as-is and never
@@ -440,6 +462,11 @@ func (s *Server) forwardWithRetry(ctx context.Context, method, requestURI string
 		if !policy.Enabled || !replayable || attempt >= policy.MaxAttempts ||
 			!retryableForwardError(method, err) || time.Now().After(deadline) {
 			return nil, err
+		}
+		if errors.Is(err, httpext.ErrNoLeader) {
+			if err := waitForwardNoLeaderRetry(ctx, deadline, policy.MaxAttempts-attempt); err != nil {
+				return nil, err
+			}
 		}
 		s.logger.WithError(err).WithFields(logrus.Fields{
 			"method":  method,

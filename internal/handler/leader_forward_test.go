@@ -1335,6 +1335,58 @@ func TestForwardWithRetryPolicy(t *testing.T) {
 	}
 }
 
+func TestForwardNoLeaderRetriesSpanBudget(t *testing.T) {
+	env := newTestEnv(t)
+	s := env.server
+	s.cfg.ForwardRetry = domain.ForwardRetryConfig{
+		Enabled: true, MaxAttempts: 3, PerAttemptTimeout: time.Millisecond, TotalBudget: 60 * time.Millisecond,
+	}
+	fake := &fakeForwarder{errs: []error{httpext.ErrNoLeader, httpext.ErrNoLeader, nil}}
+	s.forwardFn = fake.forward
+
+	started := time.Now()
+	resp, err := s.forwardWithRetry(context.Background(), "POST", "/api/v1/users", map[string][]string{}, []byte("payload"), nil)
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("forward with no-leader retries: %v", err)
+	}
+	if resp == nil || resp.StatusCode != consts.StatusOK {
+		t.Fatalf("response = %+v, want 200", resp)
+	}
+	if fake.attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", fake.attempts)
+	}
+	if elapsed < 50*time.Millisecond {
+		t.Fatalf("no-leader retries completed in %s; attempts were not spaced across the 60ms budget", elapsed)
+	}
+}
+
+func TestForwardNoLeaderRetryWaitHonorsContext(t *testing.T) {
+	env := newTestEnv(t)
+	s := env.server
+	s.cfg.ForwardRetry = domain.ForwardRetryConfig{
+		Enabled: true, MaxAttempts: 3, PerAttemptTimeout: time.Millisecond, TotalBudget: 5 * time.Second,
+	}
+	fake := &fakeForwarder{errs: []error{httpext.ErrNoLeader}}
+	s.forwardFn = fake.forward
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(20*time.Millisecond, cancel)
+	defer timer.Stop()
+	defer cancel()
+
+	started := time.Now()
+	_, err := s.forwardWithRetry(ctx, "POST", "/api/v1/users", map[string][]string{}, []byte("payload"), nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if fake.attempts != 1 {
+		t.Fatalf("attempts = %d, want 1 after cancellation", fake.attempts)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("cancellation took %s; retry wait did not honor the context", elapsed)
+	}
+}
+
 // TestLeaderForwardRetryAfter asserts the follower answers 503 with a
 // Retry-After hint (never a silent 502) once the forward retries are
 // exhausted, and that the marker header cannot pin a public request locally.

@@ -692,7 +692,10 @@ RBAC-restricted to the supervisor ServiceAccount (see [Security](#security)).
 local reads; writes on a follower return `ErrNotLeader` (503) and clients retry.
 
 **Forward retries:** the follower→leader hop is retried across a leader change
-(`server.forward_retry`: 3 attempts, 2s each, 5s total). A request is only
+(`server.forward_retry`: 3 attempts, 2s each, 5s total). `ErrNoLeader` attempts
+are spaced across the remaining budget with a context-aware wait, so a write
+can wait up to `total_budget` before its final 503 instead of exhausting all
+attempts before an election finishes. A request is only
 replayed when it provably never left the pod (`ErrNoLeader`) or when the method
 is replay-safe (`GET`/`HEAD`/`OPTIONS`/`DELETE`): a `POST`/`PUT`/`PATCH` is never
 blind-replayed on a transport error — the client gets `502`/`503` with
