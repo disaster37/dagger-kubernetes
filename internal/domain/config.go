@@ -88,7 +88,9 @@ type ServerConfig struct {
 // attempt is bounded by ResponseHeaderTimeout and the parent context instead.
 // ResponseHeaderTimeout bounds the wait for the leader's response headers on
 // every attempt (transport-level); it must exceed the leader's provisioning
-// wait budget.
+// wait budget. TotalBudget also bounds the clean-state wait before a
+// leader-pinned request is served locally, independently of Enabled. A local
+// wait followed by a forward retry uses separate budget deadlines.
 type ForwardRetryConfig struct {
 	Enabled               bool          `mapstructure:"enabled"`
 	MaxAttempts           int           `mapstructure:"max_attempts"`

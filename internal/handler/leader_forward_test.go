@@ -41,6 +41,16 @@ type fakeLeaderInfo struct {
 func (f *fakeLeaderInfo) IsLeader() bool        { return f.leader }
 func (f *fakeLeaderInfo) LeaderAddress() string { return f.addr }
 
+type fakeCleanLeaderInfo struct {
+	addr   string
+	leader atomic.Bool
+	clean  atomic.Bool
+}
+
+func (f *fakeCleanLeaderInfo) IsLeader() bool        { return f.leader.Load() }
+func (f *fakeCleanLeaderInfo) LeaderAddress() string { return f.addr }
+func (f *fakeCleanLeaderInfo) IsCleanState() bool    { return f.clean.Load() }
+
 // leaderBackend is an httptest leader that records the last forwarded request.
 // It serves TLS with a leaf minted by mintingCA so tests can point the
 // forward hop's verification pool at the same CA (ADR-041).
@@ -376,6 +386,159 @@ func TestLeaderForwardRouting(t *testing.T) {
 				t.Fatalf("backend must not be hit for a locally-served request, hits = %d", hits)
 			}
 		})
+	}
+}
+
+func TestLeaderForwardCleanStateBarrier(t *testing.T) {
+	policy := func(budget time.Duration) domain.ForwardRetryConfig {
+		return domain.ForwardRetryConfig{
+			Enabled: true, MaxAttempts: 3, PerAttemptTimeout: time.Second,
+			TotalBudget: budget, RetryAfterSeconds: 2,
+		}
+	}
+
+	t.Run("leader waits for FSM catch-up", func(t *testing.T) {
+		env := newTestEnv(t)
+		s := env.server
+		info := &fakeCleanLeaderInfo{}
+		info.leader.Store(true)
+		s.leaderInfo = info
+		s.cfg.ForwardRetry = policy(500 * time.Millisecond)
+		e := newLeaderForwardEngine(s)
+		timer := time.AfterFunc(60*time.Millisecond, func() { info.clean.Store(true) })
+		defer timer.Stop()
+
+		started := time.Now()
+		resp := ut.PerformRequest(e, "POST", "/api/v1/users", nil)
+		if resp.Result().StatusCode() != consts.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %s)", resp.Result().StatusCode(), resp.Result().Body())
+		}
+		if elapsed := time.Since(started); elapsed < 40*time.Millisecond {
+			t.Fatalf("served after %s without waiting for clean state", elapsed)
+		}
+	})
+
+	t.Run("catch-up wait is independent of retry enablement", func(t *testing.T) {
+		env := newTestEnv(t)
+		s := env.server
+		info := &fakeCleanLeaderInfo{}
+		info.leader.Store(true)
+		s.leaderInfo = info
+		s.cfg.ForwardRetry = policy(500 * time.Millisecond)
+		s.cfg.ForwardRetry.Enabled = false
+		e := newLeaderForwardEngine(s)
+		timer := time.AfterFunc(60*time.Millisecond, func() { info.clean.Store(true) })
+		defer timer.Stop()
+
+		resp := ut.PerformRequest(e, "POST", "/api/v1/users", nil)
+		if resp.Result().StatusCode() != consts.StatusOK {
+			t.Fatalf("status = %d, want 200 after catch-up with retries disabled (body %s)", resp.Result().StatusCode(), resp.Result().Body())
+		}
+	})
+
+	t.Run("trusted marker waits on a catching-up follower", func(t *testing.T) {
+		env := newTestEnv(t)
+		s := env.server
+		info := &fakeCleanLeaderInfo{}
+		s.leaderInfo = info
+		s.cfg.ForwardRetry = policy(500 * time.Millisecond)
+		e := newLeaderForwardEngine(s)
+		timer := time.AfterFunc(60*time.Millisecond, func() { info.clean.Store(true) })
+		defer timer.Stop()
+
+		resp := ut.PerformRequest(e, "POST", "/api/v1/users", nil,
+			ut.Header{Key: leaderForwardedHeader, Value: "1"})
+		if resp.Result().StatusCode() != consts.StatusOK {
+			t.Fatalf("status = %d, want 200 after catch-up (body %s)", resp.Result().StatusCode(), resp.Result().Body())
+		}
+	})
+
+	t.Run("unclean local serve times out as no leader", func(t *testing.T) {
+		env := newTestEnv(t)
+		s := env.server
+		info := &fakeCleanLeaderInfo{}
+		info.leader.Store(true)
+		s.leaderInfo = info
+		s.cfg.ForwardRetry = policy(60 * time.Millisecond)
+		e := newLeaderForwardEngine(s)
+
+		resp := ut.PerformRequest(e, "POST", "/api/v1/users", nil)
+		if resp.Result().StatusCode() != consts.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 (body %s)", resp.Result().StatusCode(), resp.Result().Body())
+		}
+		if got := string(resp.Result().Header.Peek("Retry-After")); got != "2" {
+			t.Fatalf("Retry-After = %q, want 2", got)
+		}
+		if !strings.Contains(string(resp.Result().Body()), "raft state is catching up") {
+			t.Fatalf("body = %q, want catch-up error", resp.Result().Body())
+		}
+		counter := s.metrics.LeaderForwardTotal.WithLabelValues("POST", "catching_up")
+		if got := testutil.ToFloat64(counter); got != 1 {
+			t.Fatalf("catching_up metric = %v, want 1", got)
+		}
+	})
+
+	t.Run("leadership loss during wait falls through to forward", func(t *testing.T) {
+		env := newTestEnv(t)
+		s := env.server
+		info := &fakeCleanLeaderInfo{addr: "127.0.0.1:8082"}
+		info.leader.Store(true)
+		s.leaderInfo = info
+		s.internalControlPort = 8082
+		s.cfg.ForwardRetry = policy(500 * time.Millisecond)
+		fake := &fakeForwarder{}
+		s.forwardFn = fake.forward
+		e := newLeaderForwardEngine(s)
+		timer := time.AfterFunc(60*time.Millisecond, func() { info.leader.Store(false) })
+		defer timer.Stop()
+
+		resp := ut.PerformRequest(e, "POST", "/api/v1/users", nil)
+		if resp.Result().StatusCode() != consts.StatusOK || string(resp.Result().Body()) != "from-leader" {
+			t.Fatalf("response = %d %q, want forwarded 200", resp.Result().StatusCode(), resp.Result().Body())
+		}
+		if fake.attempts != 1 {
+			t.Fatalf("forward attempts = %d, want 1", fake.attempts)
+		}
+	})
+
+	t.Run("follower-safe GET never waits for clean state", func(t *testing.T) {
+		env := newTestEnv(t)
+		s := env.server
+		s.leaderInfo = &fakeCleanLeaderInfo{}
+		s.cfg.ForwardRetry = policy(60 * time.Millisecond)
+		e := newLeaderForwardEngine(s)
+
+		resp := ut.PerformRequest(e, "GET", "/api/v1/status", nil)
+		if resp.Result().StatusCode() != consts.StatusOK {
+			t.Fatalf("status = %d, want immediate local 200", resp.Result().StatusCode())
+		}
+	})
+}
+
+func TestLeaderForwardCleanStateWaitHonorsContext(t *testing.T) {
+	env := newTestEnv(t)
+	s := env.server
+	info := &fakeCleanLeaderInfo{}
+	info.leader.Store(true)
+	s.leaderInfo = info
+	s.cfg.ForwardRetry = domain.ForwardRetryConfig{
+		Enabled: true, MaxAttempts: 3, TotalBudget: 5 * time.Second,
+	}
+	var c app.RequestContext
+	c.Request.Header.SetMethod("POST")
+	c.Request.URI().SetPath("/api/v1/users")
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(20*time.Millisecond, cancel)
+	defer timer.Stop()
+	defer cancel()
+
+	started := time.Now()
+	local, err := s.localServeReady(ctx, &c, "", true)
+	if local || !errors.Is(err, context.Canceled) {
+		t.Fatalf("local = %v, error = %v, want false/context.Canceled", local, err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("cancellation took %s; clean-state wait did not honor the context", elapsed)
 	}
 }
 

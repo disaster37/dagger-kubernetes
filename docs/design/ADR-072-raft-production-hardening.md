@@ -88,6 +88,23 @@ follower; the internal listener still honors it to break a real loop. This
 replaces the previous behaviour where a public request carrying the marker was
 served locally.
 
+A leader-pinned request is served locally only after `IsCleanState()` is true.
+This barrier covers both the current leader and a trusted internal marker: a
+forward sent to a stale leader address must not read a catching-up FSM and
+return a false 404. While the node is unclean, the middleware waits with the
+request context up to `forward_retry.total_budget`, re-evaluating leadership so
+a node that became a follower falls through to the forwarder. This correctness
+barrier remains active when `forward_retry.enabled` is false; only a non-positive
+budget fails fast. Timeout returns a distinct clean-state error (503 `raft state
+is catching up` + `Retry-After`, outcome `catching_up`) rather than conflating it
+with a real absence of leader. Follower-safe reads never wait, and the
+replay/idempotency rules above are unchanged. The clean-state wait and a
+subsequent forward retry have separate budget deadlines, so their composition
+can take up to twice `total_budget`; neither bounds the final response-header
+wait. `/readyz` checks `IsCleanState()` directly before the aggregate status
+cache so an unclean pod leaves the Service endpoints without waiting for the
+cache TTL.
+
 ### `/livez` progress watchdog (P3-9)
 
 `/livez` now reports a wedged process. A local, 5s-bounded `ProgressProbe`

@@ -221,10 +221,10 @@ supervisor:
 ##   StatefulSet pod names, peer discovery from the headless Service DNS, and
 ##   the internal CA is auto-bootstrapped in the <release>-raft-ca Secret.
   config:
-## @param supervisor.config.server.forwardRetry.enabled Retry the follower->leader forward hop across a leader change. `false` restores a single attempt. Default: true.
+## @param supervisor.config.server.forwardRetry.enabled Retry the follower->leader forward hop across a leader change. `false` restores a single attempt; the local Raft catch-up barrier still uses totalBudget. Default: true.
 ## @param supervisor.config.server.forwardRetry.maxAttempts Attempt ceiling per forwarded request. Default: 3.
 ## @param supervisor.config.server.forwardRetry.perAttemptTimeout Per-attempt ceiling, armed only when a retry can follow (ADR-073). Must be `> 0`. Default: "2s".
-## @param supervisor.config.server.forwardRetry.totalBudget Total retry budget; bounds only the retry loop, never the final wait for response headers. Must be `<= 30s`. Default: "5s".
+## @param supervisor.config.server.forwardRetry.totalBudget Retry and local Raft catch-up budget; never bounds the final wait for response headers. Must be `<= 30s`. Default: "5s".
 ## @param supervisor.config.server.forwardRetry.retryAfterSeconds Retry-After hint (seconds) sent with 503/504 responses. Default: 1.
 ## @param supervisor.config.server.forwardRetry.responseHeaderTimeout Bound on the follower->leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= supervisor.config.fleet.engineWaitReadyTimeout`. Default: "15m".
     server:

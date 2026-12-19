@@ -45,11 +45,12 @@ server:
   # slow/leader-pinned writes or the final attempt); response_header_timeout
   # bounds every follower->leader wait for response headers and must be
   # >= fleet.engine_wait_ready_timeout (validated: > 0, <= 1h).
+  # The local Raft catch-up barrier uses total_budget even when enabled=false.
   forward_retry:
     enabled: true
     max_attempts: 3                  # attempts per forwarded request (>= 1).
     per_attempt_timeout: "2s"        # per-attempt ceiling, only when a retry can follow.
-    total_budget: "5s"               # whole retry window for replay-safe retries.
+    total_budget: "5s"               # retry window + local Raft catch-up wait; never bounds the final response-header wait.
     retry_after_seconds: 1           # Retry-After returned with 503/504 responses.
     response_header_timeout: "15m"   # follower->leader response-header wait (<= 1h, >= engine_wait_ready_timeout).
 

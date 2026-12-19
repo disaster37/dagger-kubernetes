@@ -123,6 +123,29 @@ func TestHandleReadyzSupervisorDown(t *testing.T) {
 	}
 }
 
+func TestHandleReadyzRaftCleanStateBypassesCache(t *testing.T) {
+	env := newTestEnv(t)
+	info := &fakeCleanLeaderInfo{}
+	env.server.leaderInfo = info
+	env.server.status = &stubStatusProvider{status: &domain.PlatformStatus{
+		State: domain.ServiceOK,
+		Services: []domain.ServiceStatus{
+			{Name: "supervisor", Category: "control", State: domain.ServiceOK, Configured: true},
+		},
+	}}
+	e := newTestEngine(env.server)
+
+	resp := ut.PerformRequest(e, "GET", "/readyz", nil)
+	if resp.Result().StatusCode() != http.StatusServiceUnavailable {
+		t.Fatalf("unclean Raft status = %d, want 503 despite cached OK", resp.Result().StatusCode())
+	}
+	info.clean.Store(true)
+	resp = ut.PerformRequest(e, "GET", "/readyz", nil)
+	if resp.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("clean Raft status = %d, want 200", resp.Result().StatusCode())
+	}
+}
+
 func TestReadinessState(t *testing.T) {
 	tests := []struct {
 		name     string

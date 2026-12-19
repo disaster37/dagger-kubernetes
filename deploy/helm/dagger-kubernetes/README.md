@@ -695,7 +695,10 @@ local reads; writes on a follower return `ErrNotLeader` (503) and clients retry.
 (`server.forward_retry`: 3 attempts, 2s each, 5s total). `ErrNoLeader` attempts
 are spaced across the remaining budget with a context-aware wait, so a write
 can wait up to `total_budget` before its final 503 instead of exhausting all
-attempts before an election finishes. A request is only
+attempts before an election finishes. Leader-pinned local serves also wait for
+`IsCleanState()` up to that budget even when retries are disabled; timeout returns
+`503 raft state is catching up` with outcome `catching_up`. `/readyz` checks Raft
+cleanliness before the aggregate status cache. A request is only
 replayed when it provably never left the pod (`ErrNoLeader`) or when the method
 is replay-safe (`GET`/`HEAD`/`OPTIONS`/`DELETE`): a `POST`/`PUT`/`PATCH` is never
 blind-replayed on a transport error — the client gets `502`/`503` with
@@ -885,10 +888,10 @@ subchart values.
 
 | Name | Type | Default | Description |
 |---|---|---|---|
-| `supervisor.config.server.forwardRetry.enabled` | bool | `true` | Retry the follower->leader forward hop across a leader change. `false` restores a single attempt. Default: true. |
+| `supervisor.config.server.forwardRetry.enabled` | bool | `true` | Retry the follower->leader forward hop across a leader change. `false` restores a single attempt; the local Raft catch-up barrier still uses totalBudget. Default: true. |
 | `supervisor.config.server.forwardRetry.maxAttempts` | int | `3` | Attempt ceiling per forwarded request. Default: 3. |
 | `supervisor.config.server.forwardRetry.perAttemptTimeout` | string | `"2s"` | Per-attempt ceiling, armed only when a retry can follow (ADR-073). Must be `> 0`. Default: "2s". |
-| `supervisor.config.server.forwardRetry.totalBudget` | string | `"5s"` | Total retry budget; bounds only the retry loop, never the final wait for response headers. Must be `<= 30s`. Default: "5s". |
+| `supervisor.config.server.forwardRetry.totalBudget` | string | `"5s"` | Retry and local Raft catch-up budget; never bounds the final wait for response headers. Must be `<= 30s`. Default: "5s". |
 | `supervisor.config.server.forwardRetry.retryAfterSeconds` | int | `1` | Retry-After hint (seconds) sent with 503/504 responses. Default: 1. |
 | `supervisor.config.server.forwardRetry.responseHeaderTimeout` | string | `"15m"` | Bound on the follower->leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= supervisor.config.fleet.engineWaitReadyTimeout`. Default: "15m". |
 | `supervisor.config.raft.tls.enabled` | bool | `true` | Enable mTLS for the Raft transport. **Must stay true**: plaintext Raft is rejected for the StatefulSet lifecycle (the render fails and the supervisor refuses to start with a `statefulset_name`, `replicas > 1`, or more than one static peer). |

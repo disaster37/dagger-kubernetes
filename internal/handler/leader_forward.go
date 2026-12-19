@@ -176,6 +176,46 @@ func (s *Server) serveLocally(c *app.RequestContext, marker string, trustMarker 
 		(trustMarker && marker != "")
 }
 
+var errRaftCleanStateTimeout = errors.New("raft clean-state wait timed out")
+
+// localServeReady prevents a leader or a trusted internal forward from reading
+// a stale FSM while the node is catching up. Follower-safe reads never wait.
+// The clean check is repeated before serving; a subsequent leadership change
+// is still resolved by serveLocally or rejected by the Raft write itself.
+func (s *Server) localServeReady(ctx context.Context, c *app.RequestContext, marker string, trustMarker bool) (bool, error) {
+	local := s.serveLocally(c, marker, trustMarker)
+	if !local || !leaderPinnedRoute(string(c.Method()), string(c.Path())) {
+		return local, nil
+	}
+	clean, ok := s.leaderInfo.(domain.RaftCleanState)
+	if !ok || clean.IsCleanState() {
+		return true, nil
+	}
+	policy := s.forwardRetryPolicy()
+	if policy.TotalBudget <= 0 {
+		return false, fmt.Errorf("%w: %w", errRaftCleanStateTimeout, httpext.ErrNoLeader)
+	}
+	timer := time.NewTimer(policy.TotalBudget)
+	defer timer.Stop()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-timer.C:
+			return false, fmt.Errorf("%w: %w", errRaftCleanStateTimeout, httpext.ErrNoLeader)
+		case <-ticker.C:
+			if !s.serveLocally(c, marker, trustMarker) {
+				return false, nil
+			}
+			if clean.IsCleanState() {
+				return true, nil
+			}
+		}
+	}
+}
+
 // stripForwardMarkers removes the forward markers a request must never carry
 // when it enters from the public listener: a client could otherwise present
 // itself as an already-forwarded request (served stale by a follower) or forge
@@ -203,7 +243,13 @@ func (s *Server) leaderForward(trustMarker bool) app.HandlerFunc {
 			c.Abort()
 			return
 		}
-		if s.serveLocally(c, marker, trustMarker) {
+		local, err := s.localServeReady(ctx, c, marker, trustMarker)
+		if err != nil {
+			s.mapForwardError(ctx, c, err)
+			c.Abort()
+			return
+		}
+		if local {
 			c.Request.Header.Del(leaderForwardedHeader)
 			c.Next(ctx)
 			return
@@ -309,6 +355,7 @@ func retryableForwardError(method string, err error) bool {
 // mapForwardError turns a failed follower->leader forward into an honest
 // client response and records the outcome metric (ADR-073 D3/D8):
 //
+//   - clean-state timeout: 503 "raft state is catching up" + Retry-After;
 //   - ErrNoLeader: 503 "no raft leader available" + Retry-After;
 //   - parent context gone (client disconnect): nothing written;
 //   - timeout class: 504 "leader forward timed out; the request may have been
@@ -323,6 +370,16 @@ func (s *Server) mapForwardError(ctx context.Context, c *app.RequestContext, err
 			"method": method,
 			"path":   path,
 		}).Info("client disconnected during leader forward")
+		return
+	}
+	if errors.Is(err, errRaftCleanStateTimeout) {
+		s.metrics.LeaderForwardTotal.WithLabelValues(method, "catching_up").Inc()
+		s.setForwardRetryAfter(c)
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"method": method,
+			"path":   path,
+		}).Warn("raft clean-state wait timed out")
+		s.leaderForwardFailure(c, consts.StatusServiceUnavailable, "raft state is catching up")
 		return
 	}
 	if errors.Is(err, httpext.ErrNoLeader) {

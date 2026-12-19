@@ -73,6 +73,7 @@ The forward middleware error branch calls `mapForwardError(ctx, c, err)`:
 
 | Condition | Status | Message | Retry-After |
 |---|---|---|---|
+| Clean-state wait timeout | 503 | `raft state is catching up` | yes |
 | `httpext.ErrNoLeader` | 503 | `no raft leader available` | yes |
 | Parent request ctx done (client disconnect) | none written | — | — |
 | Timeout class (`context.DeadlineExceeded`, `context.Canceled` with a live parent, or `*url.Error` with `Timeout()`) | 504 | `leader forward timed out; the request may have been applied on the leader` | yes |
@@ -82,7 +83,7 @@ The forward middleware error branch calls `mapForwardError(ctx, c, err)`:
 Browser OAuth GETs keep the existing redirect error screen via
 `leaderForwardFailure` for every branch. Every outcome increments
 `dagger_kubernetes_leader_forward_total{method,outcome}` (`success`,
-`no_leader`, `timeout`, `unreachable`, `client_canceled`).
+`no_leader`, `catching_up`, `timeout`, `unreachable`, `client_canceled`).
 
 ### D4 — Detached, bounded leader-side provisioning context
 

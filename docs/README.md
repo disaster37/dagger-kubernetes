@@ -405,10 +405,10 @@ inline comments. The sections below summarise the most important ones.
 |                 | `data_addr`                               | `:8443`                                                  | mTLS L4 data proxy.                                                                                                                           |
 |                 | `data_hostname`                           | `data.supv.example.com`                                  | Public data-plane hostname.                                                                                                                   |
 |                 | `public_url`                              | `https://supv.example.com`                               | Public control/UI URL; also the base for pipeline-view links (`/pipelines/<traceID>`).                                                        |
-|                 | `forward_retry.enabled`                   | `true`                                                   | Retry the follower→leader forward hop across a leader change (ADR-072). `false` restores one attempt.                                          |
+|                 | `forward_retry.enabled`                   | `true`                                                   | Retry the follower→leader forward hop across a leader change (ADR-072). `false` restores one attempt; the local catch-up barrier still uses `total_budget`. |
 |                 | `forward_retry.max_attempts`               | `3`                                                      | Attempt ceiling per forwarded request.                                                                                                        |
 |                 | `forward_retry.per_attempt_timeout`        | `2s`                                                     | Per-attempt ceiling, armed only when a retry can actually follow (ADR-073). Must be `> 0`.                                                      |
-|                 | `forward_retry.total_budget`               | `5s`                                                     | Total retry budget; bounds only the retry loop, never the final response-header wait. Must be `<= 30s`.                                      |
+|                 | `forward_retry.total_budget`               | `5s`                                                     | Retry and local Raft catch-up budget; never bounds the final response-header wait. Must be `<= 30s`.                                         |
 |                 | `forward_retry.retry_after_seconds`        | `1`                                                      | `Retry-After` hint returned with 503/504 responses (0-60).                                                                                     |
 |                 | `forward_retry.response_header_timeout`    | `15m`                                                    | Bound on the follower→leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= fleet.engine_wait_ready_timeout`. |
 | `auth.internal` | `enabled`                                 | `true`                                                   | Username/password + legacy-token auth. `false` = OAuth-only (requires `auth.oauth` fully configured); auth is always enforced.                |
@@ -2340,6 +2340,13 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   on a transport error, because the write may already have been applied: the
   client receives `502`/`503` plus `Retry-After` and must reconcile by
   re-reading state (at-least-once, never silently double-applied).
+  **Clean-state barrier:** a leader-pinned request served locally (on the
+  leader or through a trusted internal marker) waits for `IsCleanState()` up to
+  `total_budget`, even when retries are disabled, so a catching-up FSM cannot
+  return a stale 404; follower-safe reads never wait. Timeout returns `503 raft
+  state is catching up` with outcome `catching_up`. A subsequent forward retry
+  has a separate budget (composition up to `2× total_budget`). `/readyz` checks
+  Raft cleanliness before the status cache.
   **Honest error mapping:** no leader → `503 no raft leader available`;
   timeout (response-header timeout, per-attempt timeout while retryable, or
   context deadline) → `504 leader forward timed out; the request may have been
@@ -2349,7 +2356,7 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   gets no error body. Browser OAuth GETs keep their redirect error screen.
   Bodies are buffered for replay only up to 1 MiB; larger bodies are streamed
   once and never retried. `dagger_kubernetes_leader_forward_total{method,outcome}`
-  counts every forward outcome (`success`, `no_leader`, `timeout`,
+  counts every forward outcome (`success`, `no_leader`, `catching_up`, `timeout`,
   `unreachable`, `client_canceled`).
 - **Forward loop-prevention markers:** the follower sets
   `X-Dagger-Kubernetes-Leader-Forwarded` (and `X-Dagger-Kubernetes-Forwarded-Host`)

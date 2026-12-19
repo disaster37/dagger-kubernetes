@@ -78,6 +78,13 @@ func (s *Server) handleLivez(ctx context.Context, c *app.RequestContext) {
 // still starting (or when a subchart was disabled but its URL still
 // auto-derived), which blocked Service routing and StatefulSet rollout.
 func (s *Server) handleReadyz(ctx context.Context, c *app.RequestContext) {
+	// Raft readiness must not be hidden by the aggregate status cache: an
+	// unclean pod has to leave the Service endpoints before it can serve a
+	// stale leader-pinned read through a forwarded marker.
+	if clean, ok := s.leaderInfo.(domain.RaftCleanState); ok && !clean.IsCleanState() {
+		c.JSON(consts.StatusServiceUnavailable, map[string]any{"state": domain.ServiceDown})
+		return
+	}
 	state := domain.ServiceOK
 	if st := s.currentStatus(ctx); st != nil {
 		state = readinessState(st)
