@@ -33,8 +33,8 @@ func decodeTempoFixture(raw map[string]interface{}) *tempoTrace {
 	return payload
 }
 
-func reconstructFixture(traceID string, raw map[string]interface{}) *domain.TraceInfo {
-	info, err := reconstructTrace(traceID, decodeTempoFixture(raw))
+func reconstructFixture(raw map[string]interface{}) *domain.TraceInfo {
+	info, err := reconstructTrace("test-trace", decodeTempoFixture(raw))
 	if err != nil {
 		return nil
 	}
@@ -60,10 +60,11 @@ func spanNodeFixture(raw map[string]interface{}) *domain.SpanNode {
 			map[string]interface{}{"spans": []interface{}{raw}},
 		}},
 	}})
-	for _, batch := range payload.Batches {
-		for _, scope := range batch.ScopeSpans {
-			for _, span := range scope.Spans {
-				return spanToNode(&span)
+	for i := range payload.Batches {
+		for j := range payload.Batches[i].ScopeSpans {
+			spans := payload.Batches[i].ScopeSpans[j].Spans
+			for k := range spans {
+				return spanToNode(&spans[k])
 			}
 		}
 	}
@@ -592,7 +593,7 @@ func TestParseSpanEventsMalformed(t *testing.T) {
 }
 
 func TestReconstructEmptyTrace(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{})
+	info := reconstructFixture(map[string]interface{}{})
 	if info == nil {
 		t.Fatal("nil trace info")
 	}
@@ -602,7 +603,7 @@ func TestReconstructEmptyTrace(t *testing.T) {
 }
 
 func TestReconstructWithRoot(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -649,7 +650,7 @@ func TestReconstructWithRoot(t *testing.T) {
 }
 
 func TestReconstructMergesDuplicateSpans(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -754,7 +755,7 @@ func TestReconstructMergesDuplicateSpanEvents(t *testing.T) {
 			for _, s := range tc.order {
 				spans = append(spans, s)
 			}
-			info := reconstructFixture("test-trace", map[string]interface{}{
+			info := reconstructFixture(map[string]interface{}{
 				"batches": []interface{}{
 					map[string]interface{}{
 						"scopeSpans": []interface{}{
@@ -778,7 +779,7 @@ func TestReconstructMergesDuplicateSpanEvents(t *testing.T) {
 }
 
 func TestTraceDurationMSAcrossSpans(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -822,7 +823,7 @@ func TestTraceDurationMSAcrossSpans(t *testing.T) {
 // A failed child must not finalise the trace while the root span is still
 // running: sibling steps may still be in flight, so the trace stays "running".
 func TestTraceStatusRunningWithFailedChild(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -859,7 +860,7 @@ func TestTraceStatusRunningWithFailedChild(t *testing.T) {
 
 // When the root span itself finishes with an error the trace is failed.
 func TestTraceStatusFailedRoot(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -888,7 +889,7 @@ func TestTraceStatusFailedRoot(t *testing.T) {
 }
 
 func TestReconstructPicksEarliestParentlessAsRoot(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -927,7 +928,7 @@ func TestReconstructPicksEarliestParentlessAsRoot(t *testing.T) {
 }
 
 func TestReconstructTieBreakByChildCount(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -974,7 +975,7 @@ func TestReconstructTieBreakByChildCount(t *testing.T) {
 }
 
 func TestReconstructMergesParentPresentButEmpty(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -1326,7 +1327,7 @@ func TestMapToSpanNodeEndTimeStatus(t *testing.T) {
 // in a later batch). The child must nest under its parent in the tree, and the
 // trace root must stay the outer span (changelog 1.0, entry 30; ADR-061 G5).
 func TestOrphanAdoptionNestedPipeline(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -1392,7 +1393,7 @@ func TestAttachDeferredReparentsLateParent(t *testing.T) {
 // cache hits (dagger.io/dag.cached) survives reconstruction as "true" — the
 // evidence the shared-cache proofs (entries 1, 9, 38) assert against.
 func TestCachedAttributeIngest(t *testing.T) {
-	info := reconstructFixture("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{

@@ -881,7 +881,7 @@ func TestSupervisorIngestUnaffectedByCollectorFiltering(t *testing.T) {
 	if len(root.Parts) != 2 || root.Parts[0].Part != "fs" {
 		t.Fatalf("parts = %+v, want fs+metadata", root.Parts)
 	}
-	var kinds []string
+	kinds := make([]string, 0, len(full.CacheEvents))
 	for _, ev := range full.CacheEvents {
 		kinds = append(kinds, ev.Kind)
 	}
@@ -897,8 +897,9 @@ func TestSupervisorIngestUnaffectedByCollectorFiltering(t *testing.T) {
 	}
 
 	// The collector forwards a copy with the denylisted attributes removed.
-	var spans []*tracepb.Span
-	for _, swr := range extractTraceSpans(body) {
+	rawSpans := extractTraceSpans(body)
+	spans := make([]*tracepb.Span, 0, len(rawSpans))
+	for _, swr := range rawSpans {
 		kept := proto.Clone(swr.span).(*tracepb.Span)
 		kept.Attributes = slices.DeleteFunc(kept.Attributes, func(kv *commonpb.KeyValue) bool {
 			return denylistDrops(kv.GetKey())
