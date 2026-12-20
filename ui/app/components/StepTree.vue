@@ -36,6 +36,10 @@
         <div v-if="focusCommand" class="exec-command" title="Click to copy" @click="copyCommand">
           <code>{{ focusCommand }}</code>
         </div>
+        <div v-if="focusEntrypoint" class="exec-entrypoint" title="Click to copy" @click="copyEntrypoint">
+          <span class="exec-entrypoint-label">entrypoint</span>
+          <code>{{ focusEntrypoint }}</code>
+        </div>
         <div class="exec-badges">
           <UBadge v-if="focusExec.cwd" color="neutral" variant="soft">cwd: {{ focusExec.cwd }}</UBadge>
           <UBadge v-if="focusExec.user" color="neutral" variant="soft">user: {{ focusExec.user }}</UBadge>
@@ -187,6 +191,7 @@ import {
   flattenVisibleChildren,
   formatArgv,
   formatDuration,
+  formatEntrypoint,
   formatEnvInline,
   formatMatchCount,
   hasMeaningfulExec,
@@ -267,6 +272,12 @@ const focusExec = computed(() => focus.value?.exec ?? null)
 // focusCommand is the formatted command line; empty for exec-like spans that
 // carry no argv (e.g. a publish operation), which hides the copy affordance.
 const focusCommand = computed(() => (focusExec.value ? formatArgv(focusExec.value) : ''))
+// focusEntrypoint is the entrypoint argv a withEntrypoint span declares (empty
+// when the span declares none), rendered next to the command line.
+const focusEntrypoint = computed(() => {
+  const entrypoint = focusExec.value?.entrypoint
+  return entrypoint && entrypoint.length > 0 ? formatEntrypoint(entrypoint) : ''
+})
 
 // The root row of a terminal trace renders the authoritative trace duration
 // (matches the header and the pipeline list), not a subtree maximum.
@@ -324,9 +335,20 @@ function inlineDetailTitle(node: SpanNode): string {
 
 // copyCommand copies the focused step's command line to the clipboard.
 async function copyCommand() {
-  if (!focusCommand.value) return
+  await copyText(focusCommand.value)
+}
+
+// copyEntrypoint copies the focused step's declared entrypoint.
+async function copyEntrypoint() {
+  await copyText(focusEntrypoint.value)
+}
+
+// copyText writes text to the clipboard, ignoring an unavailable clipboard
+// (insecure context or a denied permission).
+async function copyText(text: string) {
+  if (!text) return
   try {
-    await navigator.clipboard.writeText(focusCommand.value)
+    await navigator.clipboard.writeText(text)
   } catch {
     // Clipboard unavailable (insecure context / denied); ignore.
   }

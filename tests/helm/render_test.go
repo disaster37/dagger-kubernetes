@@ -1205,9 +1205,9 @@ func TestRenderedCollectorRetentionUnchanged(t *testing.T) {
 	}
 }
 
-// supervisorEnvValue returns the value of the named env var on the supervisor
-// container, or "" when the variable is not rendered.
-func supervisorEnvValue(t *testing.T, docs []map[string]any, name string) (string, bool) {
+// supervisorGomemlimit returns the supervisor container's GOMEMLIMIT value, or
+// "" and false when the variable is not rendered.
+func supervisorGomemlimit(t *testing.T, docs []map[string]any) (string, bool) {
 	t.Helper()
 	sts := findSupervisorStatefulSet(t, docs)
 	containers, _ := nested(sts, "spec", "template", "spec", "containers").([]any)
@@ -1218,7 +1218,7 @@ func supervisorEnvValue(t *testing.T, docs []map[string]any, name string) (strin
 	env, _ := container["env"].([]any)
 	for _, raw := range env {
 		e, _ := raw.(map[string]any)
-		if e["name"] == name {
+		if e["name"] == "GOMEMLIMIT" {
 			v, _ := e["value"].(string)
 			return v, true
 		}
@@ -1230,23 +1230,57 @@ func supervisorEnvValue(t *testing.T, docs []map[string]any, name string) (strin
 // the Go runtime's soft memory limit is the backstop that turns transient
 // large-trace allocation spikes into GC pressure instead of OOMKills, so it
 // must be set by default (just under the default 1Gi pod limit) and stay
-// overridable/disablable through supervisor.gomemlimit.
+// overridable/disablable through supervisor.gomemlimit. The unit MUST be one Go
+// accepts: the runtime rejects "900Mi"/"3Gi" at startup with `fatal error:
+// malformed GOMEMLIMIT` (the rev-207 CrashLoopBackOff), so the default is
+// "900MiB" and the override example "3GiB".
 func TestRenderedSupervisorGomemlimit(t *testing.T) {
 	docs := render(t)
-	got, ok := supervisorEnvValue(t, docs, "GOMEMLIMIT")
-	if !ok || got != "900Mi" {
-		t.Fatalf("GOMEMLIMIT = %q (rendered=%v), want the 900Mi default", got, ok)
+	got, ok := supervisorGomemlimit(t, docs)
+	if !ok || got != "900MiB" {
+		t.Fatalf("GOMEMLIMIT = %q (rendered=%v), want the 900MiB default", got, ok)
 	}
 
-	// Explicit override wins.
-	docs = render(t, "--set", "supervisor.gomemlimit=3Gi")
-	if got, _ := supervisorEnvValue(t, docs, "GOMEMLIMIT"); got != "3Gi" {
-		t.Fatalf("GOMEMLIMIT = %q, want 3Gi override", got)
+	// Explicit override wins, in the GiB unit Go accepts.
+	docs = render(t, "--set", "supervisor.gomemlimit=3GiB")
+	if got, _ := supervisorGomemlimit(t, docs); got != "3GiB" {
+		t.Fatalf("GOMEMLIMIT = %q, want 3GiB override", got)
+	}
+
+	// Plain bytes are a Go-accepted form too (no suffix, no decimal point).
+	docs = render(t, "--set", "supervisor.gomemlimit=1073741824")
+	if got, _ := supervisorGomemlimit(t, docs); got != "1073741824" {
+		t.Fatalf("GOMEMLIMIT = %q, want the plain-byte override", got)
 	}
 
 	// Empty value removes the env entirely (Go runtime default: no soft limit).
 	docs = render(t, "--set", "supervisor.gomemlimit=")
-	if _, ok := supervisorEnvValue(t, docs, "GOMEMLIMIT"); ok {
+	if _, ok := supervisorGomemlimit(t, docs); ok {
 		t.Fatal("GOMEMLIMIT must not be rendered when supervisor.gomemlimit is empty")
+	}
+}
+
+// TestRenderedSupervisorGomemlimitRejectsInvalidUnit proves the chart fails the
+// render (fail-closed) on every unit the Go runtime refuses, so an invalid unit
+// can never reach a pod and CrashLoopBackOff again. The accepted/rejected split
+// mirrors the runtime: an integer with a B/KiB/MiB/GiB/TiB suffix, or plain
+// bytes; IEC/SI shortcuts ("900Mi", "3Gi") and fractions ("1.5GiB") are fatal.
+func TestRenderedSupervisorGomemlimitRejectsInvalidUnit(t *testing.T) {
+	for _, value := range []string{"900Mi", "3Gi", "1000M", "1.5GiB", "900 MiB", "900mb", "-1GiB"} {
+		t.Run(value, func(t *testing.T) {
+			out := renderErr(t, "--set", "supervisor.gomemlimit="+value)
+			if !strings.Contains(out, "supervisor.gomemlimit") || !strings.Contains(out, "Go runtime accepts") {
+				t.Fatalf("render error = %s, want the GOMEMLIMIT unit explanation", out)
+			}
+		})
+	}
+
+	for _, value := range []string{"900MiB", "3GiB", "1KiB", "512B", "1073741824"} {
+		t.Run("accepts/"+value, func(t *testing.T) {
+			docs := render(t, "--set", "supervisor.gomemlimit="+value)
+			if got, ok := supervisorGomemlimit(t, docs); !ok || got != value {
+				t.Fatalf("GOMEMLIMIT = %q (rendered=%v), want %q", got, ok, value)
+			}
+		})
 	}
 }

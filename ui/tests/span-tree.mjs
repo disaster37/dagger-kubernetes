@@ -351,6 +351,8 @@ check(
   const cases = [
     ['no exec view-model', span(null), false],
     ['args', span({ command: 'go', args: ['go', 'build'] }), true],
+    ['entrypoint only', span({ command: '', kind: 'entrypoint', entrypoint: ['/runtime'] }), true],
+    ['mount only', span({ command: '', kind: 'other', mounts: [{ path: '/cache' }] }), false],
     ['env only', span({ command: 'exec', env: [{ name: 'FOO', value: 'bar', is_secret: false }] }), true],
     ['cwd only', span({ command: 'exec', cwd: '/src' }), true],
     ['user only', span({ command: 'exec', user: 'root' }), true],
@@ -361,6 +363,23 @@ check(
   for (const [name, node, want] of cases) {
     const got = st.hasMeaningfulExec(node)
     check(`hasMeaningfulExec(${name})`, got === want, String(got))
+  }
+}
+
+// --- entrypoint display (withEntrypoint) ---------------------------------
+
+// formatEntrypoint renders the declared entrypoint argv, quoting like formatArgv
+// so a multi-word entrypoint stays readable. The values come straight from the
+// dagql call (canary capture: ["/runtime"]).
+{
+  const cases = [
+    ['single arg', ['/runtime'], '/runtime'],
+    ['shell script', ['/bin/sh', '-c', 'echo hi'], "/bin/sh -c 'echo hi'"],
+    ['empty', [], ''],
+  ]
+  for (const [name, entrypoint, want] of cases) {
+    const got = st.formatEntrypoint(entrypoint)
+    check(`formatEntrypoint(${name})`, got === want, got)
   }
 }
 

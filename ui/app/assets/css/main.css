@@ -443,6 +443,28 @@ mark {
   color: #58a6ff;
 }
 
+.exec-entrypoint {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-family: monospace;
+  font-size: 13px;
+  color: #f0f6fc;
+  cursor: pointer;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.exec-entrypoint:hover {
+  color: #58a6ff;
+}
+
+.exec-entrypoint-label {
+  flex: 0 0 auto;
+  color: #8b949e;
+  font-size: 12px;
+}
+
 .exec-badges {
   display: flex;
   flex-wrap: wrap;

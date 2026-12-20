@@ -222,8 +222,12 @@ detail+search together, exactly 2 permits).
 As the final guard against transient allocation spikes (decode garbage, a burst
 of concurrent clones and JSON marshal buffers), the chart sets a **Go soft memory
 limit** on the supervisor container (`GOMEMLIMIT`, chart value
-`supervisor.gomemlimit`, default **900Mi** just under the default 1Gi pod
-limit). Nothing is hardcoded in the process: the Go runtime reads the env var
+`supervisor.gomemlimit`, default **900MiB** just under the default 1Gi pod
+limit). The unit must be one the Go runtime accepts: an integer with a
+`B`/`KiB`/`MiB`/`GiB`/`TiB` suffix, or plain bytes. `900Mi`/`3Gi` (and
+fractions such as `1.5GiB`) abort the process at startup with `fatal error:
+malformed GOMEMLIMIT`, so the chart now **fails the render** on any other form
+instead of shipping it (the rev-207 CrashLoopBackOff). Nothing is hardcoded in the process: the Go runtime reads the env var
 natively, the value stays per-environment configurable, and the caps, the
 weight budget and the view semaphore remain the primary bounds. The limit is
 soft — a legitimately larger live heap degrades to continuous GC rather than
@@ -260,8 +264,23 @@ every protected attribute (`dag.call`, exec argv/env, secret names).
 ### 8. UI: exec and cache-mount detail
 
 `internal/service/exec_info.go` derives `ExecInfo.Mounts` (`path`, `sharing`, `name`) from
-`withMountedCache` occurrences in `dagger.io/dag.call` (a span carries one dag.call, so at most one mount per span; the derived values are capped like every other string). `StepTree.vue`
+`withMountedCache` occurrences in `dagger.io/dag.call` (a span carries one dag.call, so at most
+one mount per span; the derived values are capped like every other string). `StepTree.vue`
 renders a "Cache mounts (n)" block.
+
+The `sharing` mode is an **enum literal** in the dagql argument (Literal field 4, e.g.
+`SHARED`), not a string literal; `service.parseLiteralStrings` decodes both forms, so a
+`withMountedCache(path: "/go/pkg/mod", sharing: SHARED)` call renders `SHARED` next to the mount
+point. A call that omits `sharing` (the engine default, `LOCKED`) renders no sharing value —
+nothing is inferred.
+
+`withEntrypoint` is derived the same way: the declared argv rides the call's `args` list
+(`Container.withEntrypoint(["/runtime"])` → `["/runtime"]`), so `ExecInfo.Entrypoint` shows the
+entrypoint content the pipeline set, bounded by the same cap as `Args` and rendered next to the
+command line (`entrypoint /runtime`). An internal `Container.withEntrypoint` span whose
+`Entrypoint` is non-empty therefore counts as meaningful in **both** `service.HasMeaningfulExec`
+and `ui/app/utils/spanTree.ts hasMeaningfulExec`: it stays visible in the tree and its span ID
+stays inside `LevelSpanIDs`, so its logs are not silently dropped.
 
 ### Upstream follow-ups (not invented here)
 
@@ -274,10 +293,11 @@ ADR does not fabricate them:
   cache. The UI shows `<unnamed cache>` plus the real mount point. Proposed follow-up: an
   engine-side marker (e.g. `dagger.io/cache.mount.name`/`dagger.io/cache.mount.path` span
   attributes) — until then nothing is guessed.
-- **`withEntrypoint` content.** The beta.30 dag.call histogram contains **zero** `withEntrypoint`
-  entries and no entrypoint attribute (only `withoutEntrypoint` spans exist), so the command
-  being set is not present in telemetry at all. Proposed follow-up: an engine-side
-  `dagger.io/exec.entrypoint` attribute (argv list, same redaction rules as `exec.argv`).
+- ~~**`withEntrypoint` content.**~~ **Resolved**: live beta.30 traces do emit
+  `Container.withEntrypoint` spans (`dagger.io/ui.internal=true`) whose `dagger.io/dag.call`
+  carries the declared argv in its `args` list (witness `4d81eac8…`, canary
+  `da06dab0…`: `["/runtime"]`). The view-model now surfaces it; an earlier revision of this ADR
+  wrongly claimed the call was absent from telemetry.
 
 ## Consequences
 
@@ -289,6 +309,6 @@ ADR does not fabricate them:
 - The read path cannot OOM the 1 Gi supervisor on trace size: it refuses oversized payloads
   honestly (413), bounds fetch+decode concurrency by measured weight, and bounds the whole
   detail/search request path (clone + derive + serialize) by the 2-permit view semaphore;
-  the chart's default `GOMEMLIMIT` (900Mi) is the soft backstop, not the bound.
+  the chart's default `GOMEMLIMIT` (900MiB) is the soft backstop, not the bound.
 - A finished trace is decoded once and then served from an immutable template at ~33 µs/request
   (measured: `BenchmarkSpanTreeReconstructorGetTraceCacheHit`, 2 236 B/op — the clone).

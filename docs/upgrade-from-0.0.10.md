@@ -69,7 +69,7 @@
 |---|---|---|
 | `gateway.*` (new section) | disabled | Gateway API exposition (NGINX Gateway Fabric). |
 | `supervisor.cacheScratch.sizeLimit` | `8Gi` | Size limit of the remote-cache index emptyDir. |
-| `supervisor.gomemlimit` | `""` | Optional `GOMEMLIMIT` env (e.g. `"3Gi"`). |
+| `supervisor.gomemlimit` | `""` | Optional `GOMEMLIMIT` env in a unit Go accepts — an integer with a `B`/`KiB`/`MiB`/`GiB`/`TiB` suffix (e.g. `"3GiB"`) or plain bytes; `"3Gi"`/`"900Mi"` are rejected by the Go runtime and fail the chart render. |
 | `supervisor.config.cache.remote.*` | disabled | Read-through remote cache. |
 | `supervisor.config.checks.*` | disabled | Cloud Checks. |
 | `supervisor.config.workflows.*` | disabled | Dagger-native workflows. |
@@ -150,7 +150,7 @@ Start from your captured values (`helm get values`) and apply:
 | `dataIngress.sessionTimeout` | *(absent)* | `"24h"` (raise if needed) | Only used in `transportServer` mode. |
 | `supervisor.config.fleet.isolation` | *(absent)* | `"per_org"` (recommended) | New default; `"shared"` is deprecated (warns, forbids a second org). |
 | `supervisor.cacheScratch.sizeLimit` | *(absent)* | `"8Gi"` | Remote-cache index scratch. |
-| `supervisor.gomemlimit` | *(absent)* | e.g. `"3Gi"` | Optional; set below the container memory limit. |
+| `supervisor.gomemlimit` | *(absent)* | e.g. `"3GiB"` | Optional; set below the container memory limit. Must use a Go unit (`B`/`KiB`/`MiB`/`GiB`/`TiB` or plain bytes). |
 | `supervisor.config.cache.remote.enabled` | *(absent)* | `true` to enable | Read-through remote cache (engines ≥ `v1.0.0-beta.28`); also set `s3EngineEndpoint` to the S3 host engines dial. |
 | `supervisor.config.checks.enabled` | *(absent)* | `true` to enable Cloud Checks | Job image defaults to the supervisor image (now includes git + runner). |
 | `supervisor.config.workflows.enabled` | *(absent)* | `true` to enable workflows | Same runner defaults. |

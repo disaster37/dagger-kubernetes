@@ -78,7 +78,11 @@ type ExecInfo struct {
 	User     string       `json:"user,omitempty"`
 	Env      []ExecEnvVar `json:"env,omitempty"`
 	ExitCode *int         `json:"exit_code,omitempty"` // nil = still running / unknown
-	Kind     string       `json:"kind,omitempty"`      // exec | service_start | io | call | other
+	Kind     string       `json:"kind,omitempty"`      // exec | entrypoint | service_start | io | call | other
+	// Entrypoint is the argv declared by a withEntrypoint call (the container
+	// entrypoint as the pipeline set it). Empty when the span declares none.
+	// Bounded by the same cap as Args.
+	Entrypoint []string `json:"entrypoint,omitempty"`
 	// Mounts is the cache mounts declared on this span (withMountedCache): the
 	// mount point and sharing mode. Empty when the span declares none.
 	Mounts []MountInfo `json:"mounts,omitempty"`
@@ -339,7 +343,8 @@ func CloneSpanNode(in *SpanNode) *SpanNode {
 	return &out
 }
 
-// cloneExecInfo deep-copies the derived exec view-model (Args/Env slices).
+// cloneExecInfo deep-copies the derived exec view-model (Args/Entrypoint/Env/
+// Mounts slices and the ExitCode pointer).
 func cloneExecInfo(in *ExecInfo) *ExecInfo {
 	if in == nil {
 		return nil
@@ -348,6 +353,10 @@ func cloneExecInfo(in *ExecInfo) *ExecInfo {
 	if in.Args != nil {
 		out.Args = make([]string, len(in.Args))
 		copy(out.Args, in.Args)
+	}
+	if in.Entrypoint != nil {
+		out.Entrypoint = make([]string, len(in.Entrypoint))
+		copy(out.Entrypoint, in.Entrypoint)
 	}
 	if in.Env != nil {
 		out.Env = make([]ExecEnvVar, len(in.Env))

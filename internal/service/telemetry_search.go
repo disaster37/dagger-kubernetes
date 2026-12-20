@@ -85,9 +85,11 @@ func keepsInternalLogs(n *domain.SpanNode) bool {
 }
 
 // HasMeaningfulExec reports whether a span carries an exec view-model worth
-// showing: a command line, env vars, a workdir/user, or an exit code (non-zero,
-// or zero on a failed span). It reads ONLY the already-derived node.Exec and
-// node.Status — it duplicates no derivation — and mirrors
+// showing: a command line, a declared entrypoint, env vars, a workdir/user, or
+// an exit code (non-zero, or zero on a failed span). The entrypoint case keeps
+// an internal Container.withEntrypoint span visible and inside LevelSpanIDs, so
+// its logs are not silently dropped. It reads ONLY the already-derived
+// node.Exec and node.Status — it duplicates no derivation — and mirrors
 // ui/app/utils/spanTree.ts hasMeaningfulExec one-for-one (parity test:
 // telemetry_search_test.go + ui/tests/span-tree.mjs).
 func HasMeaningfulExec(n *domain.SpanNode) bool {
@@ -96,6 +98,9 @@ func HasMeaningfulExec(n *domain.SpanNode) bool {
 	}
 	exec := n.Exec
 	if len(exec.Args) > 0 {
+		return true
+	}
+	if len(exec.Entrypoint) > 0 {
 		return true
 	}
 	if len(exec.Env) > 0 {

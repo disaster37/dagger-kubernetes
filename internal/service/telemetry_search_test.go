@@ -156,6 +156,33 @@ func TestLevelSpanIDsSkipsEmptySpanID(t *testing.T) {
 	}
 }
 
+// TestLevelSpanIDsKeepsInternalEntrypoint proves the entrypoint exception: an
+// internal Container.withEntrypoint span whose derived exec carries an entrypoint
+// stays in scope (so its logs are not dropped) and, being meaningful, also stays
+// visible in the UI tree (hasMeaningfulExec parity). A bare internal span with no
+// user signal stays excluded.
+func TestLevelSpanIDsKeepsInternalEntrypoint(t *testing.T) {
+	leaf := span("leaf", "entry", "Container.withExec", "success", nil)
+	entrypoint := span("entry", "root", "Container.withEntrypoint", "success",
+		map[string]string{"dagger.io/ui.internal": "true"}, leaf)
+	entrypoint.Exec = &domain.ExecInfo{Kind: "entrypoint", Entrypoint: []string{"/runtime"}}
+	bare := span("bare", "root", "internal-noise", "success",
+		map[string]string{"dagger.io/ui.internal": "true"})
+	bare.Exec = &domain.ExecInfo{Kind: "other"}
+	root := span("root", "", "root", "success", nil, entrypoint, bare)
+
+	ids, found := LevelSpanIDs(root, "")
+	if !found {
+		t.Fatal("found = false, want true")
+	}
+	// root + the entrypoint span + its non-internal child; the bare internal span
+	// is excluded.
+	assertIDs(t, ids, []string{"root", "entry", "leaf"})
+	if !HasMeaningfulExec(entrypoint) {
+		t.Fatal("HasMeaningfulExec = false for the internal entrypoint span, want true")
+	}
+}
+
 func TestLevelSpanIDsDeepTree(t *testing.T) {
 	// A chain just under the depth cap is fully walkable.
 	leaf := span("leaf", "n", "leaf", "success", nil)

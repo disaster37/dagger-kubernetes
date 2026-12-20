@@ -122,6 +122,9 @@ export interface MountInfo {
 export interface ExecInfo {
   command: string
   args?: string[]
+  // entrypoint is the argv declared by a withEntrypoint call (the container
+  // entrypoint as the pipeline set it); absent when the span declares none.
+  entrypoint?: string[]
   cwd?: string
   user?: string
   env?: ExecEnvVar[]

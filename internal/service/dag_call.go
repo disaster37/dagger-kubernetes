@@ -20,6 +20,7 @@ const (
 	callArgsNum      = 4 // Call.args (repeated Argument)
 	argNameNum       = 1 // Argument.name
 	argValueNum      = 2 // Argument.value (Literal)
+	literalEnumNum   = 4 // Literal.enum (the enum value's name, e.g. "SHARED")
 	literalStringNum = 7 // Literal.string
 	literalListNum   = 8 // Literal.list
 	listValuesNum    = 1 // List.values (repeated Literal)
@@ -126,8 +127,11 @@ func protoString(fields []protoField, num int) string {
 }
 
 // parseLiteralStrings decodes a callpbv1.Literal into its string values: a
-// scalar string at field 7, or a list at field 8 whose repeated field 1 items
-// each carry a string at field 7. Non-string literals yield no values.
+// scalar string at field 7, an enum at field 4 (whose wire form is the enum
+// value's name, e.g. "SHARED"), or a list at field 8 whose repeated field 1
+// items each carry one of those. Non-string literals (int/bool/float/object
+// references) yield no values. Enum names are surfaced because the derived
+// view-model needs real values such as a cache mount's sharing mode.
 func parseLiteralStrings(data []byte) []string {
 	fields, ok := parseProtoFields(data)
 	if !ok {
@@ -139,7 +143,7 @@ func parseLiteralStrings(data []byte) []string {
 			continue
 		}
 		switch f.num {
-		case literalStringNum:
+		case literalStringNum, literalEnumNum:
 			out = append(out, string(f.bytes))
 		case literalListNum:
 			listFields, ok := parseProtoFields(f.bytes)

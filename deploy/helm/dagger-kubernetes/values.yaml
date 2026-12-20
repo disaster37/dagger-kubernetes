@@ -67,13 +67,18 @@ supervisor:
       cpu: 1000m
       memory: 1Gi
 ## @param supervisor.gomemlimit GOMEMLIMIT for the supervisor container, the Go
-## runtime's soft memory limit. The default (900Mi) sits just under the default
-## 1Gi pod limit and turns transient allocation spikes (large-trace views,
-## OTLP ingest bursts) into GC pressure instead of OOMKills — the soak in
+## runtime's soft memory limit, in a unit the Go runtime accepts: an integer with
+## the B/KiB/MiB/GiB/TiB suffix (e.g. "900MiB"), or plain bytes. The suffix is
+## mandatory when scaling: Go rejects IEC-style "900Mi" AND SI-style "3Gi" at
+## startup with `fatal error: malformed GOMEMLIMIT` (a CrashLoopBackOff — it
+## happened at rev 207), and fractions such as "1.5GiB" are rejected too, so the
+## chart fails the render on anything else. The default (900MiB) sits just under
+## the default 1Gi pod limit and turns transient allocation spikes (large-trace
+## views, OTLP ingest bursts) into GC pressure instead of OOMKills — the soak in
 ## internal/handler measured a 1.2 GiB heap peak under a 30-request large-trace
-## burst when no limit is set. Set to "3Gi" (or "" to disable) on pods with a
-## higher memory limit.
-  gomemlimit: "900Mi"
+## burst when no limit is set. Raise it (e.g. "3GiB") with the pod limit; set ""
+## to disable.
+  gomemlimit: "900MiB"
 ## @param supervisor.cacheScratch.sizeLimit Size limit of the dedicated remote-cache index emptyDir.
   cacheScratch:
     sizeLimit: "8Gi"

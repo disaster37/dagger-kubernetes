@@ -1570,7 +1570,9 @@ single large run cannot OOM the supervisor (1 Gi limit):
   — clone + DeriveExec + enrichment + JSON serialization — so a burst of
   large-trace viewers holds at most 3 trees at once and saturated capacity
   fails honestly with 503. A Go soft memory limit (`GOMEMLIMIT`, chart value
-  `supervisor.gomemlimit`, default 900Mi) turns residual allocation spikes
+  `supervisor.gomemlimit`, default 900MiB — a unit the Go runtime accepts:
+  `900Mi`/`3Gi` abort startup with `fatal error: malformed GOMEMLIMIT`, so the
+  chart fails the render on them) turns residual allocation spikes
   into GC pressure instead of OOMKills; the formula and the measured numbers
   are in
   [ADR-074](design/ADR-074-telemetry-filtering-and-bounded-read-path.md);

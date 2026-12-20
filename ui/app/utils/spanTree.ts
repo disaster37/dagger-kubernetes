@@ -79,11 +79,15 @@ export function visibleChildren(nodes: SpanNode[]): SpanNode[] {
 }
 
 // hasMeaningfulExec reports whether a span carries an exec view-model worth
-// showing (a command, env, workdir/user, or a non-zero/failed exit code).
+// showing (a command, a declared entrypoint, env, workdir/user, or a
+// non-zero/failed exit code). The entrypoint case keeps an internal
+// Container.withEntrypoint span visible so its content is not hidden; it
+// mirrors service.HasMeaningfulExec one-for-one (parity test: span-tree.mjs).
 export function hasMeaningfulExec(n: SpanNode): boolean {
   const exec = n.exec
   if (!exec) return false
   if (exec.args && exec.args.length > 0) return true
+  if (exec.entrypoint && exec.entrypoint.length > 0) return true
   if (exec.env && exec.env.length > 0) return true
   if (exec.cwd) return true
   if (exec.user) return true
@@ -282,6 +286,12 @@ function countSubtree(nodes: SpanNode[]): number {
 export function formatArgv(exec: ExecInfo): string {
   const parts = exec.args && exec.args.length > 0 ? exec.args : exec.command ? [exec.command] : []
   return parts.map(quoteArg).join(' ')
+}
+
+// formatEntrypoint renders a declared withEntrypoint argv for display, quoting
+// like formatArgv so a multi-word entrypoint stays readable and copy-pasteable.
+export function formatEntrypoint(entrypoint: string[]): string {
+  return entrypoint.map(quoteArg).join(' ')
 }
 
 // shellMeta matches characters that need quoting in a POSIX shell word.
