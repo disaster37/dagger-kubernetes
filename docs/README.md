@@ -1561,9 +1561,13 @@ single large run cannot OOM the supervisor (1 Gi limit):
   123 MiB ingested trace is therefore unreachable, not fatal);
 - more than **50 000 span records** or **128 attributes per span** are refused
   with the same honest error rather than silently truncated;
-- concurrent reconstruction is bounded by a weighted semaphore (128 MiB of
-  payload = two maximum-size traces) and raw bodies in flight by two read slots;
-  the formula and the measured numbers are in
+- concurrent reconstruction is bounded by a weighted semaphore: the worst-case
+  response weight (64 MiB) is reserved **before** the Tempo read and traded down
+  to the real body size once known, so at most one maximum-size fetch+decode is
+  in flight (a second one waits holding nothing) and no caller can ever park
+  with an unread or read body outside the budget. A Go soft memory limit
+  (`GOMEMLIMIT`-style, 896 MiB) turns residual allocation spikes into GC
+  pressure instead of OOMKills; the formula and the measured numbers are in
   [ADR-074](design/ADR-074-telemetry-filtering-and-bounded-read-path.md);
 - a **finished** trace (`success`/`failed`/`canceled`) is decoded once and then
   served from an immutable template (deep clone per caller, ~33 µs/request); a

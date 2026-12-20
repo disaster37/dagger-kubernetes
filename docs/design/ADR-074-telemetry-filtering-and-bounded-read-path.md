@@ -83,12 +83,47 @@ dagger.io/dag.pending, wcprof.parent, wcprof.wait., dagger.io/link
 Trailing-dot entries are prefixes and render as anchored `delete_matching_keys` with `[.]`
 character classes (OTTL string literals reject the Go `\.` escape).
 
-### 3. The error guard never depends on attributes present on every span
+### 3. The error guard is ONE ANDed condition (0.108 ORs a conditions list)
 
-A span survives the filter untouched when **any** of these holds: its status is
-`STATUS_CODE_ERROR`, `dagger.io/exec.exitCode` is present, or `exit.code` is present. The
-guard deliberately does **not** use `dagger.io/ui.*` or `wcprof.op.kind`: both appear on
-nearly every span, so guarding on them would make the filter a no-op.
+A span survives the filter untouched when **all** of these hold: its status is not
+`STATUS_CODE_ERROR`, it carries no `dagger.io/exec.exitCode` and no `exit.code`
+attribute, and it carries **no event at all** (`Len(events) == 0`).
+
+Two semantics were verified against `otel/opentelemetry-collector-contrib:0.108.1`
+at runtime (debug exporter + a payload with an ok span, an Error span, a span
+carrying an exit-code attribute, and a span whose only failure signal is a
+"Container exited" event):
+
+- the transform processor evaluates a statement group's `conditions` **list with
+  OR** — the statements run when ANY condition is true. A guard split across
+  list entries therefore protects nothing: with the three clauses as separate
+  entries, the STATUS_CODE_ERROR span **lost** its denylisted attributes. The
+  guard is a single condition with the clauses joined by `and`, which was
+  re-verified to keep the errored span's attributes intact.
+- on the witness trace, all 9 errored spans carry `exception` events and **no**
+  span-level exit-code attribute (the exit code rides on the event), so the
+  `Len(events) == 0` clause is what actually covers failed spans. It widens the
+  guard to every event-carrying span (~0.3 % of the witness, fail-closed and
+  cheap). Events themselves are never deleted: the statements only touch span
+  attributes.
+
+The guard deliberately does **not** use `dagger.io/ui.*` or `wcprof.op.kind`:
+both appear on nearly every span, so guarding on them would make the filter a
+no-op.
+
+### 3b. The log filter is a DROP predicate (0.108 filter drops on match)
+
+The 0.108 filter processor **drops** a record when its condition matches
+(conditions are ORed), not "includes what matches". The rendered condition is
+therefore the drop predicate itself — `IsMatch(body, "^\s*$") and
+(stdio.eof == true in bool or string form)`. The negated form
+(`not (...)`, an include-style rule) inverts the filter and would drop every
+useful stdout/stderr line while keeping the zero-information records — proven
+live with a debug exporter (3 records in: the not()-form emitted the two empty
+records and dropped the real line; the corrected form keeps only the real line).
+`helm template` and the render tests pin the non-negated form, and
+`docker run otel/opentelemetry-collector-contrib:0.108.0 validate` passes on the
+rendered config with both flags ON and OFF.
 
 ### 4. Secret values are protected by contract, not by OTTL
 
@@ -111,9 +146,14 @@ contract, unchanged by this ADR) and is therefore never droppable.
 - refuses a response above `maxTraceResponseBytes` (64 MiB) with `domain.ErrTraceTooLarge`,
   which the handler maps to **413** — a >64 MiB trace is unreachable instead of OOM;
 - caps `maxTraceSpans` (50 000) and `maxSpanAttributes` (128) with the same honest error;
-- bounds concurrency with a **weighted semaphore** (`reconstructWeightBudget`, charged payload
-  bytes, acquired **after** the read so a slow read cannot deadlock the budget) plus
-  `readSlots` bounding raw bodies in flight;
+- bounds concurrency with a **weighted semaphore** (`reconstructWeightBudget`): the
+  worst-case weight (`maxTraceResponseBytes`) is reserved **before** the Tempo read and
+  traded down to the measured body size once known. Reserving only after the read would
+  let any number of concurrent callers each finish reading a 64 MiB body and then park on
+  the limiter with the body in hand — bodies held while waiting would be bounded by
+  nothing but the caller count, which is exactly how a burst of distinct large-trace
+  views OOMs the pod. A caller holds exactly one reservation at a time, so concurrent
+  large traces queue instead of deadlocking;
 - **always** returns a deep `CloneTraceInfo` to each caller, so a caller mutating its view can
   never corrupt another caller's (or the cache's) data;
 - caches reconstructed templates **only for terminal traces** (`success`/`failed`/`canceled`,
@@ -124,20 +164,36 @@ contract, unchanged by this ADR) and is therefore never droppable.
 - collapses concurrent requests for one trace with a singleflight group, so the UI's parallel
   detail+search polls cost one Tempo query and one decode.
 
-The budget formula, with the measured numbers (`BenchmarkSpanTreeReconstructorReconstruct`,
-fixture shaped like the witness's 36 744 records):
+The budget formula, with the measured numbers. The benchmark fixture carries
+**unique span IDs** at the witness's record density (~1.45 KB/record): a fixture
+whose records share one span ID merges into a single node and measures nothing
+about the real tree (that flaw invalidated the first round of numbers). Measured
+after a forced GC, per reconstructed tree:
 
-| payload | live heap (peak) | total alloc | note |
+| payload | retained tree (after GC) | clone per caller | notes |
 |---|---|---|---|
-| 56 MiB (witness-sized) | 155 MiB | 426 MiB | accepted |
-| 64 MiB (`maxTraceResponseBytes`) | 286 MiB | 472 MiB | worst case accepted |
-| 123 MiB (witness's ingested size) | 281 MiB transient, no decode | — | **refused** with `ErrTraceTooLarge` |
+| 56 MiB (witness-sized, 47k spans) | ~66 MiB | ~57 MiB | accepted |
+| 64 MiB (`maxTraceResponseBytes`, 46k spans) | ~75 MiB | ~65 MiB | worst case accepted |
+| 123 MiB (witness's ingested size) | — (transient read buffer only) | — | **refused** with `ErrTraceTooLarge` |
 
-`reconstructWeightBudget = 128 MiB` = exactly two maximum-size payloads:
-`2 × (64 MiB body + 286 MiB tree) ≈ 700 MiB + 128 MiB cache ≈ 828 MiB < 1 Gi`.
-`maxConcurrentTraceReads = 2` keeps the raw-body transient (≈281 MiB while `io.ReadAll` grows
-its buffer) inside the same envelope. A third concurrent maximum-size trace waits — intended
-back-pressure, not an error.
+`estimateTraceBytes` is calibrated against the 56 MiB measurement (64 bytes per
+attribute map entry makes the estimate slightly over-count the real tree, which
+is the safe direction for a byte budget), so the 128 MiB cache budget holds a
+little over one witness-sized tree of real heap.
+
+`reconstructWeightBudget = 64 MiB` = exactly ONE maximum-size payload: with the
+worst-case reservation taken before the read, at most one fetch+decode flight is
+in flight at a time (peak per flight ≈ 64 MiB body + ~75 MiB tree + ≤150 MiB
+transient decode garbage ≈ 290 MiB), every other caller waits holding **no**
+body, and a second concurrent large trace waits — intended back-pressure, not an
+error. Template cache ≤ ~137 MiB + per-caller clones (~57 MiB each, bounded by
+HTTP handler concurrency) keep the steady state well under the 1 Gi pod limit.
+
+As the final guard against transient allocation spikes (decode garbage, a burst
+of concurrent clones), the supervisor sets a **Go soft memory limit**
+(`debug.SetMemoryLimit(896 MiB)` in `cmd/api/main.go`): approaching the pod's
+1 Gi limit turns into GC pressure instead of an OOMKill. The limit is soft — a
+legitimately larger live heap degrades to continuous GC rather than death.
 
 ### 6. User signal is kept, internal spans keep their logs when they carry signal
 
@@ -163,7 +219,7 @@ every protected attribute (`dag.call`, exec argv/env, secret names).
 ### 8. UI: exec and cache-mount detail
 
 `internal/service/exec_info.go` derives `ExecInfo.Mounts` (`path`, `sharing`, `name`) from
-`withMountedCache` occurrences in `dagger.io/dag.call`, capped at 32 mounts. `StepTree.vue`
+`withMountedCache` occurrences in `dagger.io/dag.call` (a span carries one dag.call, so at most one mount per span; the derived values are capped like every other string). `StepTree.vue`
 renders a "Cache mounts (n)" block.
 
 ### Upstream follow-ups (not invented here)

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -93,6 +94,14 @@ func run(c *cli.Context) error {
 	}
 
 	logger := observ.NewLogger(cfg.LogLevel, cfg.LogFormat)
+
+	// Soft memory ceiling for the Go runtime, set well under the supervisor
+	// pod's 1 Gi limit: the trace read path decodes large Tempo payloads
+	// (bounded by design, see ADR-074) and serves deep clones per caller, so
+	// transient allocation spikes must turn into GC pressure instead of an
+	// OOMKill. The bound is soft: if the live heap ever legitimately exceeds
+	// it, the GC simply runs continuously rather than the process dying.
+	debug.SetMemoryLimit(896 << 20)
 
 	logger.WithFields(logrus.Fields{
 		"control_addr":           cfg.Server.ControlAddr,

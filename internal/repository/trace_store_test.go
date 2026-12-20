@@ -408,8 +408,6 @@ func TestTraceTemplateCacheLRUBudget(t *testing.T) {
 func TestExtractSpansEnforcesCaps(t *testing.T) {
 	t.Run("too many spans", func(t *testing.T) {
 		payload := &tempoTrace{}
-		spans := make([]any, 0)
-		_ = spans
 		batch := tempoBatch{}
 		scope := tempoScopeSpans{}
 		for i := 0; i <= maxTraceSpans; i++ {
@@ -479,12 +477,13 @@ func TestWeightedLimiterBounds(t *testing.T) {
 	}
 }
 
-// TestSpanTreeReconstructorReadSlotsBound proves the read-phase bound: the raw
-// Tempo responses in flight are capped, so N concurrent large-trace callers
-// cannot all hold a 64 MiB body at once. (The *decode* phase is bounded by the
-// weighted limiter, unit-tested in TestWeightedLimiterBounds and sized by the
-// Reconstruct benchmark.)
-func TestSpanTreeReconstructorReadSlotsBound(t *testing.T) {
+// TestSpanTreeReconstructorFetchWeightBound proves the read-phase bound: the
+// worst-case weight is reserved BEFORE the Tempo read, so N concurrent
+// distinct-trace callers cannot each hold a large body while waiting for
+// decode capacity. With a limiter budget of one worst-case reservation, the
+// fetches serialize: peak concurrent in-flight handlers is 1, and every
+// waiting caller holds NO body at all.
+func TestSpanTreeReconstructorFetchWeightBound(t *testing.T) {
 	var inFlight, peak atomic.Int32
 	body := strings.Repeat("y", 4<<20) // 4 MiB of padding forces a weight above 1 unit
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -503,9 +502,10 @@ func TestSpanTreeReconstructorReadSlotsBound(t *testing.T) {
 	defer srv.Close()
 
 	r := NewSpanTreeReconstructor(srv.URL)
-	r.readSlots = make(chan struct{}, 1) // exactly one read in flight
+	// A budget of one worst-case reservation makes the bound deterministic
+	// regardless of the production constant's future value.
+	r.limiter = newWeightedLimiter(maxTraceResponseBytes)
 
-	const callers = 3
 	var wg sync.WaitGroup
 	ids := []string{
 		"abcdef0123456789abcdef0123456781",
@@ -523,7 +523,7 @@ func TestSpanTreeReconstructorReadSlotsBound(t *testing.T) {
 	}
 	wg.Wait()
 	if got := peak.Load(); got > 1 {
-		t.Fatalf("peak concurrent fetches = %d, want 1 (weighted budget must serialise)", got)
+		t.Fatalf("peak concurrent fetches = %d, want 1 (worst-case reservation must serialise)", got)
 	}
 }
 
@@ -624,9 +624,12 @@ func TestCloneTraceInfoDeep(t *testing.T) {
 }
 
 // fixtureSpanRecord renders one span record of the fixture trace, in the shape
-// and density of the witness trace's spans (eight attributes, one event, so
-// 56 MiB of payload lands near the witness's 36 744 span records and stays
-// under maxTraceSpans).
+// and density of the witness trace's spans: unique span ID, ~1.45 KB of
+// payload per record, eleven attributes and one event, so a 56 MiB payload
+// lands near the witness's 36 744 span records and stays under maxTraceSpans
+// (50 000). Unique span IDs matter: the witness emits a start and a finish
+// record per operation, but a fixture whose records all share one span ID
+// would merge into a single node and measure nothing about the real tree.
 func fixtureSpanRecord(i int) string {
 	return fmt.Sprintf(`{"traceId":"%s","spanId":"%016x","name":"exec go build ./internal/pkg%d",`+
 		`"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000",`+
@@ -639,6 +642,7 @@ func fixtureSpanRecord(i int) string {
 		`{"key":"dagger.io/exec.exitCode","value":{"intValue":"0"}},`+
 		`{"key":"dagger.io/ui.encapsulated","value":{"boolValue":true}},`+
 		`{"key":"dagger.io/module.name","value":{"stringValue":"github.com/disaster/dagger-kubernetes/ci"}},`+
+		`{"key":"dagger.io/cache.deps","value":{"stringValue":"sha256:5f2c1e9a8b7d6c5f4e3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39"}},`+
 		`{"key":"dagger.io/exec.args","value":{"arrayValue":{"values":[{"stringValue":"go"},{"stringValue":"build"},{"stringValue":"./..."}]}}},`+
 		`{"key":"dagger.io/exec.attempt","value":{"intValue":"1"}},`+
 		`{"key":"dagger.io/cache.structural_inputs","value":{"arrayValue":{"values":[{"stringValue":"sha256:5f2c1e9a8b7d6c5f4e3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d"},{"stringValue":"sha256:a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"}]}}}],`+
@@ -648,8 +652,9 @@ func fixtureSpanRecord(i int) string {
 }
 
 // loadTraceFixture returns a Tempo by-ID payload of sizeMiB megabytes, built by
-// repeating the fixture span record so the requested size is reached without a
-// hand-measured per-span constant.
+// repeating the fixture span record (unique span ID per record, parented by
+// span 0 so the reconstruction forms one real tree) until the requested size
+// is reached without a hand-measured per-span constant.
 func loadTraceFixture(tb testing.TB, sizeMiB int) string {
 	tb.Helper()
 	record := fixtureSpanRecord(0)
@@ -661,7 +666,17 @@ func loadTraceFixture(tb testing.TB, sizeMiB int) string {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString(record)
+		if i == 0 {
+			b.WriteString(record)
+			continue
+		}
+		rec := fixtureSpanRecord(i)
+		// Parent every span to span 0 so the reconstruction links a real
+		// (wide) tree instead of leaving every span parentless.
+		if idx := strings.Index(rec, `"name":`); idx > 0 {
+			rec = rec[:idx] + fmt.Sprintf(`"parentSpanId":"%016x",`, 0) + rec[idx:]
+		}
+		b.WriteString(rec)
 	}
 	b.WriteString(`]}]}]}`)
 	return b.String()

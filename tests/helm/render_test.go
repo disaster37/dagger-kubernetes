@@ -1067,28 +1067,38 @@ func TestRenderedCollectorFilteringEnabled(t *testing.T) {
 	}
 	group, _ := statements[0].(map[string]any)
 	conditions, _ := group["conditions"].([]any)
-	if len(conditions) == 0 {
-		t.Fatal("trace_statements has no error guard conditions")
+	// The 0.108 transform processor ORs the conditions of a statement group
+	// (verified live against otel/opentelemetry-collector-contrib 0.108.1: a
+	// STATUS_CODE_ERROR span lost its denylisted attributes when the clauses
+	// were three separate list entries). The guard MUST therefore be ONE
+	// condition with the clauses ANDed inside it.
+	if len(conditions) != 1 {
+		t.Fatalf("conditions = %v, want exactly one ANDed guard condition", conditions)
 	}
-	joined := ""
-	for _, c := range conditions {
-		if s, ok := c.(string); ok {
-			joined += s + "\n"
-		}
-	}
-	for _, want := range []string{"status.code != STATUS_CODE_ERROR", `attributes["dagger.io/exec.exitCode"] == nil`, `attributes["exit.code"] == nil`} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("error guard %q missing from\n%s", want, joined)
+	cond, _ := conditions[0].(string)
+	for _, want := range []string{
+		"status.code != STATUS_CODE_ERROR and ",
+		`attributes["dagger.io/exec.exitCode"] == nil`,
+		`attributes["exit.code"] == nil`,
+		// Every errored span of the witness trace carries an exception event
+		// and NO span-level exit-code attribute, so the event check is what
+		// actually protects them.
+		"Len(events) == 0",
+	} {
+		if !strings.Contains(cond, want) {
+			t.Fatalf("error guard %q missing from\n%s", want, cond)
 		}
 	}
 	for _, forbidden := range []string{"dagger.io/ui.", "wcprof.op.kind"} {
-		if strings.Contains(joined, forbidden) {
-			t.Fatalf("error guard must not depend on %q (present on nearly every span):\n%s", forbidden, joined)
+		if strings.Contains(cond, forbidden) {
+			t.Fatalf("error guard must not depend on %q (present on nearly every span):\n%s", forbidden, cond)
 		}
 	}
 
-	// A prefix entry becomes an anchored delete_matching_keys with a [.] class
-	// (OTTL string literals reject the Go "\." escape).
+	// A prefix entry becomes an anchored delete_matching_keys with single
+	// character classes ([.] for a dot, [(] for a paren): every regex
+	// metacharacter of the entry is escaped so an operator-supplied entry can
+	// only match its literal form.
 	stmts, _ := group["statements"].([]any)
 	body := ""
 	for _, s := range stmts {
@@ -1106,16 +1116,23 @@ func TestRenderedCollectorFilteringEnabled(t *testing.T) {
 		}
 	}
 
-	// The empty+EOF log filter drops only zero-information records.
+	// The empty+EOF log filter DROPS matching records (the 0.108 filter
+	// processor semantics: a record is dropped when its condition matches), so
+	// the condition must be the drop predicate itself — never its negation,
+	// which would invert the rule and drop every useful log line while
+	// keeping the zero-information ones (proven live with a debug exporter).
 	logRecord, _ := nested(cfg, "processors", "filter/empty_eof_logs", "logs", "log_record").([]any)
 	if len(logRecord) != 1 {
 		t.Fatalf("filter conditions = %v, want one", logRecord)
 	}
-	cond, _ := logRecord[0].(string)
+	logCond, _ := logRecord[0].(string)
 	for _, want := range []string{"IsMatch(body", `attributes["stdio.eof"] == true`} {
-		if !strings.Contains(cond, want) {
-			t.Fatalf("log filter condition %q missing from %q", want, cond)
+		if !strings.Contains(logCond, want) {
+			t.Fatalf("log filter condition %q missing from %q", want, logCond)
 		}
+	}
+	if strings.HasPrefix(strings.TrimSpace(logCond), "not (") {
+		t.Fatalf("log filter condition must be the DROP predicate, not its negation (0.108 filter drops on match): %q", logCond)
 	}
 
 	// A denylisted attribute set is allowed even on a span carrying dag.call: the

@@ -47,27 +47,27 @@ const (
 	// minDecodeWeight is the smallest weight charged to the limiter, so a tiny
 	// trace still occupies one unit instead of being free.
 	minDecodeWeight = 1 << 20
-	// maxConcurrentTraceReads bounds the raw Tempo responses in flight. The
-	// decoded weight is only known after a read, so the read phase needs its own
-	// (unweighted) bound. Measured: a capped 64 MiB body costs ~281 MiB live
-	// while io.ReadAll grows its buffer, so 2 reads in flight plus the decode
-	// budget below stay inside the supervisor's 1 Gi pod.
-	maxConcurrentTraceReads = 2
 	// reconstructWeightBudget is the weight (in bytes of Tempo payload) the
-	// reconstructor admits concurrently. Charged weight = payload bytes, so the
-	// budget is exactly two maximum-size (64 MiB) traces — the measured worst
-	// case per in-flight decode is
+	// reconstructor admits concurrently. Weight is charged BEFORE the read at
+	// the worst case (maxTraceResponseBytes), so a caller can never hold a
+	// 64 MiB body while waiting for decode capacity: with the budget equal to
+	// one maximum-size payload, at most one fetch+decode flight is in flight
+	// at a time and every other caller waits holding nothing.
 	//
-	//	64 MiB body + 182-286 MiB reconstructed tree (GC-timing dependent,
-	//	max observed 286) = ~350 MiB, ×2 = ~700 MiB,
-	//	+ 128 MiB template cache = ~828 MiB < 1 Gi.
+	// Measured (BenchmarkSpanTreeReconstructorReconstruct on a witness-shaped
+	// fixture, unique span IDs): a 56 MiB payload reconstructs into a 47k-node
+	// tree of ~66 MiB live heap (the decoder's transient garbage adds up to
+	// ~150 MiB until the next GC); a 64 MiB payload costs ~75 MiB of tree.
+	// One worst-case flight therefore peaks around
 	//
-	// A third concurrent maximum-size trace would need ~1.05 Gi and is refused
-	// (it waits), which is the intended back-pressure. Measured numbers
-	// (BenchmarkSpanTreeReconstructorReconstruct): 56 MiB payload = 155 MiB live
-	// heap / 426 MiB total alloc; 64 MiB payload = 182-286 MiB live / 472 MiB
-	// total alloc.
-	reconstructWeightBudget = 128 << 20
+	//	64 MiB body + ~75 MiB tree + ~150 MiB transient decode garbage
+	//	≈ 290 MiB,
+	//
+	// well inside the supervisor's 1 Gi pod even together with the 128 MiB
+	// template cache (~137 MiB actual heap, see estimateTraceBytes) and the
+	// per-caller clones (~57 MiB each, bounded by HTTP concurrency and by the
+	// process-wide GOMEMLIMIT set in cmd/api/main.go).
+	reconstructWeightBudget = 64 << 20
 )
 
 // SpanTreeReconstructor turns Tempo's protobuf-JSON trace payload into the
@@ -83,12 +83,11 @@ type SpanTreeReconstructor struct {
 	// response is expensive for Tempo to assemble (memory spikes per query),
 	// so it must not be rebuilt once per caller.
 	group singleflight.Group
-	// limiter bounds the concurrent DECODE weight (see reconstructWeightBudget).
-	// Weight is the measured byte size of the payload about to be decoded.
+	// limiter bounds the concurrent fetch+decode work by the byte weight of
+	// the Tempo payload (see reconstructWeightBudget). The worst-case weight
+	// is reserved BEFORE the read and traded down to the measured body size
+	// once known.
 	limiter *weightedLimiter
-	// readSlots bounds the concurrent Tempo reads, so the raw response bodies in
-	// flight are capped too (the decoded weight is only known after the read).
-	readSlots chan struct{}
 	// cache holds immutable templates of terminal traces only.
 	cache *traceTemplateCache
 	// meta decides whether a trace is terminal. nil disables caching entirely
@@ -104,9 +103,8 @@ func NewSpanTreeReconstructor(tempoURL string) *SpanTreeReconstructor {
 		httpClient: &http.Client{
 			Timeout: tempoQueryTimeout,
 		},
-		limiter:   newWeightedLimiter(reconstructWeightBudget),
-		readSlots: make(chan struct{}, maxConcurrentTraceReads),
-		cache:     newTraceTemplateCache(templateCacheBudget),
+		limiter: newWeightedLimiter(reconstructWeightBudget),
+		cache:   newTraceTemplateCache(templateCacheBudget),
 	}
 }
 
@@ -184,19 +182,28 @@ func (r *SpanTreeReconstructor) isTerminal(ctx context.Context, traceID string) 
 // fetchTrace queries Tempo once and reconstructs the span tree, under the
 // weighted limiter and the payload caps.
 func (r *SpanTreeReconstructor) fetchTrace(ctx context.Context, traceID string) (*domain.TraceInfo, error) {
-	// The raw read is bounded by a slot (the decoded weight is unknown yet), then
-	// the measured weight is reserved for the decode, which is where the heap
-	// actually spikes. Reserving after the read keeps the acquire order total: a
-	// caller never holds one reservation while waiting for another, so two
-	// concurrent large traces can never deadlock each other.
-	select {
-	case r.readSlots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, fmt.Errorf("acquire trace read slot: %w", ctx.Err())
+	// The weight is reserved BEFORE the read, at the worst case
+	// (maxTraceResponseBytes): a body's real size is only known after it has
+	// been read, so reserving only after the read would let any number of
+	// concurrent callers each finish reading a 64 MiB body and then park on
+	// the limiter with the body in hand — bodies held while waiting would be
+	// bounded by nothing but the caller count and each one counts against the
+	// pod's memory exactly like a decode (that is how a burst of distinct
+	// large-trace views OOMs the supervisor). Once the real size is known the
+	// reservation is traded down to it, releasing the difference for other
+	// callers. A caller holds exactly one reservation at a time — there is no
+	// second acquire while holding one — so concurrent large traces queue
+	// instead of deadlocking.
+	if err := r.limiter.acquire(ctx, maxTraceResponseBytes); err != nil {
+		return nil, fmt.Errorf("acquire trace slot: %w", err)
 	}
+	// acquire clamps a request larger than the whole budget; mirror that clamp
+	// on the trade-down below so the released amount always matches what was
+	// actually charged (an over-release would corrupt the limiter's inUse).
+	reserve := min(maxTraceResponseBytes, r.limiter.budget)
 	body, err := r.readTrace(ctx, traceID)
-	<-r.readSlots
 	if err != nil {
+		r.limiter.release(reserve)
 		return nil, err
 	}
 
@@ -204,10 +211,11 @@ func (r *SpanTreeReconstructor) fetchTrace(ctx context.Context, traceID string) 
 	if weight < minDecodeWeight {
 		weight = minDecodeWeight
 	}
-	if err := r.limiter.acquire(ctx, weight); err != nil {
-		return nil, fmt.Errorf("acquire trace slot: %w", err)
-	}
-	defer r.limiter.release(weight)
+	// Give back the difference between the worst case and the measured body
+	// size, so a small trace only occupies its real weight while decoding.
+	held := min(weight, reserve)
+	r.limiter.release(reserve - held)
+	defer r.limiter.release(held)
 
 	return decodeTrace(traceID, body)
 }
@@ -478,14 +486,15 @@ func extractSpans(payload *tempoTrace) ([]*domain.SpanNode, error) {
 	var spans []*domain.SpanNode
 	for _, batch := range payload.Batches {
 		for _, scopeSpan := range batch.ScopeSpans {
-			for _, span := range scopeSpan.Spans {
+			for i := range scopeSpan.Spans {
+				span := &scopeSpan.Spans[i]
 				if len(spans) >= maxTraceSpans {
 					return nil, fmt.Errorf("tempo trace carries more than %d spans: %w", maxTraceSpans, domain.ErrTraceTooLarge)
 				}
 				if len(span.Attributes) > maxSpanAttributes {
 					return nil, fmt.Errorf("span %s carries %d attributes (cap %d): %w", span.SpanID, len(span.Attributes), maxSpanAttributes, domain.ErrTraceTooLarge)
 				}
-				if node := spanToNode(&span); node != nil {
+				if node := spanToNode(span); node != nil {
 					spans = append(spans, node)
 				}
 			}
@@ -557,6 +566,59 @@ func spanToNode(s *tempoSpan) *domain.SpanNode {
 	node.Events = parseSpanEvents(s.Events)
 
 	return node
+}
+
+// tempoTrace is the subset of Tempo's protobuf-JSON trace response the read
+// path needs.
+type tempoTrace struct {
+	Batches []tempoBatch `json:"batches"`
+}
+
+type tempoBatch struct {
+	ScopeSpans []tempoScopeSpans `json:"scopeSpans"`
+}
+
+type tempoScopeSpans struct {
+	Spans []tempoSpan `json:"spans"`
+}
+
+type tempoSpan struct {
+	TraceID           string          `json:"traceId"`
+	SpanID            string          `json:"spanId"`
+	ParentSpanID      string          `json:"parentSpanId"`
+	Name              string          `json:"name"`
+	StartTimeUnixNano string          `json:"startTimeUnixNano"`
+	EndTimeUnixNano   string          `json:"endTimeUnixNano"`
+	Attributes        []tempoKeyValue `json:"attributes"`
+	Events            []tempoEvent    `json:"events"`
+	Status            tempoSpanStatus `json:"status"`
+}
+
+type tempoSpanStatus struct {
+	Code json.RawMessage `json:"code"`
+}
+
+type tempoEvent struct {
+	Name         string          `json:"name"`
+	TimeUnixNano string          `json:"timeUnixNano"`
+	Attributes   []tempoKeyValue `json:"attributes"`
+}
+
+type tempoKeyValue struct {
+	Key   string        `json:"key"`
+	Value tempoAnyValue `json:"value"`
+}
+
+type tempoAnyValue struct {
+	StringValue *string          `json:"stringValue"`
+	BoolValue   *bool            `json:"boolValue"`
+	IntValue    json.RawMessage  `json:"intValue"`
+	DoubleValue *float64         `json:"doubleValue"`
+	ArrayValue  *tempoArrayValue `json:"arrayValue"`
+}
+
+type tempoArrayValue struct {
+	Values []tempoAnyValue `json:"values"`
 }
 
 // statusCode returns the mapped status of the decoded OTLP status. It accepts
@@ -663,59 +725,6 @@ func parseSpanEvents(events []tempoEvent) []domain.SpanEvent {
 		return nil
 	}
 	return out
-}
-
-// tempoTrace is the subset of Tempo's protobuf-JSON trace response the read
-// path needs.
-type tempoTrace struct {
-	Batches []tempoBatch `json:"batches"`
-}
-
-type tempoBatch struct {
-	ScopeSpans []tempoScopeSpans `json:"scopeSpans"`
-}
-
-type tempoScopeSpans struct {
-	Spans []tempoSpan `json:"spans"`
-}
-
-type tempoSpan struct {
-	TraceID           string          `json:"traceId"`
-	SpanID            string          `json:"spanId"`
-	ParentSpanID      string          `json:"parentSpanId"`
-	Name              string          `json:"name"`
-	StartTimeUnixNano string          `json:"startTimeUnixNano"`
-	EndTimeUnixNano   string          `json:"endTimeUnixNano"`
-	Attributes        []tempoKeyValue `json:"attributes"`
-	Events            []tempoEvent    `json:"events"`
-	Status            tempoSpanStatus `json:"status"`
-}
-
-type tempoSpanStatus struct {
-	Code json.RawMessage `json:"code"`
-}
-
-type tempoEvent struct {
-	Name         string          `json:"name"`
-	TimeUnixNano string          `json:"timeUnixNano"`
-	Attributes   []tempoKeyValue `json:"attributes"`
-}
-
-type tempoKeyValue struct {
-	Key   string        `json:"key"`
-	Value tempoAnyValue `json:"value"`
-}
-
-type tempoAnyValue struct {
-	StringValue *string          `json:"stringValue"`
-	BoolValue   *bool            `json:"boolValue"`
-	IntValue    json.RawMessage  `json:"intValue"`
-	DoubleValue *float64         `json:"doubleValue"`
-	ArrayValue  *tempoArrayValue `json:"arrayValue"`
-}
-
-type tempoArrayValue struct {
-	Values []tempoAnyValue `json:"values"`
 }
 
 // weightedLimiter bounds concurrent work by a byte weight. It is a small
@@ -837,14 +846,19 @@ func (c *traceTemplateCache) put(traceID string, tmpl *domain.TraceInfo) {
 
 // estimateTraceBytes approximates the heap footprint of a reconstructed trace so
 // the cache can be budgeted in bytes rather than entries. The estimate counts
-// the string payloads plus a fixed per-object overhead.
+// the string payloads plus a fixed per-object overhead; the per-attribute
+// overhead is calibrated against a measured witness-shaped reconstruction
+// (46 976 unique spans, 9 attributes each): with 48 bytes per map entry the
+// estimate ran ~7 % under the measured tree, so 64 bytes per entry makes the
+// estimate slightly conservative (over-counting is safe for a budget: the
+// cache then holds a little less than the nominal budget of real heap).
 func estimateTraceBytes(tmpl *domain.TraceInfo) int64 {
 	if tmpl == nil {
 		return 0
 	}
 	const (
 		nodeOverhead      = 240 // SpanNode struct + slice headers
-		attrOverhead      = 48  // map bucket entry
+		attrOverhead      = 64  // map bucket entry incl. growth slack
 		eventOverhead     = 64
 		execOverhead      = 96
 		envOverhead       = 64

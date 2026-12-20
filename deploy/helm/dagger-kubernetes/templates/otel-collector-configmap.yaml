@@ -53,52 +53,69 @@ handleOTel) and the S3 archive keeps the raw copy. */}}
 {{- end }}
 {{- end }}
 {{- /* Build the OTTL statements: an exact key becomes delete_key, a prefix
-(ending in ".") becomes delete_matching_keys on an anchored regex. Dots are
-written as the single-character class [.] because OTTL string literals reject
-the Go-style "\." escape. */}}
+(ending in ".) becomes delete_matching_keys on an anchored regex. EVERY regex
+metacharacter of the entry is escaped into a single-character class ([.] for a
+dot, [(] for a paren, ...) so an operator-supplied entry can only ever match
+its literal form and can never widen the match into something else. */}}
 {{- $statements := list }}
 {{- range $key := $denylist }}
 {{- if hasSuffix "." $key }}
-{{- $pattern := printf "^%s" (replace "." "[.]" $key) }}
+{{- $pattern := printf "^%s" (regexReplaceAll "([\\\\^$.|?*+()\\[\\]{}])" $key "[$1]") }}
 {{- $statements = append $statements (printf "delete_matching_keys(attributes, \"%s\")" $pattern) }}
 {{- else }}
 {{- $statements = append $statements (printf "delete_key(attributes, \"%s\")" $key) }}
 {{- end }}
 {{- end }}
 {{- /* The only class-A guard OTTL can express per span: never touch a span that
-carries a failure signal. It protects (a) status code Error, (b) any span
-carrying an exit code, (c) exception/"Container exited" events, which the Dagger
-engine always reports together with one of the previous two. ui.* and
-wcprof.op.kind are present on nearly every span, so they must NEVER be used as a
-span guard. */}}
-{{- $errorGuard := list
-  "status.code != STATUS_CODE_ERROR"
-  "attributes[\"dagger.io/exec.exitCode\"] == nil"
-  "attributes[\"exit.code\"] == nil"
-}}
+carries a failure signal. CRITICAL SEMANTICS, verified against
+otel/opentelemetry-collector-contrib 0.108.1 at runtime: the transform
+processor evaluates the ` + Q + Q + `conditions` + Q + Q + ` list of a statement group with OR
+(the statements run when ANY condition is true), so a safe-to-filter guard
+MUST be ONE condition with the protective clauses joined by ` + Q + Q + `and` + Q + Q + `.
+Splitting the clauses into a list makes the guard a no-op and deletes
+attributes from errored spans too (proven live: a STATUS_CODE_ERROR span lost
+its denylisted attributes with the list form and keeps them with the single
+AND form). The guard protects (a) status code Error, (b) any span carrying
+an exit-code attribute, and (c) any span carrying an event at all: measured
+on the witness trace, all 9 errored spans carry exception events and NO
+span-level exit-code attribute, so the event check is what actually covers
+them; event-carrying spans are ~0.3% of the witness, so the wider check is
+fail-closed and cheap. ui.* and wcprof.op.kind are present on nearly every
+span, so they must NEVER be used as a span guard. */}}
+{{- $errorGuard := "status.code != STATUS_CODE_ERROR and attributes[\"dagger.io/exec.exitCode\"] == nil and attributes[\"exit.code\"] == nil and Len(events) == 0" }}
 {{- $_ := set $config "processors" (($config.processors) | default dict) }}
 {{- $processors := $config.processors }}
 {{- $tracesExtra := list }}
 {{- $logsExtra := list }}
 {{- if gt (len $denylist) 0 }}
-{{- $_ := set $processors "transform/traces_filter" (dict "error_mode" "ignore" "trace_statements" (list (dict "context" "span" "conditions" $errorGuard "statements" $statements))) }}
+{{- $_ := set $processors "transform/traces_filter" (dict "error_mode" "ignore" "trace_statements" (list (dict "context" "span" "conditions" (list $errorGuard) "statements" $statements))) }}
 {{- $tracesExtra = append $tracesExtra "transform/traces_filter" }}
 {{- end }}
 {{- if $dropEmptyEof }}
 {{- /* Drop only records that carry NO information: an empty body AND the
-stdio.eof end-of-stream marker. The engine sends stdio.eof as an OTLP bool, but a
-string form is tolerated so a future serializer change cannot silence the rule
-(OCaml/Go type mismatch would otherwise error every record). */}}
-{{- $_ := set $processors "filter/empty_eof_logs" (dict "error_mode" "ignore" "logs" (dict "log_record" (list "not (IsMatch(body, \"^\\\\s*$\") and (attributes[\"stdio.eof\"] == true or (IsString(attributes[\"stdio.eof\"]) and attributes[\"stdio.eof\"] == \"true\")))"))) }}
+stdio.eof end-of-stream marker. SEMANTICS, verified against
+otel/opentelemetry-collector-contrib 0.108.1 at runtime: the filter
+processor DROPS a record when its condition list matches (conditions are
+ORed), so the condition must be the DROP predicate itself — wrapping it in
+not(...) inverts the rule and would drop every USEFUL log line while keeping
+the zero-information ones (proven live with a debug exporter: the not()-form
+kept the empty records and dropped the real stdout). The engine sends
+stdio.eof as an OTLP bool, but a string form is tolerated so a future
+serializer change cannot silence the rule. */}}
+{{- $_ := set $processors "filter/empty_eof_logs" (dict "error_mode" "ignore" "logs" (dict "log_record" (list "IsMatch(body, \"^\\\\s*$\") and (attributes[\"stdio.eof\"] == true or (IsString(attributes[\"stdio.eof\"]) and attributes[\"stdio.eof\"] == \"true\"))"))) }}
 {{- $logsExtra = append $logsExtra "filter/empty_eof_logs" }}
 {{- end }}
-{{- /* Insert the conditional processors immediately before `batch` (and thus
-after memory_limiter) in the affected pipelines. */}}
+{{- /* Insert the conditional processors immediately before "batch" (and thus
+after memory_limiter) in the affected pipelines. FAIL CLOSED: a pipeline that
+needs a conditional processor but carries no "batch" would silently lose its
+filtering rules (a configured-but-unwired processor is valid for the
+collector), so the chart refuses to render instead. */}}
 {{- range $name, $pipeline := $config.service.pipelines }}
 {{- $extras := list }}
 {{- if eq $name "traces" }}{{ $extras = $tracesExtra }}{{ end }}
 {{- if eq $name "logs" }}{{ $extras = $logsExtra }}{{ end }}
 {{- if gt (len $extras) 0 }}
+{{- if not (has "batch" $pipeline.processors) }}{{- fail (printf "pipeline %q needs a filtering processor but has no batch processor to anchor it" $name) }}{{- end }}
 {{- $ordered := list }}
 {{- range $proc := $pipeline.processors }}
 {{- if eq $proc "batch" }}
