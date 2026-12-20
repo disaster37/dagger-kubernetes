@@ -1266,7 +1266,7 @@ func TestRenderedSupervisorGomemlimit(t *testing.T) {
 // mirrors the runtime: an integer with a B/KiB/MiB/GiB/TiB suffix, or plain
 // bytes; IEC/SI shortcuts ("900Mi", "3Gi") and fractions ("1.5GiB") are fatal.
 func TestRenderedSupervisorGomemlimitRejectsInvalidUnit(t *testing.T) {
-	for _, value := range []string{"900Mi", "3Gi", "1000M", "1.5GiB", "900 MiB", "900mb", "-1GiB"} {
+	for _, value := range []string{"900Mi", "3Gi", "1000M", "1.5GiB", "900 MiB", "900mb", "-1GiB", "OFF", "Off", "0off", "offB", "1PiB", "1KB"} {
 		t.Run(value, func(t *testing.T) {
 			out := renderErr(t, "--set", "supervisor.gomemlimit="+value)
 			if !strings.Contains(out, "supervisor.gomemlimit") || !strings.Contains(out, "Go runtime accepts") {
@@ -1275,7 +1275,13 @@ func TestRenderedSupervisorGomemlimitRejectsInvalidUnit(t *testing.T) {
 		})
 	}
 
-	for _, value := range []string{"900MiB", "3GiB", "1KiB", "512B", "1073741824"} {
+	// The accepted set matches the Go runtime exactly (verified against
+	// go1.27): integers with an optional leading '+', the five IEC suffixes or
+	// plain bytes, and the lowercase keyword "off" (disable).
+	// Note: "+1073741824" is intentionally absent here — helm --set parses it
+	// as an int and re-renders it without the '+'; the string form "+900MiB"
+	// covers the leading-plus grammar.
+	for _, value := range []string{"900MiB", "3GiB", "1KiB", "512B", "1073741824", "off", "+900MiB", "0900MiB"} {
 		t.Run("accepts/"+value, func(t *testing.T) {
 			docs := render(t, "--set", "supervisor.gomemlimit="+value)
 			if got, ok := supervisorGomemlimit(t, docs); !ok || got != value {

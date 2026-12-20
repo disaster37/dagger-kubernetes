@@ -71,11 +71,16 @@ spec:
             {{- if .Values.supervisor.gomemlimit }}
             {{- /* Fail closed on a unit the Go runtime would reject at startup
                    (`fatal error: malformed GOMEMLIMIT` -> CrashLoopBackOff, as seen
-                   at rev 207 with "900Mi"): Go accepts an integer with a
-                   B/KiB/MiB/GiB/TiB suffix or plain bytes, and no fractions. */}}
+                   at rev 207 with "900Mi"). The regex matches Go's accepted
+                   grammar exactly (verified against go1.27, runtime/debug
+                   SetMemoryLimit docs): an integer — optionally with a leading
+                   '+' — with a B/KiB/MiB/GiB/TiB suffix or plain bytes, or the
+                   lowercase keyword `off` (disable); fractions, SI units (KB/MB),
+                   PiB/EiB and any other casing are rejected by the runtime, so
+                   the chart rejects them at render time. */}}
             {{- $gomemlimit := toString .Values.supervisor.gomemlimit }}
-            {{- if not (regexMatch "^[0-9]+(B|KiB|MiB|GiB|TiB)?$" $gomemlimit) }}
-            {{- fail (printf "supervisor.gomemlimit %q is not a value the Go runtime accepts: use an integer with a B/KiB/MiB/GiB/TiB suffix (e.g. \"900MiB\", never \"900Mi\" or \"3Gi\") or plain bytes, or set it empty to disable" $gomemlimit) }}
+            {{- if not (regexMatch "^(\\+?[0-9]+(B|KiB|MiB|GiB|TiB)?|off)$" $gomemlimit) }}
+            {{- fail (printf "supervisor.gomemlimit %q is not a value the Go runtime accepts: use an integer with a B/KiB/MiB/GiB/TiB suffix (e.g. \"900MiB\", never \"900Mi\" or \"3Gi\"), plain bytes, the keyword \"off\" to disable, or set the value empty to omit the env" $gomemlimit) }}
             {{- end }}
             - name: GOMEMLIMIT
               value: {{ $gomemlimit | quote }}

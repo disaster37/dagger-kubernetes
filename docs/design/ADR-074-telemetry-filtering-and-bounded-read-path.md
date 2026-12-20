@@ -274,6 +274,21 @@ The `sharing` mode is an **enum literal** in the dagql argument (Literal field 4
 point. A call that omits `sharing` (the engine default, `LOCKED`) renders no sharing value —
 nothing is inferred.
 
+**Known pre-existing UI behavior (not introduced by this branch, kept visible so
+it is not lost):** during the shim-based UI proof, an expand-all drill followed by
+a live refresh once rendered an empty tree ("No steps for this level"). Analysis:
+`visibleChildren` and the internal-span folding are byte-identical to the
+pre-branch revision, `hasMeaningfulExec` only gained the additive entrypoint
+clause, and the `watch(root)` focus re-resolution + debounced refresh machinery
+predates this branch — so a zoom into a node whose children are all
+internal-without-signal legitimately renders the empty state. In the shim the
+effect was amplified because the live backend does not emit the new
+`exec.entrypoint`/`exec.mounts` fields yet (the spans folded away entirely).
+Mandatory follow-up (part of the post-deploy Playwright run, which must use the
+deployed backend, no shim): expand-all + live-refresh on a running trace; if the
+empty state still appears while the breadcrumb resolves, file a dedicated UI fix
+for the `watch(root)` re-resolution, separate from this ADR.
+
 `withEntrypoint` is derived the same way: the declared argv rides the call's `args` list
 (`Container.withEntrypoint(["/runtime"])` → `["/runtime"]`), so `ExecInfo.Entrypoint` shows the
 entrypoint content the pipeline set, bounded by the same cap as `Args` and rendered next to the

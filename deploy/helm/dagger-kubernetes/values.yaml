@@ -68,7 +68,8 @@ supervisor:
       memory: 1Gi
 ## @param supervisor.gomemlimit GOMEMLIMIT for the supervisor container, the Go
 ## runtime's soft memory limit, in a unit the Go runtime accepts: an integer with
-## the B/KiB/MiB/GiB/TiB suffix (e.g. "900MiB"), or plain bytes. The suffix is
+## the B/KiB/MiB/GiB/TiB suffix (e.g. "900MiB"), plain bytes, or the lowercase
+## keyword "off" (disable — same as leaving the value empty). The suffix is
 ## mandatory when scaling: Go rejects IEC-style "900Mi" AND SI-style "3Gi" at
 ## startup with `fatal error: malformed GOMEMLIMIT` (a CrashLoopBackOff — it
 ## happened at rev 207), and fractions such as "1.5GiB" are rejected too, so the
