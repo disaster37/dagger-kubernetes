@@ -186,14 +186,55 @@ worst-case reservation taken before the read, at most one fetch+decode flight is
 in flight at a time (peak per flight ≈ 64 MiB body + ~75 MiB tree + ≤150 MiB
 transient decode garbage ≈ 290 MiB), every other caller waits holding **no**
 body, and a second concurrent large trace waits — intended back-pressure, not an
-error. Template cache ≤ ~137 MiB + per-caller clones (~57 MiB each, bounded by
-HTTP handler concurrency) keep the steady state well under the 1 Gi pod limit.
+error. When the upstream declares the size, an oversized response is also
+refused from `Content-Length` **before** reading, so a hammering client cannot
+turn the read cap into a 64 MiB-per-request garbage generator.
+
+The repository limiter bounds **fetch+decode only** — it is released the moment
+`GetTrace` returns, while the handler still holds the tree (clone ~57 MiB) plus
+the JSON response buffer (~60 MiB) plus marshal garbage. The trace
+detail/search handlers therefore add a **view semaphore**
+(`defaultMaxTraceViews = 2` permits, `internal/handler`): a permit is acquired
+**before** `GetTrace` — so the singleflight owner always holds one, a waiter
+never waits on a permit held by its own flight's waiters, and there is no
+permit cycle — and held for the WHOLE request path (clone + `DeriveExec` +
+enrichment + serialization). On the search path the permit is released right
+after the tree's last use (before the Loki round-trip), so a slow log search
+does not pin large-trace capacity. Saturated capacity queues briefly (queued
+callers hold nothing) and then fails honestly with **503**, never piling trees.
+
+**Full-path soak** (`TestTraceDetailSearchSoakBoundedMemory`, the real handler
++ real reconstructor + a stub Tempo serving a 56 MiB witness-shaped tree):
+10 concurrent detail + 10 concurrent search on the same trace, plus 10
+concurrent detail requests for a 66 MiB trace refused with 413:
+
+| metric | measured |
+|---|---|
+| peak permits held | 2 (the bound held; none leaked) |
+| peak heap | 791-833 MiB over 4 runs, under the 900 MiB soft limit |
+| peak RSS (test process, incl. 122 MiB of test fixtures) | ~931-934 MiB |
+| total allocation / request (incl. the first fetch + marshal garbage) | ~215-230 MiB |
+
+With 3 permits the same burst peaked at 960 MiB heap — a measurable overshoot
+of the soft limit — which is why the default is 2 (a user's pipeline view polls
+detail+search together, exactly 2 permits).
 
 As the final guard against transient allocation spikes (decode garbage, a burst
-of concurrent clones), the supervisor sets a **Go soft memory limit**
-(`debug.SetMemoryLimit(896 MiB)` in `cmd/api/main.go`): approaching the pod's
-1 Gi limit turns into GC pressure instead of an OOMKill. The limit is soft — a
-legitimately larger live heap degrades to continuous GC rather than death.
+of concurrent clones and JSON marshal buffers), the chart sets a **Go soft memory
+limit** on the supervisor container (`GOMEMLIMIT`, chart value
+`supervisor.gomemlimit`, default **900Mi** just under the default 1Gi pod
+limit). Nothing is hardcoded in the process: the Go runtime reads the env var
+natively, the value stays per-environment configurable, and the caps, the
+weight budget and the view semaphore remain the primary bounds. The limit is
+soft — a legitimately larger live heap degrades to continuous GC rather than
+death. Without it, the same soak peaked at **1193 MiB heap / 1397 MiB RSS**:
+the lazy default GC does not keep up with a large-trace burst.
+
+Residual, documented: `forge.go` (check-run test derivation) and the `logs.go`
+legacy window fallback also call `GetTrace` outside the view semaphore; they
+hold one tree at a time per request, never serialize the tree, and are not
+bursty endpoints, but a sustained large-trace storm on those paths is bounded
+only by HTTP concurrency + GOMEMLIMIT.
 
 ### 6. User signal is kept, internal spans keep their logs when they carry signal
 
@@ -246,6 +287,8 @@ ADR does not fabricate them:
   scope: they need an explicit upstream marker to be safe.
 - Retention is unchanged by this ADR (Tempo/Loki/history at 48 h, chart generic default 720 h).
 - The read path cannot OOM the 1 Gi supervisor on trace size: it refuses oversized payloads
-  honestly (413) and bounds concurrency by measured weight.
+  honestly (413), bounds fetch+decode concurrency by measured weight, and bounds the whole
+  detail/search request path (clone + derive + serialize) by the 2-permit view semaphore;
+  the chart's default `GOMEMLIMIT` (900Mi) is the soft backstop, not the bound.
 - A finished trace is decoded once and then served from an immutable template at ~33 µs/request
   (measured: `BenchmarkSpanTreeReconstructorGetTraceCacheHit`, 2 236 B/op — the clone).

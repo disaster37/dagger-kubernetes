@@ -1204,3 +1204,49 @@ func TestRenderedCollectorRetentionUnchanged(t *testing.T) {
 		t.Fatal("collector relay config must not carry retention keys")
 	}
 }
+
+// supervisorEnvValue returns the value of the named env var on the supervisor
+// container, or "" when the variable is not rendered.
+func supervisorEnvValue(t *testing.T, docs []map[string]any, name string) (string, bool) {
+	t.Helper()
+	sts := findSupervisorStatefulSet(t, docs)
+	containers, _ := nested(sts, "spec", "template", "spec", "containers").([]any)
+	if len(containers) == 0 {
+		t.Fatal("supervisor StatefulSet has no containers")
+	}
+	container, _ := containers[0].(map[string]any)
+	env, _ := container["env"].([]any)
+	for _, raw := range env {
+		e, _ := raw.(map[string]any)
+		if e["name"] == name {
+			v, _ := e["value"].(string)
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// TestRenderedSupervisorGomemlimit pins the supervisor's GOMEMLIMIT wiring:
+// the Go runtime's soft memory limit is the backstop that turns transient
+// large-trace allocation spikes into GC pressure instead of OOMKills, so it
+// must be set by default (just under the default 1Gi pod limit) and stay
+// overridable/disablable through supervisor.gomemlimit.
+func TestRenderedSupervisorGomemlimit(t *testing.T) {
+	docs := render(t)
+	got, ok := supervisorEnvValue(t, docs, "GOMEMLIMIT")
+	if !ok || got != "900Mi" {
+		t.Fatalf("GOMEMLIMIT = %q (rendered=%v), want the 900Mi default", got, ok)
+	}
+
+	// Explicit override wins.
+	docs = render(t, "--set", "supervisor.gomemlimit=3Gi")
+	if got, _ := supervisorEnvValue(t, docs, "GOMEMLIMIT"); got != "3Gi" {
+		t.Fatalf("GOMEMLIMIT = %q, want 3Gi override", got)
+	}
+
+	// Empty value removes the env entirely (Go runtime default: no soft limit).
+	docs = render(t, "--set", "supervisor.gomemlimit=")
+	if _, ok := supervisorEnvValue(t, docs, "GOMEMLIMIT"); ok {
+		t.Fatal("GOMEMLIMIT must not be rendered when supervisor.gomemlimit is empty")
+	}
+}

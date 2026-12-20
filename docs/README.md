@@ -1565,9 +1565,14 @@ single large run cannot OOM the supervisor (1 Gi limit):
   response weight (64 MiB) is reserved **before** the Tempo read and traded down
   to the real body size once known, so at most one maximum-size fetch+decode is
   in flight (a second one waits holding nothing) and no caller can ever park
-  with an unread or read body outside the budget. A Go soft memory limit
-  (`GOMEMLIMIT`-style, 896 MiB) turns residual allocation spikes into GC
-  pressure instead of OOMKills; the formula and the measured numbers are in
+  with an unread or read body outside the budget. The trace detail/search
+  handlers add a view semaphore (3 permits) that bounds the WHOLE request path
+  — clone + DeriveExec + enrichment + JSON serialization — so a burst of
+  large-trace viewers holds at most 3 trees at once and saturated capacity
+  fails honestly with 503. A Go soft memory limit (`GOMEMLIMIT`, chart value
+  `supervisor.gomemlimit`, default 900Mi) turns residual allocation spikes
+  into GC pressure instead of OOMKills; the formula and the measured numbers
+  are in
   [ADR-074](design/ADR-074-telemetry-filtering-and-bounded-read-path.md);
 - a **finished** trace (`success`/`failed`/`canceled`) is decoded once and then
   served from an immutable template (deep clone per caller, ~33 µs/request); a

@@ -858,6 +858,7 @@ subchart values.
 | `supervisor.resources.requests.memory` | string | `256Mi` | Supervisor memory request. |
 | `supervisor.resources.limits.cpu` | string | `1000m` | Supervisor CPU limit. |
 | `supervisor.resources.limits.memory` | string | `1Gi` | Supervisor memory limit. |
+| `supervisor.gomemlimit` | string | `"900Mi"` | `GOMEMLIMIT` env on the supervisor container: the Go runtime's soft memory limit. The default sits just under the default 1Gi pod limit and turns transient allocation spikes (large-trace views, OTLP bursts) into GC pressure instead of OOMKills — the handler's view semaphore and the repository's read caps/budget remain the primary bounds. Raise it (e.g. `3Gi`) when the pod memory limit is raised; set `""` to disable. |
 | `supervisor.persistence.enabled` | bool | `true` | Enable a per-pod PVC for the Raft data directory (StatefulSet volumeClaimTemplate). disabled = emptyDir (dev only). |
 | `supervisor.persistence.storageClass` | string | `""` | StorageClass for the supervisor PVC (empty = cluster default). |
 | `supervisor.persistence.size` | string | `2Gi` | PVC size for each supervisor pod's Raft data directory. |

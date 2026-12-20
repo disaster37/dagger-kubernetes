@@ -62,6 +62,32 @@ const (
 
 	defaultMaxDataConnections = 2048 // concurrent data-plane connections (M4).
 
+	// defaultMaxTraceViews bounds the number of trace-view requests (the
+	// detail and search endpoints) that may hold a reconstructed span tree at
+	// the same time, across the WHOLE request path: repository GetTrace
+	// (fetch+decode or template clone) + DeriveExec/DeriveTests + trace_meta
+	// enrichment + the JSON serialization of the tree. The repository's own
+	// weighted limiter only bounds the fetch+decode phase — it is released
+	// before the handler's derivation and serialization work runs, so without
+	// this semaphore the per-request retention (a ~66 MiB tree clone plus a
+	// response buffer of a similar size) is bounded by nothing but HTTP
+	// concurrency, which is exactly how a burst of large-trace views OOMs a
+	// 1 Gi supervisor pod.
+	//
+	// Worst-case accounting per in-flight view (measured on a 56 MiB witness
+	// fixture, ADR-074 §5): tree clone ~57 MiB + JSON response buffer ~60 MiB
+	// + derived exec/tests a few MiB ≈ ~130 MiB live, plus transient JSON
+	// marshal garbage of a few times the response size. With N=2 the soak
+	// (TestTraceDetailSearchSoakBoundedMemory, 10 concurrent detail + 10
+	// concurrent search on the same 56 MiB trace) peaks under the 900 MiB
+	// GOMEMLIMIT the chart sets by default; N=3 measurably overshot the soft
+	// limit under the same burst. A user's pipeline view polls detail+search
+	// together, which fits exactly in N=2 permits.
+	// Requests that cannot acquire a permit queue briefly (they hold nothing
+	// while queued) and fail honestly with 503 once the queue cap is reached,
+	// instead of piling trees onto the heap.
+	defaultMaxTraceViews = 2
+
 	// provisionContextSlack extends the leader-side provisioning context beyond
 	// engine_wait_ready_timeout so cleanup/registration after the wait can
 	// still finish (ADR-073 D4).
@@ -308,6 +334,7 @@ type Server struct {
 	relayListener       net.Listener
 	relayInPort         int
 	dataConnSem         chan struct{}
+	traceViewSem        chan struct{}
 	otelSem             *semaphore.Weighted
 	leaderInfo          leaderInfo
 	forwardTLSProvider  *rafttransport.DynamicTLSProvider
@@ -389,6 +416,7 @@ func NewServer(cfg *ServerConfig, deps *Deps) *Server {
 		traces:             deps.Traces,
 		logs:               deps.Logs,
 		dataConnSem:        make(chan struct{}, maxConns),
+		traceViewSem:       make(chan struct{}, defaultMaxTraceViews),
 		otelSem:            semaphore.NewWeighted(inflight),
 		leaderInfo:         deps.LeaderInfo,
 		forwardTLSProvider: deps.ForwardTLSProvider,

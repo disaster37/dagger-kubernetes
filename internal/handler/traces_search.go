@@ -32,6 +32,25 @@ func (s *Server) handleTracesSearch(ctx context.Context, c *app.RequestContext) 
 	if !ok {
 		return
 	}
+	// Same whole-path bound as handleTracesDetail: the search first
+	// reconstructs (or clones) the tree to derive the span set, then queries
+	// Loki. The permit is held only while the tree is actually referenced —
+	// after resolveSearchWindow the tree is garbage and the (small) log page
+	// is assembled without it, so the permit is released before the Loki
+	// round-trip instead of pinning a slot for its whole 25 s deadline.
+	if !s.acquireTraceView(ctx, c) {
+		return
+	}
+	// releaseView gives the permit back exactly once, on the early returns
+	// below as well as on the explicit release after the tree's last use.
+	releaseOnce := false
+	releaseView := func() {
+		if !releaseOnce {
+			releaseOnce = true
+			s.releaseTraceView()
+		}
+	}
+	defer releaseView()
 
 	mode := domain.LogSearchMode(c.Query("mode"))
 	if mode == "" {
@@ -82,6 +101,11 @@ func (s *Server) handleTracesSearch(ctx context.Context, c *app.RequestContext) 
 
 	verbose := parseBoolParam(c.Query("verbose"))
 	start, end := resolveSearchWindow(c, trace, meta)
+	// The tree's last use is behind us: drop the reference and give the view
+	// permit back before the Loki round-trip, so a slow log search does not
+	// occupy large-trace capacity.
+	trace = nil
+	releaseView()
 	searchCtx, cancel := context.WithTimeout(ctx, traceSearchDeadline)
 	defer cancel()
 	started := time.Now()

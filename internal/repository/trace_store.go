@@ -65,8 +65,13 @@ const (
 	//
 	// well inside the supervisor's 1 Gi pod even together with the 128 MiB
 	// template cache (~137 MiB actual heap, see estimateTraceBytes) and the
-	// per-caller clones (~57 MiB each, bounded by HTTP concurrency and by the
-	// process-wide GOMEMLIMIT set in cmd/api/main.go).
+	// per-caller clones (~57 MiB each). The clones served to the trace
+	// detail/search handlers are bounded by the handler's view semaphore
+	// (defaultMaxTraceViews, see internal/handler); the remaining paths hold
+	// a tree only transiently. GOMEMLIMIT stays an opt-in soft backstop
+	// configured by the chart (supervisor.gomemlimit), never hardcoded here:
+	// the caps, the weight budget and the view semaphore are the primary
+	// bounds.
 	reconstructWeightBudget = 64 << 20
 )
 
@@ -243,6 +248,17 @@ func (r *SpanTreeReconstructor) readTrace(ctx context.Context, traceID string) (
 		return nil, fmt.Errorf("query tempo trace %s: %w", traceID, domain.ErrNotFound)
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return nil, fmt.Errorf("query tempo trace %s: %w: status %d", traceID, domain.ErrTraceUpstreamUnavailable, resp.StatusCode)
+	}
+
+	// When the upstream declares the size, refuse an oversized body BEFORE
+	// reading it: a hammering client must not be able to make the server
+	// allocate (and immediately discard) a 64 MiB body per request — without
+	// this the read cap turns each oversized request into pure garbage that
+	// the GC only reclaims under pressure. ContentLength is -1 when the size
+	// is unknown (chunked), in which case the bounded read below applies.
+	if resp.ContentLength > maxTraceResponseBytes {
+		return nil, fmt.Errorf("tempo trace %s: declared %d bytes exceed the %d byte cap: %w",
+			traceID, resp.ContentLength, maxTraceResponseBytes, domain.ErrTraceTooLarge)
 	}
 
 	// Read one byte past the cap so an oversized response is detected without

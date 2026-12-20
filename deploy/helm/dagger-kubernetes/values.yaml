@@ -66,8 +66,14 @@ supervisor:
     limits:
       cpu: 1000m
       memory: 1Gi
-## @param supervisor.gomemlimit Optional GOMEMLIMIT for the supervisor container (e.g. "3Gi").
-  gomemlimit: ""
+## @param supervisor.gomemlimit GOMEMLIMIT for the supervisor container, the Go
+## runtime's soft memory limit. The default (900Mi) sits just under the default
+## 1Gi pod limit and turns transient allocation spikes (large-trace views,
+## OTLP ingest bursts) into GC pressure instead of OOMKills — the soak in
+## internal/handler measured a 1.2 GiB heap peak under a 30-request large-trace
+## burst when no limit is set. Set to "3Gi" (or "" to disable) on pods with a
+## higher memory limit.
+  gomemlimit: "900Mi"
 ## @param supervisor.cacheScratch.sizeLimit Size limit of the dedicated remote-cache index emptyDir.
   cacheScratch:
     sizeLimit: "8Gi"

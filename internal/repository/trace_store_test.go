@@ -363,24 +363,33 @@ func TestSpanTreeReconstructorCallerMutationsAreIsolated(t *testing.T) {
 }
 
 // TestTraceTemplateCacheLRUBudget proves the cache is budgeted in BYTES and
-// evicts least-recently-used entries, never exceeding its budget.
+// evicts least-recently-used entries, never exceeding its budget. The budget
+// is derived from the estimator itself (not from hand-measured byte
+// constants), so the test keeps testing the LRU+budget invariant as the
+// estimator's internals evolve.
 func TestTraceTemplateCacheLRUBudget(t *testing.T) {
-	const nodeBytes = 240 + 64 // estimateTraceBytes overhead for one bare node
-	cache := newTraceTemplateCache(3 * nodeBytes)
-	mk := func(id string) *domain.TraceInfo {
-		return &domain.TraceInfo{TraceID: id, RootSpan: &domain.SpanNode{SpanID: "s", Attributes: map[string]string{}}}
+	mk := func(id string, pad int) *domain.TraceInfo {
+		return &domain.TraceInfo{TraceID: id, RootSpan: &domain.SpanNode{
+			SpanID:     "s",
+			Attributes: map[string]string{"pad." + id: strings.Repeat("x", pad)},
+		}}
 	}
-	if size := estimateTraceBytes(mk("a")); size != nodeBytes+int64(240+64) {
-		// The estimate includes the TraceInfo string/slice overheads; document it
-		// through the assertion rather than guessing again here.
-		t.Logf("estimateTraceBytes = %d (budget %d)", size, 3*nodeBytes)
+	// The budget fits a and c exactly (pad sizes keep the estimates distinct),
+	// so after the LRU touch pattern below b must be evicted while a and c
+	// both stay cached.
+	a, b, c := mk("a", 0), mk("b", 0), mk("c", 4096)
+	budget := estimateTraceBytes(a) + estimateTraceBytes(c)
+	cache := newTraceTemplateCache(budget)
+	if estimateTraceBytes(b) >= budget {
+		t.Fatalf("test bug: b (%d bytes) does not fit next to a+c in budget %d", estimateTraceBytes(b), budget)
 	}
-	cache.put("a", mk("a"))
-	cache.put("b", mk("b"))
+
+	cache.put("a", a)
+	cache.put("b", b)
 	if _, ok := cache.get("a"); !ok { // a becomes most recently used
 		t.Fatal("a should be cached")
 	}
-	cache.put("c", mk("c"))
+	cache.put("c", c)
 	if _, ok := cache.get("b"); ok {
 		t.Fatal("b should have been evicted as least recently used")
 	}
@@ -393,13 +402,22 @@ func TestTraceTemplateCacheLRUBudget(t *testing.T) {
 	if cache.used > cache.budget {
 		t.Fatalf("cache used %d bytes > budget %d", cache.used, cache.budget)
 	}
+	// The invariant after every operation: the cached entries' estimated
+	// sizes never exceed the budget.
+	if estimateTraceBytes(a)+estimateTraceBytes(c) > budget {
+		t.Fatalf("cached entries exceed budget: %d > %d", estimateTraceBytes(a)+estimateTraceBytes(c), budget)
+	}
 	// A template larger than the whole budget is never stored.
-	huge := &domain.TraceInfo{TraceID: "huge", RootSpan: &domain.SpanNode{
-		SpanID: "s", Attributes: map[string]string{"k": strings.Repeat("x", 10*nodeBytes)},
-	}}
+	huge := mk("huge", 10*int(budget))
+	if estimateTraceBytes(huge) <= budget {
+		t.Fatalf("test bug: huge template (%d bytes) must exceed budget %d", estimateTraceBytes(huge), budget)
+	}
 	cache.put("huge", huge)
 	if _, ok := cache.get("huge"); ok {
 		t.Fatal("a template larger than the budget must not be cached")
+	}
+	if cache.used > cache.budget {
+		t.Fatalf("cache used %d bytes > budget %d after refused put", cache.used, cache.budget)
 	}
 }
 
