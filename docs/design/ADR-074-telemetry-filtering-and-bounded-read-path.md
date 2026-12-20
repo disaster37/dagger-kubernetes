@@ -1,0 +1,195 @@
+# ADR-074: Telemetry attribute filtering, bounded trace read path, and honest user signal
+
+- **Status:** proposed (accepted on merge)
+- **Date:** 2026-12-20
+- **Deciders:** dagger-kubernetes maintainers
+- **Relates to:** [ADR-009](ADR-009-clean-architecture-layering.md),
+  [ADR-012](ADR-012-magiccache-dashboard.md),
+  [ADR-068](ADR-068-trace-scoped-log-window-and-timeout-ordering.md),
+  [ADR-069](ADR-069-bounded-trace-log-search-fill.md),
+  [ADR-070](ADR-070-tempo-trace-size-and-duration-policy.md)
+
+## Context
+
+A large Dagger run (the "witness" trace, `3d39f38c6b023e91b1bd181db2c8427f`, ~23 min,
+~36 700 span records, 56.1 MB Tempo response, 2 066 archived OTLP objects / 137 MB) showed
+three separate problems.
+
+1. **Ingest volume is dominated by attributes nobody reads.** The engine emits whole classes
+   of `dagger.io/cache.*`/`wcprof.*` attributes carrying digests, part addresses, and internal
+   cache plumbing. Measured on the witness, 18.1 MB of the 56.1 MB Tempo response (32.3 %) is
+   attributes with no consumer in the read path, UI, or remote cache.
+2. **The read path was unbounded.** `SpanTreeReconstructor` decoded Tempo's protobuf-JSON into
+   an untyped `map[string]any`, with no cap on response size, span count, or concurrency, and
+   it re-decoded the whole 56 MB payload on every UI poll. A single supervisor pod (1 Gi limit)
+   was OOMKilled (exit 137) while ingesting the witness run's OTLP traffic, which closed the
+   engine session and failed the run.
+3. **Filtering is dangerous if it is guessed.** The one thing that must never happen is that
+   a filter removes what the read path consumes: `dagger.io/dag.call` (exec env/cwd/user),
+   `dagger.io/exec.*`/`process.environment_variable.*` (exec env, secret names), exit codes,
+   status/events, or the remote cache's `dagger.io/cache.parts`/`cache.parts.sizes` (read by
+   `handleOTel` **before** the collector, §"Ordering").
+
+## Decision
+
+### 1. Attribute filtering lives in the collector, default OFF
+
+Two independent knobs, both rendered by this chart into the collector config
+(`<release>-otel-collector-config`, key `relay`, mounted at `/conf/relay.yaml`):
+
+- `opentelemetry-collector.config.filtering.spanAttributeDenylist` (default `[]` = no
+  processor rendered at all). When non-empty it renders `transform/traces_filter`, which
+  deletes **attributes only** — never spans — on non-error spans.
+- `opentelemetry-collector.config.filtering.dropEmptyEofLogs` (default `false`). When true it
+  renders `filter/empty_eof_logs`, which drops only log records whose body is whitespace **and**
+  that carry `stdio.eof=true` (zero information by construction).
+
+Both processors are inserted after `memory_limiter` and before `batch`/exporters, in the
+`traces` (resp. `logs`) pipeline only.
+
+The knobs live under `opentelemetry-collector.config.*` because the subchart's
+`values.schema.json` sets `additionalProperties: false` on its own top level: a sibling
+`opentelemetry-collector.filtering` path is rejected by Helm before rendering. The template
+removes `filtering` from the map it serialises, so no chart knob ever reaches the collector's
+own configuration (asserted by `TestRenderedCollectorFilteringDefaultsOff`).
+
+### 2. Filtering is fail-closed against the keys the read path consumes
+
+`helm template` **fails** when the denylist names an attribute the product actually uses.
+Protected (exact): `dagger.io/dag.call`, `process.command_args`, `wcprof.op.kind`,
+`wcprof.exec.argv`, `dagger.io/dag.digest`, and the retained debug indicators
+`dagger.io/cache.outcome|type|hit.route|hit.remote|retained|contract`.
+Protected (prefix): `dagger.io/exec.`, `process.environment_variable.`, `dagger.io/ui.`,
+`dagger.io/module.`, `dagger.io/check.`, `dagger.io/telemetry.`.
+A non-string entry also fails the render.
+
+Whole prefixes `dagger.io/cache.*` and `wcprof.*` stay **allowed**, because the remote cache
+reads `cache.parts`/`cache.parts.sizes` before the collector ever sees the payload, and
+`wcprof.parent`/`wcprof.wait.*` have no consumer.
+
+The candidate denylist measured on the witness (still OFF by default, to be enabled only after
+a filtered re-run keeps the class-A invariants green):
+
+```
+dagger.io/cache.parts, dagger.io/cache.parts.sizes, dagger.io/cache.deps,
+dagger.io/cache.structural_inputs, dagger.io/cache.result.id,
+dagger.io/cache.pairing_digest, dagger.io/cache.self_digest,
+dagger.io/cache.output.content_digest, dagger.io/cache.hit.merged_at_unix_ns,
+dagger.io/cache.value., dagger.io/cache.lookup., dagger.io/cache.offer.,
+dagger.io/dag.content_preferred_digest, dagger.io/dag.inputs, dagger.io/dag.output,
+dagger.io/dag.pending, wcprof.parent, wcprof.wait., dagger.io/link
+```
+
+Trailing-dot entries are prefixes and render as anchored `delete_matching_keys` with `[.]`
+character classes (OTTL string literals reject the Go `\.` escape).
+
+### 3. The error guard never depends on attributes present on every span
+
+A span survives the filter untouched when **any** of these holds: its status is
+`STATUS_CODE_ERROR`, `dagger.io/exec.exitCode` is present, or `exit.code` is present. The
+guard deliberately does **not** use `dagger.io/ui.*` or `wcprof.op.kind`: both appear on
+nearly every span, so guarding on them would make the filter a no-op.
+
+### 4. Secret values are protected by contract, not by OTTL
+
+The guarantee that a secret value never reaches Tempo/Loki/UI is:
+
+1. the **engine contract** — a secret is exported as a name with `IsSecret: true`, never a value;
+2. **read-path redaction** — `DeriveExec` keeps `is_secret` names with an empty value and the
+   API/UI render `<secret>`;
+3. **canary scans** — tests and live checks grep for the canary value in every tracked file,
+   API response, Loki/Tempo payload, and screenshot.
+
+`dagger.io/dag.call` does carry `withEnvVariable` values in clear (that is the non-secret engine
+contract, unchanged by this ADR) and is therefore never droppable.
+
+### 5. Bounded, typed read path with an immutable-template cache
+
+`internal/repository/trace_store.go` now:
+
+- decodes Tempo's payload into **typed structs** (not `map[string]any`);
+- refuses a response above `maxTraceResponseBytes` (64 MiB) with `domain.ErrTraceTooLarge`,
+  which the handler maps to **413** — a >64 MiB trace is unreachable instead of OOM;
+- caps `maxTraceSpans` (50 000) and `maxSpanAttributes` (128) with the same honest error;
+- bounds concurrency with a **weighted semaphore** (`reconstructWeightBudget`, charged payload
+  bytes, acquired **after** the read so a slow read cannot deadlock the budget) plus
+  `readSlots` bounding raw bodies in flight;
+- **always** returns a deep `CloneTraceInfo` to each caller, so a caller mutating its view can
+  never corrupt another caller's (or the cache's) data;
+- caches reconstructed templates **only for terminal traces** (`success`/`failed`/`canceled`,
+  decided by `domain.TraceMetaRepository` via `SetTraceMeta`, wired in `cmd/api/main.go`);
+  a `nil`/absent/`""`/`running`/`error` status always re-fetches, so a running trace is never
+  frozen in the UI;
+- keeps the cache in an LRU bounded by **bytes** (`templateCacheBudget`, 128 MiB), not entries;
+- collapses concurrent requests for one trace with a singleflight group, so the UI's parallel
+  detail+search polls cost one Tempo query and one decode.
+
+The budget formula, with the measured numbers (`BenchmarkSpanTreeReconstructorReconstruct`,
+fixture shaped like the witness's 36 744 records):
+
+| payload | live heap (peak) | total alloc | note |
+|---|---|---|---|
+| 56 MiB (witness-sized) | 155 MiB | 426 MiB | accepted |
+| 64 MiB (`maxTraceResponseBytes`) | 286 MiB | 472 MiB | worst case accepted |
+| 123 MiB (witness's ingested size) | 281 MiB transient, no decode | — | **refused** with `ErrTraceTooLarge` |
+
+`reconstructWeightBudget = 128 MiB` = exactly two maximum-size payloads:
+`2 × (64 MiB body + 286 MiB tree) ≈ 700 MiB + 128 MiB cache ≈ 828 MiB < 1 Gi`.
+`maxConcurrentTraceReads = 2` keeps the raw-body transient (≈281 MiB while `io.ReadAll` grows
+its buffer) inside the same envelope. A third concurrent maximum-size trace waits — intended
+back-pressure, not an error.
+
+### 6. User signal is kept, internal spans keep their logs when they carry signal
+
+`internal/service/telemetry_search.go` gains `HasMeaningfulExec`, which reads only the
+already-derived `Exec`/`Status` and mirrors `ui/app/utils/spanTree.ts hasMeaningfulExec`
+one-for-one (parity vectors in `telemetry_search_test.go` and `ui/tests/span-tree.mjs`).
+An internal span (`dagger.io/ui.internal=true`, transport spans) now keeps its log scope when
+it **failed** or carries a meaningful exec, so a failing hidden command still shows its
+stdout/stderr instead of losing it with the span.
+
+`DeriveExec` is called before `LevelSpanIDs` in the search handler, so the log scope uses the
+same derived exec the tree renders.
+
+### 7. Ordering: the supervisor reads OTLP before the collector can filter
+
+`handleOTel` decodes the body, extracts summaries/trace IDs/cache events/cache roots, and only
+then reverse-proxies the **same bytes** to the collector. Enabling the collector's drop rules
+therefore cannot change what the remote cache or the attribution service learn. This is
+asserted by `TestSupervisorIngestUnaffectedByCollectorFiltering`, which proves both halves: the
+raw body yields the complete cache roots, and the filtered copy Tempo receives still carries
+every protected attribute (`dag.call`, exec argv/env, secret names).
+
+### 8. UI: exec and cache-mount detail
+
+`internal/service/exec_info.go` derives `ExecInfo.Mounts` (`path`, `sharing`, `name`) from
+`withMountedCache` occurrences in `dagger.io/dag.call`, capped at 32 mounts. `StepTree.vue`
+renders a "Cache mounts (n)" block.
+
+### Upstream follow-ups (not invented here)
+
+Two pieces of information the UI now displays do **not** exist in current telemetry, and this
+ADR does not fabricate them:
+
+- **`withMountedCache` cache name.** A `withMountedCache` call site carries the mount `path` and
+  `sharing` as dagql literals (`{"path":["/go/pkg/mod"],"sharing":[],"cache":[],"source":[]}`),
+  but the cache argument is an **object reference** with no literal and no attribute names the
+  cache. The UI shows `<unnamed cache>` plus the real mount point. Proposed follow-up: an
+  engine-side marker (e.g. `dagger.io/cache.mount.name`/`dagger.io/cache.mount.path` span
+  attributes) — until then nothing is guessed.
+- **`withEntrypoint` content.** The beta.30 dag.call histogram contains **zero** `withEntrypoint`
+  entries and no entrypoint attribute (only `withoutEntrypoint` spans exist), so the command
+  being set is not present in telemetry at all. Proposed follow-up: an engine-side
+  `dagger.io/exec.entrypoint` attribute (argv list, same redaction rules as `exec.argv`).
+
+## Consequences
+
+- Filtering ships **disabled**: enabling it is a values-only change, taken after a filtered
+  re-run keeps every class-A invariant, the canary scan, and the memory checks green.
+- Span dropping, MinIO/Raft projection, a Loki-side span tree, and `tail_sampling` remain out of
+  scope: they need an explicit upstream marker to be safe.
+- Retention is unchanged by this ADR (Tempo/Loki/history at 48 h, chart generic default 720 h).
+- The read path cannot OOM the 1 Gi supervisor on trace size: it refuses oversized payloads
+  honestly (413) and bounds concurrency by measured weight.
+- A finished trace is decoded once and then served from an immutable template at ~33 µs/request
+  (measured: `BenchmarkSpanTreeReconstructorGetTraceCacheHit`, 2 236 B/op — the clone).

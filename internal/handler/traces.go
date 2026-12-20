@@ -182,6 +182,9 @@ func (s *Server) writeTraceError(c *app.RequestContext, traceID string, err erro
 	case errors.Is(err, domain.ErrTraceUpstreamUnavailable):
 		logger.Warn("trace storage unavailable")
 		writeError(c, consts.StatusBadGateway, "trace storage unavailable; retry shortly")
+	case errors.Is(err, domain.ErrTraceTooLarge):
+		logger.Warn("trace exceeds the reconstruction budget")
+		writeError(c, consts.StatusRequestEntityTooLarge, "trace is too large to render in the pipeline view; use the OTLP archive")
 	default:
 		logger.Error("trace lookup failed")
 		writeError(c, consts.StatusBadGateway, "trace lookup failed")

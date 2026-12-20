@@ -759,3 +759,97 @@ func TestFirstAttr(t *testing.T) {
 }
 
 func intPtr(n int) *int { return &n }
+
+// Verbatim dagger.io/dag.call emitted by the 1.0-beta.30 engine for
+// Container.withMountedCache(path: "/go/pkg/mod", cache: <object ref>), captured
+// from the live witness trace 3d39f38c6b023e91b1bd181db2c8427f. The cache
+// argument carries no literal: this is the proof that only the MOUNT POINT (and
+// the sharing mode) is derivable, never the cache name.
+const dagCallBetaWithMountedCache = "ChV4eGgzOjMwZTEzNDg4MGNlMGM0NzgSDQoJQ29udGFpbmVyGAEaEHdpdGhNb3VudGVkQ2FjaGUiFQoEcGF0aBINOgsvZ28vcGtnL21vZCIgCgVjYWNoZRIXChV4eGgzOmNjMDVlNDg5MDNlOWJmYzYiIQoGc291cmNlEhcKFXh4aDM6YzcxMWFhNzg4ZTZhYmU1MyITCgdzaGFyaW5nEggiBlNIQVJFREoVeHhoMzo2NGNiMWIwMWVmMzA4NzMw"
+
+func TestCallMounts(t *testing.T) {
+	tests := []struct {
+		name  string
+		attrs map[string]string
+		want  []domain.MountInfo
+	}{
+		{
+			name:  "real beta.30 withMountedCache yields the mount point only",
+			attrs: map[string]string{"dagger.io/dag.call": dagCallBetaWithMountedCache},
+			want:  []domain.MountInfo{{Path: "/go/pkg/mod"}},
+		},
+		{name: "no call attribute", attrs: map[string]string{}},
+		{name: "invalid base64", attrs: map[string]string{"dagger.io/dag.call": "!!!not-base64!!!"}},
+		{
+			name:  "other call fields are not mounts",
+			attrs: map[string]string{"dagger.io/dag.call": dagCallWithEnvVariable},
+		},
+		{
+			name:  "withMountedCache without a path is skipped",
+			attrs: map[string]string{"dagger.io/dag.call": dagCallBetaWithWorkdir},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := callMounts(tc.attrs)
+			if len(got) != len(tc.want) {
+				t.Fatalf("callMounts = %+v, want %+v", got, tc.want)
+			}
+			for i := range got {
+				if got[i].Path != tc.want[i].Path || got[i].Name != tc.want[i].Name {
+					t.Fatalf("callMounts[%d] = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestExecFromSpanMounts(t *testing.T) {
+	// A span whose only signal is a cache mount still gets a view-model: the
+	// mount point is user-visible information (where the cache is mounted).
+	node := &domain.SpanNode{
+		SpanID:     "s",
+		Name:       "Container.withMountedCache",
+		Attributes: map[string]string{"dagger.io/dag.call": dagCallBetaWithMountedCache},
+	}
+	spec := execFromSpan(node)
+	if spec == nil {
+		t.Fatal("execFromSpan = nil, want a view-model carrying the mount")
+	}
+	if len(spec.Mounts) != 1 || spec.Mounts[0].Path != "/go/pkg/mod" {
+		t.Fatalf("mounts = %+v, want the /go/pkg/mod mount", spec.Mounts)
+	}
+	if spec.Mounts[0].Name != "" {
+		t.Fatalf("mount name = %q, want empty (not derivable from telemetry)", spec.Mounts[0].Name)
+	}
+}
+
+// TestHasMeaningfulExec pins the Go side of the Go/TS parity contract: the same
+// vectors are asserted by ui/tests/span-tree.mjs, so a change on either side
+// breaks a test.
+func TestHasMeaningfulExec(t *testing.T) {
+	zero, one := 0, 1
+	tests := []struct {
+		name string
+		node *domain.SpanNode
+		want bool
+	}{
+		{name: "nil node", node: nil, want: false},
+		{name: "no exec", node: &domain.SpanNode{Status: "success"}, want: false},
+		{name: "empty exec", node: &domain.SpanNode{Exec: &domain.ExecInfo{}, Status: "success"}, want: false},
+		{name: "args", node: &domain.SpanNode{Exec: &domain.ExecInfo{Command: "go", Args: []string{"go", "build"}}}, want: true},
+		{name: "env", node: &domain.SpanNode{Exec: &domain.ExecInfo{Env: []domain.ExecEnvVar{{Name: "A", Value: "B"}}}}, want: true},
+		{name: "cwd", node: &domain.SpanNode{Exec: &domain.ExecInfo{Cwd: "/src"}}, want: true},
+		{name: "user", node: &domain.SpanNode{Exec: &domain.ExecInfo{User: "root"}}, want: true},
+		{name: "non-zero exit", node: &domain.SpanNode{Exec: &domain.ExecInfo{ExitCode: &one}, Status: "success"}, want: true},
+		{name: "zero exit on failed span", node: &domain.SpanNode{Exec: &domain.ExecInfo{ExitCode: &zero}, Status: "failed"}, want: true},
+		{name: "zero exit on success", node: &domain.SpanNode{Exec: &domain.ExecInfo{ExitCode: &zero}, Status: "success"}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasMeaningfulExec(tc.node); got != tc.want {
+				t.Fatalf("HasMeaningfulExec = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -1552,6 +1552,39 @@ telemetry ages out via backend retention).
   to match (or exceed) `history.gc.max_age` so spans age out alongside the
   supervisor-side purge (see [Telemetry stack](#telemetry-stack)).
 
+### Trace read path bounds and attribute filtering
+
+The pipeline view reads Tempo by trace ID. That read path is memory-bounded so a
+single large run cannot OOM the supervisor (1 Gi limit):
+
+- a Tempo response above **64 MiB** is refused with `413` instead of decoded (a
+  123 MiB ingested trace is therefore unreachable, not fatal);
+- more than **50 000 span records** or **128 attributes per span** are refused
+  with the same honest error rather than silently truncated;
+- concurrent reconstruction is bounded by a weighted semaphore (128 MiB of
+  payload = two maximum-size traces) and raw bodies in flight by two read slots;
+  the formula and the measured numbers are in
+  [ADR-074](design/ADR-074-telemetry-filtering-and-bounded-read-path.md);
+- a **finished** trace (`success`/`failed`/`canceled`) is decoded once and then
+  served from an immutable template (deep clone per caller, ~33 µs/request); a
+  running trace is always re-fetched so the UI never freezes.
+
+Attribute filtering is available as two chart values, both **off by default**
+(see the chart README): `opentelemetry-collector.config.filtering.spanAttributeDenylist`
+deletes attributes from the Tempo copy only (never spans, never on an errored
+span) and `...filtering.dropEmptyEofLogs` drops whitespace-only `stdio.eof`
+records from Loki. `helm template` fails if the denylist names an attribute the read
+path consumes. The secret guarantee is **not** provided by this filter: it comes
+from the engine contract (secrets are exported as names), read-path redaction
+(`<secret>`), and canary scans.
+
+Two UI facts are still absent from telemetry and are shown honestly rather than
+guessed: a `withMountedCache` mount displays its real mount point and sharing mode
+but `<unnamed cache>` for the name (the engine names the cache with an object
+reference carrying no literal), and `withEntrypoint` content is not exported at
+all (no `withEntrypoint` entries in `dagger.io/dag.call`). Both are documented as
+upstream follow-ups in ADR-074.
+
 ### Pipeline disconnect detection
 
 The L4 data-plane tunnel is the *owning* client connection: the Dagger CLI holds

@@ -60,6 +60,12 @@ func (s *Server) handleTracesSearch(ctx context.Context, c *app.RequestContext) 
 		s.writeTraceError(c, traceID, err)
 		return
 	}
+	// Derive the exec view-model BEFORE resolving the span set: LevelSpanIDs
+	// keeps an internal span when it carries user signal, and that decision reads
+	// the derived node.Exec (service.HasMeaningfulExec) — the same rule the UI's
+	// spanTree.hasMeaningfulExec applies to its own tree. Without this the Go
+	// search and the TS tree disagree about which spans own logs.
+	service.DeriveExec(trace.RootSpan)
 	spanIDs, found := service.LevelSpanIDs(trace.RootSpan, focus)
 	if !found {
 		writeError(c, consts.StatusNotFound, "span not found")

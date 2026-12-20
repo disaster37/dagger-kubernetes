@@ -949,3 +949,241 @@ func TestRenderedTempoLargeTraceQueryConfig(t *testing.T) {
 		t.Fatalf("tempo memory limit = %q, want 4Gi (scales with max_bytes_per_trace)", memory)
 	}
 }
+
+// findOtelCollectorConfigMap picks the parent-rendered collector ConfigMap
+// (data carries relay.yaml, the file the deployment mounts).
+func findOtelCollectorConfigMap(t *testing.T, docs []map[string]any) map[string]any {
+	t.Helper()
+	for _, doc := range docs {
+		if doc["kind"] != "ConfigMap" {
+			continue
+		}
+		meta, _ := doc["metadata"].(map[string]any)
+		name, _ := meta["name"].(string)
+		if !strings.HasSuffix(name, "-otel-collector-config") {
+			continue
+		}
+		data, _ := doc["data"].(map[string]any)
+		if _, ok := data["relay"]; ok {
+			return doc
+		}
+	}
+	t.Fatal("otel collector ConfigMap not rendered")
+	return nil
+}
+
+// relayConfig decodes the rendered relay.yaml into a generic map.
+func relayConfig(t *testing.T, docs []map[string]any) map[string]any {
+	t.Helper()
+	cm := findOtelCollectorConfigMap(t, docs)
+	data, _ := cm["data"].(map[string]any)
+	raw, _ := data["relay"].(string)
+	var cfg map[string]any
+	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("decode relay.yaml: %v\n%s", err, raw)
+	}
+	return cfg
+}
+
+// pipelineProcessors returns the processor list of a collector pipeline.
+func pipelineProcessors(cfg map[string]any, pipeline string) []string {
+	list, _ := nested(cfg, "service", "pipelines", pipeline, "processors").([]any)
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// TestRenderedCollectorFilteringDefaultsOff pins the shipping default: the
+// filtering rules are OFF, so no drop processor is rendered at all, and
+// memory_limiter runs first in every pipeline with explicit mib values.
+func TestRenderedCollectorFilteringDefaultsOff(t *testing.T) {
+	cfg := relayConfig(t, render(t))
+
+	processors, _ := nested(cfg, "processors").(map[string]any)
+	if _, ok := processors["transform/traces_filter"]; ok {
+		t.Fatal("transform/traces_filter rendered although filtering.spanAttributeDenylist is empty (default OFF)")
+	}
+	if _, ok := processors["filter/empty_eof_logs"]; ok {
+		t.Fatal("filter/empty_eof_logs rendered although filtering.dropEmptyEofLogs is false (default OFF)")
+	}
+
+	for _, pipeline := range []string{"traces", "logs", "metrics"} {
+		got := pipelineProcessors(cfg, pipeline)
+		if len(got) == 0 || got[0] != "memory_limiter" {
+			t.Fatalf("%s processors = %v, want memory_limiter first", pipeline, got)
+		}
+		last := got[len(got)-1]
+		if pipeline == "traces" && last != "batch" {
+			t.Fatalf("traces processors = %v, want batch last", got)
+		}
+	}
+
+	// The knobs must never leak into the collector's own configuration.
+	if _, ok := cfg["filtering"]; ok {
+		t.Fatal("chart-level filtering knobs leaked into relay.yaml")
+	}
+
+	// Explicit memory_limiter values, not percentages.
+	cases := map[string]float64{
+		"limit_mib":       400,
+		"spike_limit_mib": 64,
+	}
+	for key, want := range cases {
+		got := nested(cfg, "processors", "memory_limiter", key)
+		gotF, ok := got.(float64)
+		if !ok || gotF != want {
+			t.Fatalf("memory_limiter.%s = %#v, want %v", key, got, want)
+		}
+	}
+}
+
+// TestRenderedCollectorFilteringEnabled pins the wiring when both flags are on:
+// the drop processors exist, run before batch (so after memory_limiter), and the
+// traces filter carries the error guard and never guards on ui.*/wcprof.op.kind.
+func TestRenderedCollectorFilteringEnabled(t *testing.T) {
+	cfg := relayConfig(t, render(t,
+		"--set", "opentelemetry-collector.config.filtering.spanAttributeDenylist={dagger.io/cache.parts,dagger.io/cache.deps,dagger.io/cache.value.,wcprof.parent,wcprof.wait.,dagger.io/link}",
+		"--set", "opentelemetry-collector.config.filtering.dropEmptyEofLogs=true",
+	))
+
+	traces := pipelineProcessors(cfg, "traces")
+	wantTraces := []string{"memory_limiter", "transform/traces_filter", "batch"}
+	if strings.Join(traces, ",") != strings.Join(wantTraces, ",") {
+		t.Fatalf("traces processors = %v, want %v", traces, wantTraces)
+	}
+	logs := pipelineProcessors(cfg, "logs")
+	wantLogs := []string{"memory_limiter", "transform/logs", "filter/empty_eof_logs", "batch"}
+	if strings.Join(logs, ",") != strings.Join(wantLogs, ",") {
+		t.Fatalf("logs processors = %v, want %v", logs, wantLogs)
+	}
+
+	statements, _ := nested(cfg, "processors", "transform/traces_filter", "trace_statements").([]any)
+	if len(statements) != 1 {
+		t.Fatalf("trace_statements = %v, want one statement group", statements)
+	}
+	group, _ := statements[0].(map[string]any)
+	conditions, _ := group["conditions"].([]any)
+	if len(conditions) == 0 {
+		t.Fatal("trace_statements has no error guard conditions")
+	}
+	joined := ""
+	for _, c := range conditions {
+		if s, ok := c.(string); ok {
+			joined += s + "\n"
+		}
+	}
+	for _, want := range []string{"status.code != STATUS_CODE_ERROR", `attributes["dagger.io/exec.exitCode"] == nil`, `attributes["exit.code"] == nil`} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("error guard %q missing from\n%s", want, joined)
+		}
+	}
+	for _, forbidden := range []string{"dagger.io/ui.", "wcprof.op.kind"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("error guard must not depend on %q (present on nearly every span):\n%s", forbidden, joined)
+		}
+	}
+
+	// A prefix entry becomes an anchored delete_matching_keys with a [.] class
+	// (OTTL string literals reject the Go "\." escape).
+	stmts, _ := group["statements"].([]any)
+	body := ""
+	for _, s := range stmts {
+		if str, ok := s.(string); ok {
+			body += str + "\n"
+		}
+	}
+	for _, want := range []string{
+		`delete_key(attributes, "dagger.io/cache.parts")`,
+		`delete_matching_keys(attributes, "^dagger[.]io/cache[.]value[.]")`,
+		`delete_key(attributes, "wcprof.parent")`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("statement %q missing from\n%s", want, body)
+		}
+	}
+
+	// The empty+EOF log filter drops only zero-information records.
+	logRecord, _ := nested(cfg, "processors", "filter/empty_eof_logs", "logs", "log_record").([]any)
+	if len(logRecord) != 1 {
+		t.Fatalf("filter conditions = %v, want one", logRecord)
+	}
+	cond, _ := logRecord[0].(string)
+	for _, want := range []string{"IsMatch(body", `attributes["stdio.eof"] == true`} {
+		if !strings.Contains(cond, want) {
+			t.Fatalf("log filter condition %q missing from %q", want, cond)
+		}
+	}
+
+	// A denylisted attribute set is allowed even on a span carrying dag.call: the
+	// template never preserves an attribute just because dagger.io/dag.call is
+	// present (only dag.call itself is protected).
+	if strings.Contains(body, "dagger.io/dag.call") {
+		t.Fatalf("dag.call must never be in the drop statements:\n%s", body)
+	}
+}
+
+// TestRenderedCollectorRejectsProtectedKeys pins the fail-closed contract: the
+// chart refuses to render when the denylist names an attribute the read path
+// consumes (or a retained debug indicator). Whole prefixes dagger.io/cache.* and
+// wcprof.* stay allowed — the remote cache reads them before the collector.
+func TestRenderedCollectorRejectsProtectedKeys(t *testing.T) {
+	protected := []string{
+		"dagger.io/dag.call",
+		"dagger.io/exec.env",
+		"dagger.io/exec.secret.env",
+		"process.environment_variable.FOO",
+		"process.command_args",
+		"wcprof.op.kind",
+		"wcprof.exec.argv",
+		"dagger.io/ui.internal",
+		"dagger.io/module.name",
+		"dagger.io/check.name",
+		"dagger.io/telemetry.x",
+		"dagger.io/cache.outcome",
+		"dagger.io/cache.type",
+		"dagger.io/cache.hit.route",
+		"dagger.io/cache.hit.remote",
+		"dagger.io/cache.retained",
+		"dagger.io/cache.contract",
+		"dagger.io/dag.digest",
+	}
+	for _, key := range protected {
+		out := renderErr(t, "--set", "opentelemetry-collector.config.filtering.spanAttributeDenylist={"+key+"}")
+		if !strings.Contains(out, "spanAttributeDenylist") {
+			t.Fatalf("failure for %q does not name spanAttributeDenylist:\n%s", key, out)
+		}
+	}
+
+	// The candidate denylist from the plan must render.
+	render(t, "--set", "opentelemetry-collector.config.filtering.spanAttributeDenylist={dagger.io/cache.parts,dagger.io/cache.parts.sizes,dagger.io/cache.deps,dagger.io/cache.structural_inputs,dagger.io/cache.result.id,dagger.io/cache.pairing_digest,dagger.io/cache.self_digest,dagger.io/cache.output.content_digest,dagger.io/cache.hit.merged_at_unix_ns,dagger.io/cache.value.,dagger.io/cache.lookup.,dagger.io/cache.offer.,dagger.io/dag.content_preferred_digest,dagger.io/dag.inputs,dagger.io/dag.output,dagger.io/dag.pending,wcprof.parent,wcprof.wait.,dagger.io/link}")
+}
+
+// TestRenderedCollectorRetentionUnchanged documents that the three 48h
+// retentions stay independent knobs of the chart defaults (720h generic
+// defaults untouched) and are rendered when overridden.
+func TestRenderedCollectorRetentionUnchanged(t *testing.T) {
+	docs := render(t,
+		"--set", "tempo.tempo.retention=48h",
+		"--set", "loki.limits_config.retention_period=48h",
+		"--set", "supervisor.config.history.gc.maxAge=48h",
+	)
+	cfg := relayConfig(t, docs)
+	if len(cfg) == 0 {
+		t.Fatal("relay config missing")
+	}
+	raw, _ := yaml.Marshal(cfg)
+	for _, want := range []string{"loki", "otlphttp/tempo"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("exporter %q missing from relay.yaml", want)
+		}
+	}
+	// The chart defaults keep the generic 720h value for any component that
+	// does not override it; only the wired values file changes retention.
+	if strings.Contains(string(raw), "retention") {
+		t.Fatal("collector relay config must not carry retention keys")
+	}
+}

@@ -62,6 +62,14 @@
             <span class="exec-env-value">{{ e.is_secret ? '<secret>' : (e.value ?? '') }}</span>
           </div>
         </details>
+        <details v-if="focusExec.mounts && focusExec.mounts.length" class="exec-mounts">
+          <summary>Cache mounts ({{ focusExec.mounts.length }})</summary>
+          <div v-for="m in focusExec.mounts" :key="m.path + (m.name ?? '')" class="exec-mount-row">
+            <span class="exec-mount-name">{{ cacheMountName(m) }}</span>
+            <span class="exec-mount-path">{{ m.path }}</span>
+            <span v-if="m.sharing" class="exec-mount-sharing">{{ m.sharing }}</span>
+          </div>
+        </details>
       </div>
 
       <LogPanel
@@ -169,6 +177,7 @@ import type { LogSearchMode, LogSearchPage, LogSearchScan, SpanNode, TraceDetail
 import { useVerboseLogsPreference } from '~/composables/useVerboseLogsPreference'
 import {
   buildLogSearchParams,
+  cacheMountName,
   computeRowOwners,
   displayStatus,
   entryKey,

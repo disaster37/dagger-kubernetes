@@ -341,6 +341,47 @@ check(
   }
 }
 
+// --- hasMeaningfulExec (Go/TS parity with internal/service HasMeaningfulExec) --
+
+// The vectors mirror internal/service/telemetry_search_test.go
+// TestLevelSpanIDsKeepsInternalUserSignal: the Go helper and this one must agree
+// one-for-one, otherwise the log scope and the rendered tree drift apart.
+{
+  const span = (exec, status = 'success') => ({ span_id: 's', parent_span_id: '', trace_id: 't', name: 'exec', status, attributes: {}, children: [], exec })
+  const cases = [
+    ['no exec view-model', span(null), false],
+    ['args', span({ command: 'go', args: ['go', 'build'] }), true],
+    ['env only', span({ command: 'exec', env: [{ name: 'FOO', value: 'bar', is_secret: false }] }), true],
+    ['cwd only', span({ command: 'exec', cwd: '/src' }), true],
+    ['user only', span({ command: 'exec', user: 'root' }), true],
+    ['zero exit on a successful span', span({ command: 'exec', exit_code: 0 }), false],
+    ['zero exit on a failed span', span({ command: 'exec', exit_code: 0 }, 'failed'), true],
+    ['non-zero exit', span({ command: 'exec', exit_code: 1 }), true],
+  ]
+  for (const [name, node, want] of cases) {
+    const got = st.hasMeaningfulExec(node)
+    check(`hasMeaningfulExec(${name})`, got === want, String(got))
+  }
+}
+
+// --- cache mounts (withMountedCache) -------------------------------------
+
+// A withMountedCache span exposes the mount point (a dagql literal) but not the
+// cache name (an object reference with no literal in beta.30), so the label must
+// stay honest instead of rendering an empty name.
+{
+  const cases = [
+    ['named cache', { name: 'go-mod', path: '/go/pkg/mod', sharing: 'shared' }, 'go-mod → /go/pkg/mod [shared]'],
+    ['unnamed cache', { path: '/go/pkg/mod' }, '<unnamed cache> → /go/pkg/mod'],
+    ['unnamed with sharing', { path: '/go/pkg/mod', sharing: 'locked' }, '<unnamed cache> → /go/pkg/mod [locked]'],
+    ['empty name', { name: '', path: '/cache' }, '<unnamed cache> → /cache'],
+  ]
+  for (const [name, mount, want] of cases) {
+    const got = st.cacheMountLabel(mount)
+    check(`cacheMountLabel(${name})`, got === want, got)
+  }
+}
+
 rmSync(harnessDir, { recursive: true, force: true })
 
 if (failures > 0) {

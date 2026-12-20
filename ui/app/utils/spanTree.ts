@@ -1,4 +1,4 @@
-import type { ExecEnvVar, ExecInfo, LogSearchMode, LogSearchRequest, SpanNode, TraceLogEntry } from '~/api/types'
+import type { ExecEnvVar, ExecInfo, LogSearchMode, LogSearchRequest, MountInfo, SpanNode, TraceLogEntry } from '~/api/types'
 
 // Internal-span name rules, ported from internal/service/ci_steps.go
 // (internalSpanPrefixes/internalSpanExact) so the pipeline UI folds the same
@@ -298,6 +298,22 @@ function quoteArg(arg: string): string {
 // `FOO=bar-value BAZ=<secret>`.
 export function formatEnvInline(env: ExecEnvVar[]): string {
   return env.map((e) => `${e.name}=${e.is_secret ? '<secret>' : (e.value ?? '')}`).join(' ')
+}
+
+// cacheMountName is the display name of a withMountedCache mount: the cache's
+// name when the engine exposes one, otherwise an explicit placeholder. The beta
+// engine names the cache with an object reference that carries no dagql literal,
+// so the name is empty today — the placeholder makes that absence visible
+// instead of rendering a blank cell (see ADR-074 "upstream follow-ups").
+export function cacheMountName(m: MountInfo): string {
+  return m.name && m.name.length > 0 ? m.name : '<unnamed cache>'
+}
+
+// cacheMountLabel renders one mount as `name → path [sharing]`, the single-line
+// form used by the step tree.
+export function cacheMountLabel(m: MountInfo): string {
+  const sharing = m.sharing ? ` [${m.sharing}]` : ''
+  return `${cacheMountName(m)} → ${m.path}${sharing}`
 }
 
 // findSpanPathByID returns the breadcrumb path (root → node) to the span with

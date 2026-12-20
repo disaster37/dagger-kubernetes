@@ -341,3 +341,91 @@ func TestLevelSpanIDsEmptyIsNonNil(t *testing.T) {
 		t.Fatalf("ids = %v, want a non-nil empty slice", leafIDs)
 	}
 }
+
+// TestLevelSpanIDsKeepsInternalUserSignal pins the Go half of the Go/TS parity
+// contract: an internal span is normally dropped from the log scope, but one
+// that FAILED or carries a meaningful exec view-model keeps its logs, exactly
+// like ui/app/utils/spanTree.ts hasMeaningfulExec (vectors mirrored in
+// ui/tests/span-tree.mjs).
+func TestLevelSpanIDsKeepsInternalUserSignal(t *testing.T) {
+	tests := []struct {
+		name string
+		node *domain.SpanNode
+		want []string
+	}{
+		{
+			name: "internal plain span is excluded",
+			node: &domain.SpanNode{SpanID: "internal", Attributes: map[string]string{"dagger.io/ui.internal": "true"}},
+			want: []string{},
+		},
+		{
+			name: "internal failed span keeps its logs",
+			node: &domain.SpanNode{SpanID: "internal", Status: "failed", Attributes: map[string]string{"dagger.io/ui.internal": "true"}},
+			want: []string{"internal"},
+		},
+		{
+			name: "internal span with a meaningful exec keeps its logs",
+			node: func() *domain.SpanNode {
+				n := &domain.SpanNode{SpanID: "internal", Attributes: map[string]string{
+					"dagger.io/ui.internal": "true",
+					"dagger.io/exec.args":   `["go","build"]`,
+				}}
+				DeriveExec(n)
+				return n
+			}(),
+			want: []string{"internal"},
+		},
+		{
+			name: "internal span with a zero exit code on a successful span is excluded",
+			node: func() *domain.SpanNode {
+				n := &domain.SpanNode{SpanID: "internal", Status: "success", Attributes: map[string]string{
+					"dagger.io/ui.internal":   "true",
+					"dagger.io/exec.exitCode": "0",
+				}, Events: []domain.SpanEvent{{Name: "Container exited", Attributes: map[string]string{"exit.code": "0"}}}}
+				DeriveExec(n)
+				return n
+			}(),
+			want: []string{},
+		},
+		{
+			name: "internal span with a non-zero exit keeps its logs",
+			node: func() *domain.SpanNode {
+				n := &domain.SpanNode{SpanID: "internal", Status: "success", Attributes: map[string]string{
+					"dagger.io/ui.internal":   "true",
+					"dagger.io/exec.exitCode": "1",
+				}}
+				DeriveExec(n)
+				return n
+			}(),
+			want: []string{"internal"},
+		},
+		{
+			name: "internal span with only env keeps its logs",
+			node: func() *domain.SpanNode {
+				n := &domain.SpanNode{SpanID: "internal", Attributes: map[string]string{
+					"dagger.io/ui.internal": "true",
+					"dagger.io/exec.env":    `["FOO=bar"]`,
+				}}
+				DeriveExec(n)
+				return n
+			}(),
+			want: []string{"internal"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, found := LevelSpanIDs(tc.node, "")
+			if !found {
+				t.Fatal("focus not found")
+			}
+			if len(ids) != len(tc.want) {
+				t.Fatalf("ids = %v, want %v", ids, tc.want)
+			}
+			for i := range ids {
+				if ids[i] != tc.want[i] {
+					t.Fatalf("ids = %v, want %v", ids, tc.want)
+				}
+			}
+		})
+	}
+}

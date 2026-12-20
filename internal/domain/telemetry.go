@@ -57,6 +57,18 @@ type ExecEnvVar struct {
 	IsSecret bool   `json:"is_secret,omitempty"`
 }
 
+// MountInfo is one cache mount declared by a Container.withMountedCache call.
+// Path is the mount point inside the container and Sharing the engine's sharing
+// mode. Name is empty for every trace the 1.0-beta engine emits: the dagql call
+// carries the cache as an object reference with no literal name and no span
+// attribute carries it, so the cache *name* cannot be derived without a new
+// upstream marker (see ADR-074).
+type MountInfo struct {
+	Path    string `json:"path"`
+	Sharing string `json:"sharing,omitempty"`
+	Name    string `json:"name,omitempty"`
+}
+
 // ExecInfo is the derived "what ran" view-model for a span. It is nil on
 // spans that are not exec-like (no command attributes).
 type ExecInfo struct {
@@ -67,6 +79,9 @@ type ExecInfo struct {
 	Env      []ExecEnvVar `json:"env,omitempty"`
 	ExitCode *int         `json:"exit_code,omitempty"` // nil = still running / unknown
 	Kind     string       `json:"kind,omitempty"`      // exec | service_start | io | call | other
+	// Mounts is the cache mounts declared on this span (withMountedCache): the
+	// mount point and sharing mode. Empty when the span declares none.
+	Mounts []MountInfo `json:"mounts,omitempty"`
 }
 
 type TraceInfo struct {
@@ -190,6 +205,12 @@ var ErrTraceUpstreamUnavailable = errors.New("trace storage unavailable")
 // timeout).
 var ErrTraceQueryTimeout = errors.New("trace query timed out")
 
+// ErrTraceTooLarge is wrapped by TraceRepository implementations when a Tempo
+// trace exceeds the reconstruction budget (response bytes, span count or
+// per-span attribute count). The read path refuses it with an honest HTTP
+// status instead of exhausting the supervisor's heap.
+var ErrTraceTooLarge = errors.New("trace too large to render")
+
 // LogSearchMode enumerates supported log text match modes.
 type LogSearchMode string
 
@@ -256,4 +277,98 @@ type LogRepository interface {
 	// returns a wrapped error on non-2xx. Requires Loki compactor + deletion
 	// enabled on the backend.
 	DeleteTraceLogs(ctx context.Context, traceID string) error
+}
+
+// CloneTraceInfo returns a deep copy of a reconstructed trace. The read path
+// keeps one immutable template per finished trace in the repository cache and
+// hands every caller its own copy, so a caller that mutates the tree (the trace
+// detail handler derives Exec/Test view-models and finalizes span statuses)
+// can never corrupt the shared template or another caller's response.
+func CloneTraceInfo(in *TraceInfo) *TraceInfo {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.RootSpan = CloneSpanNode(in.RootSpan)
+	if in.Tests != nil {
+		out.Tests = make([]TestResult, len(in.Tests))
+		copy(out.Tests, in.Tests)
+	}
+	return &out
+}
+
+// CloneSpanNode returns a deep copy of a span subtree: the Attributes map, the
+// Children/Logs/Events slices and the derived Exec/Test pointers are copied, so
+// mutating the copy never touches the original.
+func CloneSpanNode(in *SpanNode) *SpanNode {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.Attributes != nil {
+		out.Attributes = make(map[string]string, len(in.Attributes))
+		for k, v := range in.Attributes {
+			out.Attributes[k] = v
+		}
+	}
+	if in.Children != nil {
+		out.Children = make([]*SpanNode, len(in.Children))
+		for i, c := range in.Children {
+			out.Children[i] = CloneSpanNode(c)
+		}
+	}
+	if in.Logs != nil {
+		out.Logs = make([]SpanLog, len(in.Logs))
+		copy(out.Logs, in.Logs)
+	}
+	if in.Events != nil {
+		out.Events = make([]SpanEvent, len(in.Events))
+		for i, e := range in.Events {
+			cloned := e
+			if e.Attributes != nil {
+				cloned.Attributes = make(map[string]string, len(e.Attributes))
+				for k, v := range e.Attributes {
+					cloned.Attributes[k] = v
+				}
+			}
+			out.Events[i] = cloned
+		}
+	}
+	out.Exec = cloneExecInfo(in.Exec)
+	out.Test = cloneTestResult(in.Test)
+	return &out
+}
+
+// cloneExecInfo deep-copies the derived exec view-model (Args/Env slices).
+func cloneExecInfo(in *ExecInfo) *ExecInfo {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.Args != nil {
+		out.Args = make([]string, len(in.Args))
+		copy(out.Args, in.Args)
+	}
+	if in.Env != nil {
+		out.Env = make([]ExecEnvVar, len(in.Env))
+		copy(out.Env, in.Env)
+	}
+	if in.Mounts != nil {
+		out.Mounts = make([]MountInfo, len(in.Mounts))
+		copy(out.Mounts, in.Mounts)
+	}
+	if in.ExitCode != nil {
+		code := *in.ExitCode
+		out.ExitCode = &code
+	}
+	return &out
+}
+
+// cloneTestResult deep-copies the derived per-test view-model.
+func cloneTestResult(in *TestResult) *TestResult {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
 }

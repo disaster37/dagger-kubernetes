@@ -81,3 +81,4 @@ the decision.
 | 071  | [go-raft v1.1.2 lifecycle integration (bootstrap, rolling update, self-managed TLS rotation)](ADR-071-go-raft-v1-1-2-lifecycle-integration.md) |
 | 072  | [Raft production hardening (verified handoff, forward idempotency, liveness watchdog, quorum guard)](ADR-072-raft-production-hardening.md) |
 | 073  | [HA follower→leader forward must not cut slow leader-pinned writes](ADR-073-ha-forward-slow-leader-writes.md) |
+| 074  | [Telemetry attribute filtering, bounded trace read path, and honest user signal](ADR-074-telemetry-filtering-and-bounded-read-path.md) |

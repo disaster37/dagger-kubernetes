@@ -1,6 +1,114 @@
 {{- if index .Values "opentelemetry-collector" "enabled" }}
 {{- $sub := index .Values "opentelemetry-collector" | default dict }}
 {{- $config := $sub.alternateConfig | default $sub.config | default dict }}
+{{- /* The filtering knobs are chart-level switches, not collector config: they
+live under `config` only because the subchart's values.schema.json rejects
+unknown top-level keys. Read them, then strip them so relay.yaml stays a valid
+collector configuration. */}}
+{{- $filtering := get $config "filtering" | default dict }}
+{{- $_ := unset $config "filtering" }}
+{{- $denylist := $filtering.spanAttributeDenylist | default list }}
+{{- $dropEmptyEof := $filtering.dropEmptyEofLogs | default false }}
+{{- /* FAIL CLOSED: the denylist may only remove attributes that nothing in the
+read path consumes. The protected set is the union of the keys the supervisor's
+DeriveExec/parseEnv/parseArgv/LevelSpanIDs read (dagger.io/dag.call,
+dagger.io/exec.*, process.environment_variable.*, process.command_args,
+wcprof.op.kind, wcprof.exec.argv, dagger.io/ui.*), the root/test/module/check
+attributes, and the low-volume debug indicators the docs keep. dagger.io/cache.*
+and wcprof.* as whole prefixes are deliberately NOT protected: the remote cache
+reads them from the OTLP payload BEFORE the collector (internal/handler/server.go
+handleOTel) and the S3 archive keeps the raw copy. */}}
+{{- $protectedExact := list
+  "dagger.io/dag.call"
+  "process.command_args"
+  "wcprof.op.kind"
+  "wcprof.exec.argv"
+  "dagger.io/cache.outcome"
+  "dagger.io/cache.type"
+  "dagger.io/cache.hit.route"
+  "dagger.io/cache.hit.remote"
+  "dagger.io/cache.retained"
+  "dagger.io/cache.contract"
+  "dagger.io/dag.digest"
+}}
+{{- $protectedPrefixes := list
+  "dagger.io/exec."
+  "process.environment_variable."
+  "dagger.io/ui."
+  "dagger.io/module."
+  "dagger.io/check."
+  "dagger.io/telemetry."
+}}
+{{- range $key := $denylist }}
+{{- if not (kindIs "string" $key) }}
+{{- fail (printf "opentelemetry-collector.filtering.spanAttributeDenylist entries must be strings, got %v" $key) }}
+{{- end }}
+{{- if has $key $protectedExact }}
+{{- fail (printf "opentelemetry-collector.filtering.spanAttributeDenylist: %q is consumed by the read path and must not be filtered" $key) }}
+{{- end }}
+{{- range $prefix := $protectedPrefixes }}
+{{- if hasPrefix $prefix $key }}
+{{- fail (printf "opentelemetry-collector.filtering.spanAttributeDenylist: %q falls under the protected prefix %q and must not be filtered" $key $prefix) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* Build the OTTL statements: an exact key becomes delete_key, a prefix
+(ending in ".") becomes delete_matching_keys on an anchored regex. Dots are
+written as the single-character class [.] because OTTL string literals reject
+the Go-style "\." escape. */}}
+{{- $statements := list }}
+{{- range $key := $denylist }}
+{{- if hasSuffix "." $key }}
+{{- $pattern := printf "^%s" (replace "." "[.]" $key) }}
+{{- $statements = append $statements (printf "delete_matching_keys(attributes, \"%s\")" $pattern) }}
+{{- else }}
+{{- $statements = append $statements (printf "delete_key(attributes, \"%s\")" $key) }}
+{{- end }}
+{{- end }}
+{{- /* The only class-A guard OTTL can express per span: never touch a span that
+carries a failure signal. It protects (a) status code Error, (b) any span
+carrying an exit code, (c) exception/"Container exited" events, which the Dagger
+engine always reports together with one of the previous two. ui.* and
+wcprof.op.kind are present on nearly every span, so they must NEVER be used as a
+span guard. */}}
+{{- $errorGuard := list
+  "status.code != STATUS_CODE_ERROR"
+  "attributes[\"dagger.io/exec.exitCode\"] == nil"
+  "attributes[\"exit.code\"] == nil"
+}}
+{{- $_ := set $config "processors" (($config.processors) | default dict) }}
+{{- $processors := $config.processors }}
+{{- $tracesExtra := list }}
+{{- $logsExtra := list }}
+{{- if gt (len $denylist) 0 }}
+{{- $_ := set $processors "transform/traces_filter" (dict "error_mode" "ignore" "trace_statements" (list (dict "context" "span" "conditions" $errorGuard "statements" $statements))) }}
+{{- $tracesExtra = append $tracesExtra "transform/traces_filter" }}
+{{- end }}
+{{- if $dropEmptyEof }}
+{{- /* Drop only records that carry NO information: an empty body AND the
+stdio.eof end-of-stream marker. The engine sends stdio.eof as an OTLP bool, but a
+string form is tolerated so a future serializer change cannot silence the rule
+(OCaml/Go type mismatch would otherwise error every record). */}}
+{{- $_ := set $processors "filter/empty_eof_logs" (dict "error_mode" "ignore" "logs" (dict "log_record" (list "not (IsMatch(body, \"^\\\\s*$\") and (attributes[\"stdio.eof\"] == true or (IsString(attributes[\"stdio.eof\"]) and attributes[\"stdio.eof\"] == \"true\")))"))) }}
+{{- $logsExtra = append $logsExtra "filter/empty_eof_logs" }}
+{{- end }}
+{{- /* Insert the conditional processors immediately before `batch` (and thus
+after memory_limiter) in the affected pipelines. */}}
+{{- range $name, $pipeline := $config.service.pipelines }}
+{{- $extras := list }}
+{{- if eq $name "traces" }}{{ $extras = $tracesExtra }}{{ end }}
+{{- if eq $name "logs" }}{{ $extras = $logsExtra }}{{ end }}
+{{- if gt (len $extras) 0 }}
+{{- $ordered := list }}
+{{- range $proc := $pipeline.processors }}
+{{- if eq $proc "batch" }}
+{{- range $extra := $extras }}{{ $ordered = append $ordered $extra }}{{ end }}
+{{- end }}
+{{- $ordered = append $ordered $proc }}
+{{- end }}
+{{- $_ := set $pipeline "processors" $ordered }}
+{{- end }}
+{{- end }}
 {{- /* The ConfigMap name is release-based (never fullnameOverride-based) because
 the mount is wired through the collector subchart's extraVolumes, which are
 rendered in the subchart scope where only .Release is shared. */}}

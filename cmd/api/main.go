@@ -470,6 +470,10 @@ func run(c *cli.Context) error {
 	}
 
 	traces := repository.NewSpanTreeReconstructor(cfg.Telemetry.TempoURL)
+	// Cache reconstructed templates of *finished* traces only. The reconstructor
+	// confirms a terminal status (success/failed/canceled) from trace_meta before
+	// it serves or stores a template; a nil repository keeps the uncached path.
+	traces.SetTraceMeta(traceMetaRepo)
 	logsClient := repository.NewLogsClient(cfg.Telemetry.LokiURL)
 
 	// --- History / status wiring ---

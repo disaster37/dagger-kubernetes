@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/hex"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -793,5 +794,144 @@ func TestExtractOTLPBatchCarriesCheckSpans(t *testing.T) {
 	got := batch.CheckSpans[0]
 	if got.TraceID != "0123456789abcdef0123456789abcdef" || got.CheckName != "lint" || got.ModuleCommit != "abcdef0123456789" {
 		t.Fatalf("check span = %+v", got)
+	}
+}
+
+// candidateCollectorDenylist is the subset of the chart's candidate denylist
+// (§3.3) that the supervisor also reads: the collector MUST NOT be allowed to
+// drop them, which is why the chart fails when they appear there. The test
+// below uses it to simulate what Tempo/Loki receive once filtering is enabled.
+var candidateCollectorDenylist = []string{
+	"dagger.io/cache.parts",
+	"dagger.io/cache.parts.sizes",
+	"dagger.io/cache.deps",
+	"dagger.io/cache.structural_inputs",
+	"dagger.io/cache.value.",
+	"dagger.io/dag.inputs",
+	"wcprof.wait.",
+}
+
+// denylistDrops reports whether key is dropped by the collector for one of the
+// denylist entries (exact match, or prefix for the trailing-dot entries).
+func denylistDrops(key string) bool {
+	for _, entry := range candidateCollectorDenylist {
+		if strings.HasSuffix(entry, ".") {
+			if strings.HasPrefix(key, strings.TrimSuffix(entry, ".")+".") {
+				return true
+			}
+			continue
+		}
+		if key == entry {
+			return true
+		}
+	}
+	return false
+}
+
+// supervisorSignalBody builds the OTLP traces body of one cache-carrying step
+// as the engine exports it: the remote-cache roots (engine cache id, result id,
+// dag digest, parts/sizes) plus the user-signal attributes the read path needs
+// (dag.call, exec argv/env, exit code).
+func supervisorSignalBody(t *testing.T) []byte {
+	t.Helper()
+	span := &tracepb.Span{
+		TraceId: tid(t, "0123456789abcdef0123456789abcdef"),
+		SpanId:  tid(t, "0123456789abcdef"),
+		Name:    "exec go build ./...",
+		Attributes: []*commonpb.KeyValue{
+			strAttr(telemetryEngineCacheAttr, "cache-abc/1"),
+			strAttr(telemetryCacheResultAttr, "7"),
+			strAttr(telemetryDagDigestAttr, "sha256:recipe7"),
+			strSliceAttr(telemetryCachePartsAttr, `{"part":"fs"}`, `{"part":"metadata"}`),
+			strSliceAttr(telemetryCachePartsSizesAttr, "1024", "512"),
+			strAttr("dagger.io/cache.deps", "sha256:dep1"),
+			strAttr("dagger.io/dag.call", dagCallBetaWithMountedCache),
+			strAttr("dagger.io/exec.argv", "go\x00build\x00./..."),
+			strAttr("dagger.io/exec.env", "GOFLAGS=-mod=mod"),
+			strAttr("dagger.io/exec.secret.env", "TOKEN"),
+		},
+	}
+	rs := &tracepb.ResourceSpans{
+		Resource:   &resourcepb.Resource{Attributes: []*commonpb.KeyValue{strAttr(telemetryEngineCacheAttr, "cache-abc/1")}},
+		ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{span}}},
+	}
+	return mustMarshalRequest(t, rs)
+}
+
+// TestSupervisorIngestUnaffectedByCollectorFiltering pins the ordering contract
+// of handleOTel: the supervisor decodes the OTLP body BEFORE the reverse proxy
+// hands it to the collector, so enabling the collector's drop rules cannot
+// change what the remote cache learns. The test proves both halves:
+//
+//   - the raw body yields the full cache roots and the user signal;
+//   - the filtered copy Tempo/Loki receive loses the denylisted attributes but
+//     keeps every protected one (dag.call, exec argv/env, exit codes), which is
+//     what makes the read path independent of the filtering.
+func TestSupervisorIngestUnaffectedByCollectorFiltering(t *testing.T) {
+	body := supervisorSignalBody(t)
+
+	full := ExtractOTLPBatch("traces", body)
+	if len(full.Roots) != 1 {
+		t.Fatalf("roots = %+v, want one", full.Roots)
+	}
+	root := full.Roots[0]
+	if root.CacheID != "cache-abc/1" || root.Number != 7 || root.Recipe != "sha256:recipe7" {
+		t.Fatalf("root = %+v, want the engine cache entry", root)
+	}
+	if len(root.Parts) != 2 || root.Parts[0].Part != "fs" {
+		t.Fatalf("parts = %+v, want fs+metadata", root.Parts)
+	}
+	var kinds []string
+	for _, ev := range full.CacheEvents {
+		kinds = append(kinds, ev.Kind)
+	}
+	// Cache events are the string-valued dagger.io/cache.* attributes; the parts
+	// ride along as a string slice and are read by cacheRootsFromSpans instead.
+	for _, want := range []string{"result.id", "deps"} {
+		if !slices.Contains(kinds, want) {
+			t.Fatalf("cache events %v missing %q", kinds, want)
+		}
+	}
+	if len(full.TraceIDs) != 1 || full.TraceIDs[0] != "0123456789abcdef0123456789abcdef" {
+		t.Fatalf("trace ids = %v", full.TraceIDs)
+	}
+
+	// The collector forwards a copy with the denylisted attributes removed.
+	var spans []*tracepb.Span
+	for _, swr := range extractTraceSpans(body) {
+		kept := proto.Clone(swr.span).(*tracepb.Span)
+		kept.Attributes = slices.DeleteFunc(kept.Attributes, func(kv *commonpb.KeyValue) bool {
+			return denylistDrops(kv.GetKey())
+		})
+		spans = append(spans, kept)
+	}
+	filtered := mustMarshalRequest(t, &tracepb.ResourceSpans{
+		Resource:   &resourcepb.Resource{Attributes: []*commonpb.KeyValue{strAttr(telemetryEngineCacheAttr, "cache-abc/1")}},
+		ScopeSpans: []*tracepb.ScopeSpans{{Spans: spans}},
+	})
+
+	// The supervisor state is already complete: it came from the raw body.
+	// A Tempo-side view of the same trace simply carries less.
+	filteredRoots := ExtractOTLPBatch("traces", filtered).Roots
+	if len(filteredRoots) != 1 || len(filteredRoots[0].Parts) != 0 {
+		t.Fatalf("filtered roots = %+v, want the entry without parts (collector dropped them)", filteredRoots)
+	}
+
+	// Every protected attribute the read path consumes survives the filtering.
+	keys := map[string]bool{}
+	for _, swr := range extractTraceSpans(filtered) {
+		for _, kv := range swr.span.GetAttributes() {
+			keys[kv.GetKey()] = true
+		}
+	}
+	for _, want := range []string{"dagger.io/dag.call", "dagger.io/exec.argv", "dagger.io/exec.env", "dagger.io/exec.secret.env"} {
+		if !keys[want] {
+			t.Fatalf("protected attribute %q must survive collector filtering, kept %v", want, keys)
+		}
+	}
+	for _, dropped := range []string{"dagger.io/cache.parts", "dagger.io/cache.deps"} {
+		if keys[dropped] {
+			t.Fatalf("attribute %q should have been dropped by the simulated denylist", dropped)
+		}
 	}
 }

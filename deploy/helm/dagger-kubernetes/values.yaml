@@ -1277,7 +1277,41 @@ opentelemetry-collector:
             # Match the supervisor's otel.ingestMaxBodySize (64 MiB) so large
             # OTLP log batches are not rejected by the collector.
             max_request_body_size: 67108864
+  ## @param opentelemetry-collector.config.filtering.spanAttributeDenylist Span attribute keys (or prefixes ending in ".") removed from the Tempo copy of a trace. DEFAULT EMPTY (off): the rules ship disabled and are enabled only after a baseline + canary run. Never list a key the read path consumes (dagger.io/dag.call, dagger.io/exec.*, process.environment_variable.*, process.command_args, wcprof.op.kind, wcprof.exec.argv, dagger.io/ui.*, dagger.io/module.*, dagger.io/check.*, dagger.io/telemetry.*, and the retained cache/dag debug indicators) — the chart fails to render if one is listed.
+  ## @param opentelemetry-collector.config.filtering.dropEmptyEofLogs Drop Loki log records whose body is empty and whose stdio.eof marker is set. DEFAULT FALSE (off); enabled only once the class-A invariants are green on a replayed run and the secret-canary module has passed.
+  ## These two knobs live under `config` because the collector subchart's
+  ## values.schema.json rejects unknown top-level keys (fail-closed). The parent
+  ## chart's otel-collector-configmap.yaml reads them and strips them from the
+  ## rendered relay.yaml, so they never reach the collector itself.
+  ## The raw S3 OTLP archive (otlp-archive/ prefix) is written by the supervisor BEFORE the
+  ## collector proxy, so it is never filtered: deep debugging always has the full payload.
+  config:
+    filtering:
+      spanAttributeDenylist: []
+      dropEmptyEofLogs: false
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 0.0.0.0:4318
+            # Match the supervisor's otel.ingestMaxBodySize (64 MiB) so large
+            # OTLP log batches are not rejected by the collector.
+            max_request_body_size: 67108864
     processors:
+      # memory_limiter runs FIRST in every pipeline (it must see the data before
+      # any other processor buffers it). The collector container limit is
+      # 512 Mi; explicit values (not a percentage) keep the limiter honest if
+      # the limit is ever tuned: 400 Mi limit + 64 Mi spike reserves ~48 Mi of
+      # headroom for the runtime and the in-flight payload.
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 400
+        spike_limit_mib: 64
+        # Explicitly zero the subchart's percentage defaults: the mib values are
+        # authoritative so a future change of the container limit cannot silently
+        # move the limiter above the pod's memory budget.
+        limit_percentage: 0
+        spike_limit_percentage: 0
       batch: {}
       transform/logs:
         log_statements:
@@ -1310,15 +1344,15 @@ opentelemetry-collector:
       pipelines:
         traces:
           receivers: [otlp]
-          processors: [batch]
+          processors: [memory_limiter, batch]
           exporters: [otlphttp/tempo]
         logs:
           receivers: [otlp]
-          processors: [transform/logs, batch]
+          processors: [memory_limiter, transform/logs, batch]
           exporters: [loki]
         metrics:
           receivers: [otlp]
-          processors: [batch]
+          processors: [memory_limiter, batch]
           exporters: [prometheusremotewrite]
 
 ## @skip minio
