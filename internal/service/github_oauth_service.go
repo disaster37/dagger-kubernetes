@@ -1133,6 +1133,14 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 	if strings.TrimSpace(in.Repo) == "" {
 		return fmt.Errorf("%w: repo is required", domain.ErrValidation)
 	}
+	// Issue #91 D1: validate enrollment mode before any mutation.
+	if in.EnrollmentMode != nil {
+		switch *in.EnrollmentMode {
+		case domain.EnrollmentModeChecks, domain.EnrollmentModeWorkflows, domain.EnrollmentModeTelemetry:
+		default:
+			return fmt.Errorf("%w: enrollment mode must be one of %q, %q, %q", domain.ErrInvalidEnrollmentMode, domain.EnrollmentModeChecks, domain.EnrollmentModeWorkflows, domain.EnrollmentModeTelemetry)
+		}
+	}
 	acct, legacy, owner, name, canonical, err := s.resolveRepoAccount(ctx, org, in)
 	if err != nil {
 		return err
@@ -2136,6 +2144,16 @@ func (s *GitHubIntegrationService) applyTriggers(setting *domain.RepoSetting, in
 		setting.RunChecksOnBranchPush = *in.RunChecksOnBranchPush
 	} else if materialize {
 		setting.RunChecksOnBranchPush = s.cfg.DefaultEvents.BranchPush
+	}
+	// Issue #91 D1: enrollment mode validation + persistence.
+	if in.EnrollmentMode != nil {
+		switch *in.EnrollmentMode {
+		case domain.EnrollmentModeChecks, domain.EnrollmentModeWorkflows, domain.EnrollmentModeTelemetry:
+			setting.EnrollmentMode = *in.EnrollmentMode
+		default:
+			// Validation error is returned by the caller; this is defensive.
+			setting.EnrollmentMode = domain.EnrollmentModeChecks
+		}
 	}
 }
 

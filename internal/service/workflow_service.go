@@ -813,6 +813,31 @@ func (s *WorkflowService) GetRun(ctx context.Context, runID string) (*domain.Wor
 	return s.loadRun(ctx, runID)
 }
 
+// ParseWorkflow parses one workflow YAML document (exposed for pre-dispatch
+// workflow resolution in ChecksService, issue #91 D3).
+func (s *WorkflowService) ParseWorkflow(name string, data []byte) (*domain.Workflow, error) {
+	return s.parser.Parse(name, data)
+}
+
+// FindRunsBySHA returns non-terminal workflow runs for the given org/project/SHA.
+// Used by ChecksService for webhook idempotency (issue #91, D3).
+func (s *WorkflowService) FindRunsBySHA(ctx context.Context, orgID, projectID, sha string) ([]*domain.WorkflowRun, error) {
+	if s.repo == nil {
+		return nil, nil
+	}
+	runs, err := s.repo.ListRuns(ctx, &domain.WorkflowRunFilter{OrgID: orgID, ProjectID: projectID})
+	if err != nil {
+		return nil, err
+	}
+	var out []*domain.WorkflowRun
+	for _, r := range runs {
+		if r.SHA == sha && r.Status != "success" && r.Status != "failed" && r.Status != "canceled" {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
 // Dispatch starts a workflow_dispatch run from the indexed catalog.
 func (s *WorkflowService) Dispatch(ctx context.Context, orgID, projectID, workflowName, ref string, inputs map[string]any, caller *domain.Identity) (*domain.WorkflowRun, error) {
 	if !s.enabled.Load() {

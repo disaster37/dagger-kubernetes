@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,13 +47,42 @@ type ChecksService struct {
 	traceMeta     domain.TraceMetaRepository
 	repoSettings  domain.RepoSettingRepository
 	workflows     *WorkflowService
+	workflowDefs  domain.WorkflowRepository
+	githubAPI     domain.GitHubActionsAPI
 	providers     map[domain.ForgeKind]domain.ForgeProvider
 	publicURL     string
 	webhookSecret string
+	approvalTag   string
+	rateLimiter   *WebhookRateLimiter
 	enabled       atomic.Bool
 	silent        atomic.Bool
 	logger        *logrus.Logger
+
+	// pendingApprovals holds out-of-order issue_comment approvals keyed by
+	// (orgID, repo, prNumber, sha) until the matching pull_request event
+	// arrives (issue #91, D6). Leader-local, bounded, TTL-evicted.
+	pendingApprovalsMu sync.Mutex
+	pendingApprovals   map[string]*pendingApproval
 }
+
+// pendingApproval is one out-of-order approval-tag record.
+type pendingApproval struct {
+	includeSecrets bool
+	author         string
+	association    string
+	permission     string
+	createdAt      time.Time
+}
+
+const (
+	pendingApprovalTTL     = time.Hour
+	pendingApprovalMaxSize = 1024
+)
+
+// checksEquivalentCallRe matches a workflow job call that embeds the repo's
+// checks (issue #91, D2): "checks", "check", "test", or a prefixed form like
+// "checks:lint", "test:unit", "check/lint".
+var checksEquivalentCallRe = regexp.MustCompile(`(?i)^(checks?|test)([.:/_-]|$)`)
 
 // WebhookResult is the outcome of one forge delivery. Ignored deliveries carry
 // a reason and no event; accepted deliveries carry the parsed event.
@@ -73,6 +104,8 @@ func NewChecksService(sources domain.ForgeSourceRepository, secrets *SecretServi
 		sources: sources, secrets: secrets, projects: projects, orgs: orgs, runner: runner,
 		checkRuns: checkRuns, workflows: workflows, providers: m, publicURL: publicURL,
 		webhookSecret: webhookSecret, logger: logger,
+		approvalTag:      "/dagger-approve",
+		pendingApprovals: make(map[string]*pendingApproval),
 	}
 	svc.enabled.Store(true)
 	return svc
@@ -101,6 +134,34 @@ func (s *ChecksService) WithRepoSettings(repoSettings domain.RepoSettingReposito
 // the completion backfill. Without it both paths are inert.
 func (s *ChecksService) WithTraceMeta(tm domain.TraceMetaRepository) *ChecksService {
 	s.traceMeta = tm
+	return s
+}
+
+// WithRateLimiter sets the webhook rate limiter (issue #91, D10).
+func (s *ChecksService) WithRateLimiter(rl *WebhookRateLimiter) *ChecksService {
+	s.rateLimiter = rl
+	return s
+}
+
+// WithWorkflowDefs sets the workflow catalog repository for pre-dispatch
+// workflow lookup (issue #91, D3).
+func (s *ChecksService) WithWorkflowDefs(defs domain.WorkflowRepository) *ChecksService {
+	s.workflowDefs = defs
+	return s
+}
+
+// WithGitHubAPI sets the GitHub Actions API client for workflow content fetch
+// and approval-tag permission checks (issue #91).
+func (s *ChecksService) WithGitHubAPI(api domain.GitHubActionsAPI) *ChecksService {
+	s.githubAPI = api
+	return s
+}
+
+// WithApprovalTag sets the PR approval tag (issue #91, D6).
+func (s *ChecksService) WithApprovalTag(tag string) *ChecksService {
+	if tag != "" {
+		s.approvalTag = tag
+	}
 	return s
 }
 
@@ -148,6 +209,11 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 	if !s.enabled.Load() {
 		return &WebhookResult{Ignored: true, Reason: "checks_disabled", RawEvent: rawEvent}, nil
 	}
+	// Issue #91 D10: application-level rate limiting (after HMAC verify, before
+	// any classification or dispatch work).
+	if s.rateLimiter != nil && !s.rateLimiter.Allow(sourceID, src.OrgID) {
+		return nil, domain.ErrRateLimited
+	}
 	disposition, err := domain.ClassifyAndParseForgeWebhook(provider, rawEvent, body)
 	if err != nil {
 		return nil, err
@@ -159,19 +225,103 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 	if ev.Repo == "" {
 		ev.Repo = src.Repo
 	}
+	// Issue #91 D7: issue_comment events carry PR approval tags. They are
+	// handled separately from the checks/workflows dispatch path.
+	if ev.Event == "issue_comment" {
+		return s.handleIssueComment(ctx, src, ev, rawEvent)
+	}
+	var setting *domain.RepoSetting
 	if s.repoSettings != nil {
 		canonical := domain.CanonicalForgeRepo(provider, src.BaseURL, ev.Repo)
-		setting, err := s.repoSettings.Get(ctx, src.OrgID, canonical)
+		setting, err = s.repoSettings.Get(ctx, src.OrgID, canonical)
 		if err != nil && !errors.Is(err, domain.ErrNotFound) {
 			return nil, err
 		}
 		if err == nil && !setting.AllowsWebhookEvent(ev) {
 			return &WebhookResult{Ignored: true, Reason: "trigger_disabled", RawEvent: disposition.RawEvent}, nil
 		}
+		if errors.Is(err, domain.ErrNotFound) {
+			setting = nil
+		}
+	}
+	// Issue #91 D3: enrollment mode gate. Telemetry-mode repos never dispatch
+	// anything locally — they only receive remote-CI telemetry.
+	mode := domain.EnrollmentModeChecks
+	if setting != nil {
+		mode = setting.Mode()
+	}
+	if mode == domain.EnrollmentModeTelemetry {
+		return &WebhookResult{Ignored: true, Reason: "telemetry_only", RawEvent: rawEvent}, nil
 	}
 	proj, err := s.projects.GetOrCreateByName(ctx, src.OrgID, ev.Repo)
 	if err != nil {
 		return nil, err
+	}
+	// Issue #91 D3: workflow-first orchestration. In workflows mode, resolve
+	// applicable workflows BEFORE creating a CheckRunRecord; a checks-inclusive
+	// workflow suppresses the separate checks dispatch.
+	if mode == domain.EnrollmentModeWorkflows && s.workflows != nil {
+		workflows, werr := s.resolveWorkflowsForEvent(ctx, src, setting, ev, proj)
+		if werr != nil {
+			// Fail closed in workflows mode: the user explicitly chose
+			// workflow-driven CI; silently falling back to checks would run
+			// the wrong thing.
+			return nil, fmt.Errorf("resolve workflows: %w", werr)
+		}
+		applicable := filterWorkflowsForEvent(workflows, ev)
+		if len(applicable) > 0 && anyWorkflowHasChecks(applicable) {
+			// Use case 2: run ONLY the workflows. No CheckRunRecord, no check Job.
+			if ev.IsFork && !s.hasValidApproval(ctx, src, ev) {
+				// Fork PRs still hold for approval. Create a minimal
+				// CheckRunRecord in waiting_approval purely as the approval
+				// vehicle (it carries WorkflowFiles for the eventual run).
+				return s.holdForkForApproval(ctx, src, proj, ev, applicable, rawEvent)
+			}
+			// Idempotency: skip workflows that already have a non-terminal run
+			// for this SHA (duplicate webhook deliveries).
+			existingRuns, _ := s.workflows.FindRunsBySHA(ctx, src.OrgID, proj.ID, ev.SHA)
+			existingNames := make(map[string]bool, len(existingRuns))
+			for _, r := range existingRuns {
+				existingNames[r.Workflow] = true
+			}
+			for _, wf := range applicable {
+				if existingNames[wf.Name] {
+					continue
+				}
+				if _, serr := s.workflows.Start(ctx, StartWorkflowInput{
+					Workflow: wf, OrgID: src.OrgID, ProjectID: proj.ID, Repo: ev.Repo,
+					SHA: ev.SHA, Ref: ev.Ref, DefaultBranch: ev.DefaultBranch,
+					TargetBranch: ev.TargetBranch, Tag: ev.Tag, PRNumber: ev.PRNumber,
+					IsFork: ev.IsFork, IsRelease: ev.Event == "release",
+					TriggeredBy: "webhook",
+				}); serr != nil {
+					s.logger.WithError(serr).WithField("workflow", wf.Name).Warn("workflow start failed")
+				}
+			}
+			return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
+		}
+		// Workflows exist but none is checks-inclusive: start them alongside
+		// checks (complementary, not duplicative), then fall through to the
+		// checks dispatch below.
+		existingRuns, _ := s.workflows.FindRunsBySHA(ctx, src.OrgID, proj.ID, ev.SHA)
+		existingNames := make(map[string]bool, len(existingRuns))
+		for _, r := range existingRuns {
+			existingNames[r.Workflow] = true
+		}
+		for _, wf := range applicable {
+			if existingNames[wf.Name] {
+				continue
+			}
+			if _, serr := s.workflows.Start(ctx, StartWorkflowInput{
+				Workflow: wf, OrgID: src.OrgID, ProjectID: proj.ID, Repo: ev.Repo,
+				SHA: ev.SHA, Ref: ev.Ref, DefaultBranch: ev.DefaultBranch,
+				TargetBranch: ev.TargetBranch, Tag: ev.Tag, PRNumber: ev.PRNumber,
+				IsFork: ev.IsFork, IsRelease: ev.Event == "release",
+				TriggeredBy: "webhook",
+			}); serr != nil {
+				s.logger.WithError(serr).WithField("workflow", wf.Name).Warn("workflow start failed")
+			}
+		}
 	}
 	now := time.Now().UTC()
 	record := &domain.CheckRunRecord{
@@ -196,6 +346,22 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 	}
 	if ev.IsFork {
 		record.Status = "waiting_approval"
+		// Issue #91 D6: check for an out-of-order approval tag that arrived
+		// before this pull_request event.
+		if pa := s.consumePendingApproval(src.OrgID, ev.Repo, ev.PRNumber, ev.SHA); pa != nil {
+			record.Status = "running"
+			record.ApprovedBy = "tag:" + pa.author
+			record.ApprovalTagSHA = ev.SHA
+			record.ApprovalTagBy = pa.author
+			now := time.Now().UTC()
+			record.ApprovedAt = &now
+			record.ApprovalTagAt = &now
+			record.IncludeSecrets = pa.includeSecrets
+			s.logger.WithFields(logrus.Fields{
+				"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
+				"commenter": pa.author, "result": "pending_approval_applied",
+			}).Info("pr approval tag processed")
+		}
 	}
 	// A duplicate delivery for an already-active run is an idempotent no-op: it
 	// must not rotate the run token or re-dispatch the Job (webhook replays).
@@ -422,13 +588,14 @@ type checkCandidate struct {
 // check item it belongs to and stores the trace ID server-side. The trace ID is
 // the OTLP trace's own hex id; checkName/moduleCommit are client-influenced
 // lookup keys only. Any failure leaves the item's TraceID empty (never guessed).
-func (s *ChecksService) AttributeCheckTrace(ctx context.Context, orgID, traceID, checkName, moduleCommit string) {
+// Returns true when a matching check item was found and updated.
+func (s *ChecksService) AttributeCheckTrace(ctx context.Context, orgID, traceID, checkName, moduleCommit string) bool {
 	if s.checkRuns == nil || s.traceMeta == nil {
-		return
+		return false
 	}
 	checkName = domain.StripControl(strings.TrimSpace(checkName))
 	if checkName == "" || !domain.ValidTraceIDKey(traceID) {
-		return
+		return false
 	}
 	checkName = clampIngestField(checkName)
 	moduleCommit = clampIngestField(domain.StripControl(strings.TrimSpace(moduleCommit)))
@@ -442,7 +609,7 @@ func (s *ChecksService) AttributeCheckTrace(ctx context.Context, orgID, traceID,
 
 	cand, ok := s.findCheckForTrace(ctx, orgID, checkName, moduleCommit)
 	if !ok {
-		return
+		return false
 	}
 	// Re-read before writing: skip the write entirely when the item already
 	// carries a trace ID, so a live check's repeated batches don't churn Raft.
@@ -452,11 +619,11 @@ func (s *ChecksService) AttributeCheckTrace(ctx context.Context, orgID, traceID,
 			"org_id":       orgID,
 			"check_run_id": cand.record.ID,
 		}).Warn("reload check run for trace attribution failed")
-		return
+		return false
 	}
 	idx := checkItemIndex(record, cand.itemName)
 	if idx < 0 || record.Checks[idx].TraceID != "" {
-		return
+		return true // already correlated
 	}
 	// Apply the trace id to the in-memory snapshot (for older-node full-replace
 	// compatibility) and request a surgical merge: only the named item's
@@ -469,7 +636,9 @@ func (s *ChecksService) AttributeCheckTrace(ctx context.Context, orgID, traceID,
 			"check_run_id": record.ID,
 			"trace_id":     traceID,
 		}).Warn("persist check trace id failed")
+		return false
 	}
+	return true
 }
 
 // persistCheckTraceIdentity stores the check name/commit a trace reports so a
@@ -965,4 +1134,331 @@ func (s *ChecksService) Delete(ctx context.Context, id string) error {
 		return err
 	}
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Issue #91: enrollment modes, workflow precedence, approval tags
+// ---------------------------------------------------------------------------
+
+// resolveWorkflowsForEvent loads and parses workflow definitions applicable to
+// this event, using the indexed catalog first and falling back to a bounded
+// forge API fetch (issue #91, D3).
+func (s *ChecksService) resolveWorkflowsForEvent(ctx context.Context, src *domain.ForgeSource, setting *domain.RepoSetting, ev *domain.WebhookEvent, proj *domain.Project) ([]*domain.Workflow, error) {
+	// Fast path: indexed catalog synced by OnCommitLoaded on default-branch pushes.
+	if s.workflowDefs != nil {
+		defs, err := s.workflowDefs.ListDefs(ctx, src.OrgID, proj.ID)
+		if err == nil && len(defs) > 0 {
+			workflows := make([]*domain.Workflow, 0, len(defs))
+			for _, d := range defs {
+				wf := d.Workflow
+				workflows = append(workflows, &wf)
+			}
+			return workflows, nil
+		}
+	}
+	// Slow path: fetch .dagger/workflows/*.yaml from the forge API at the event SHA.
+	if s.githubAPI == nil || src.Provider != domain.ForgeGitHub {
+		return nil, nil
+	}
+	owner, repo := splitOwnerRepo(src.Repo)
+	if owner == "" || repo == "" {
+		return nil, nil
+	}
+	token, err := s.secrets.OpenRaw(domain.SecretScopeOrg, src.OrgID, src.TokenCiphertext)
+	if err != nil {
+		return nil, fmt.Errorf("open forge token: %w", err)
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	paths, err := s.githubAPI.ListRepoTree(fetchCtx, src.BaseURL, token, owner, repo, ev.SHA)
+	if err != nil {
+		return nil, fmt.Errorf("list repo tree: %w", err)
+	}
+	var workflows []*domain.Workflow
+	fileCount := 0
+	for _, path := range paths {
+		if !strings.HasPrefix(path, ".dagger/workflows/") || (!strings.HasSuffix(path, ".yaml") && !strings.HasSuffix(path, ".yml")) {
+			continue
+		}
+		if fileCount >= 20 {
+			break
+		}
+		fileCount++
+		raw, err := s.githubAPI.GetRepoContents(fetchCtx, src.BaseURL, token, owner, repo, path, ev.SHA)
+		if err != nil {
+			return nil, fmt.Errorf("fetch %s: %w", path, err)
+		}
+		wf, err := s.workflows.ParseWorkflow(path, raw)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+		workflows = append(workflows, wf)
+	}
+	return workflows, nil
+}
+
+// filterWorkflowsForEvent returns workflows matching the event that are not
+// after_checks (those start from OnChecksSucceeded).
+func filterWorkflowsForEvent(workflows []*domain.Workflow, ev *domain.WebhookEvent) []*domain.Workflow {
+	var out []*domain.Workflow
+	for _, wf := range workflows {
+		if wf.AfterChecks {
+			continue
+		}
+		if workflowMatchesEvent(wf, ev.Event) {
+			out = append(out, wf)
+		}
+	}
+	return out
+}
+
+// anyWorkflowHasChecks reports whether any workflow is checks-inclusive
+// (issue #91, D2): either the workflow root has checks: true, or any job's
+// call matches the checks-equivalent pattern.
+func anyWorkflowHasChecks(workflows []*domain.Workflow) bool {
+	for _, wf := range workflows {
+		if wf.Checks {
+			return true
+		}
+		for _, job := range wf.Jobs {
+			if checksEquivalentCallRe.MatchString(job.Call) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// holdForkForApproval creates a minimal CheckRunRecord in waiting_approval as
+// the approval vehicle for a fork PR in workflows mode (issue #91, 4.5).
+func (s *ChecksService) holdForkForApproval(ctx context.Context, src *domain.ForgeSource, proj *domain.Project, ev *domain.WebhookEvent, workflows []*domain.Workflow, rawEvent string) (*WebhookResult, error) {
+	now := time.Now().UTC()
+	record := &domain.CheckRunRecord{
+		ID:            fmt.Sprintf("check-%s-%s", src.ID, ev.SHA),
+		OrgID:         src.OrgID,
+		ProjectID:     proj.ID,
+		SourceID:      src.ID,
+		Provider:      src.Provider,
+		Repo:          ev.Repo,
+		Event:         ev.Event,
+		SHA:           ev.SHA,
+		Ref:           ev.Ref,
+		DefaultBranch: ev.DefaultBranch,
+		TargetBranch:  ev.TargetBranch,
+		Tag:           ev.Tag,
+		PRNumber:      ev.PRNumber,
+		IsFork:        true,
+		IsRelease:     ev.Event == "release",
+		Status:        "waiting_approval",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if s.checkRuns != nil {
+		if err := s.checkRuns.Upsert(ctx, record); err != nil {
+			return nil, err
+		}
+	}
+	s.logger.WithFields(logrus.Fields{
+		"source_id": src.ID,
+		"sha":       ev.SHA,
+		"pr":        ev.PRNumber,
+	}).Info("fork PR workflow run held for approval")
+	return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
+}
+
+// hasValidApproval checks whether a fork PR event has a valid approval tag
+// bound to the current SHA (issue #91, D6).
+func (s *ChecksService) hasValidApproval(ctx context.Context, src *domain.ForgeSource, ev *domain.WebhookEvent) bool {
+	if s.checkRuns == nil {
+		return false
+	}
+	recordID := fmt.Sprintf("check-%s-%s", src.ID, ev.SHA)
+	record, err := s.checkRuns.Get(ctx, recordID)
+	if err != nil {
+		return false
+	}
+	return record.ApprovalTagSHA == ev.SHA && record.Status != "waiting_approval"
+}
+
+// handleIssueComment processes an issue_comment webhook for the PR approval
+// tag flow (issue #91, D6/D7).
+func (s *ChecksService) handleIssueComment(ctx context.Context, src *domain.ForgeSource, ev *domain.WebhookEvent, rawEvent string) (*WebhookResult, error) {
+	includeSecrets, ok := domain.ParseApprovalTag(ev.CommentBody, s.approvalTag)
+	if !ok {
+		return &WebhookResult{Ignored: true, Reason: "not_approval_tag", RawEvent: rawEvent}, nil
+	}
+	// Authorization: verify via the GitHub collaborator permission API (never
+	// trust the payload alone) AND cross-check author_association.
+	if s.githubAPI == nil {
+		s.logger.WithFields(logrus.Fields{
+			"repo": ev.Repo, "pr": ev.PRNumber, "commenter": ev.CommentAuthor,
+		}).Warn("approval tag ignored: github api not configured")
+		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+	}
+	owner, repo := splitOwnerRepo(src.Repo)
+	if owner == "" || repo == "" {
+		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+	}
+	token, err := s.secrets.OpenRaw(domain.SecretScopeOrg, src.OrgID, src.TokenCiphertext)
+	if err != nil {
+		s.logger.WithError(err).Warn("approval tag: open forge token failed")
+		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+	}
+	permission, err := s.githubAPI.GetCollaboratorPermission(ctx, src.BaseURL, token, owner, repo, ev.CommentAuthor)
+	if err != nil {
+		// Fail closed: GitHub API unavailable or token lacks scope.
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"repo": ev.Repo, "pr": ev.PRNumber, "commenter": ev.CommentAuthor,
+		}).Warn("approval tag: collaborator permission check failed")
+		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+	}
+	// Defense in depth: payload author_association must also be privileged.
+	switch ev.CommentAssociation {
+	case "OWNER", "MEMBER", "COLLABORATOR":
+	default:
+		s.logger.WithFields(logrus.Fields{
+			"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
+			"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
+			"permission": permission, "result": "rejected_association",
+		}).Info("pr approval tag processed")
+		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+	}
+	switch permission {
+	case "admin", "maintain", "write":
+	default:
+		s.logger.WithFields(logrus.Fields{
+			"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
+			"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
+			"permission": permission, "result": "rejected_permission",
+		}).Info("pr approval tag processed")
+		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+	}
+	// include-secrets requires GitHub admin permission.
+	if includeSecrets && permission != "admin" {
+		includeSecrets = false
+	}
+	s.logger.WithFields(logrus.Fields{
+		"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
+		"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
+		"permission": permission, "include_secrets": includeSecrets, "result": "approved",
+	}).Info("pr approval tag processed")
+	// Find the matching CheckRunRecord and approve it.
+	if s.checkRuns != nil {
+		recordID := fmt.Sprintf("check-%s-%s", src.ID, ev.SHA)
+		record, err := s.checkRuns.Get(ctx, recordID)
+		if err == nil && record.Status == "waiting_approval" {
+			now := time.Now().UTC()
+			record.Status = "running"
+			record.ApprovedBy = "tag:" + ev.CommentAuthor
+			record.ApprovedAt = &now
+			record.ApprovalTagSHA = ev.SHA
+			record.ApprovalTagBy = ev.CommentAuthor
+			record.ApprovalTagAt = &now
+			record.IncludeSecrets = includeSecrets
+			record.UpdatedAt = now
+			if err := s.checkRuns.Upsert(ctx, record); err != nil {
+				return nil, err
+			}
+			if err := s.dispatchCheckJob(ctx, src, record); err != nil {
+				s.failDispatch(ctx, src, record, err)
+				return &WebhookResult{Event: ev, RawEvent: rawEvent}, err
+			}
+			return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
+		}
+		// Out-of-order delivery: the pull_request event hasn't arrived yet.
+		// Store the approval as pending (bounded, TTL-evicted).
+		if errors.Is(err, domain.ErrNotFound) {
+			s.storePendingApproval(src.OrgID, ev.Repo, ev.PRNumber, ev.SHA, &pendingApproval{
+				includeSecrets: includeSecrets,
+				author:         ev.CommentAuthor,
+				association:    ev.CommentAssociation,
+				permission:     permission,
+				createdAt:      time.Now().UTC(),
+			})
+		}
+	}
+	return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
+}
+
+// storePendingApproval stores an out-of-order approval (issue #91, D6).
+func (s *ChecksService) storePendingApproval(orgID, repo string, prNumber int, sha string, pa *pendingApproval) {
+	s.pendingApprovalsMu.Lock()
+	defer s.pendingApprovalsMu.Unlock()
+	key := fmt.Sprintf("%s\x00%s\x00%d\x00%s", orgID, repo, prNumber, sha)
+	if len(s.pendingApprovals) >= pendingApprovalMaxSize {
+		// Evict oldest.
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range s.pendingApprovals {
+			if oldestKey == "" || v.createdAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.createdAt
+			}
+		}
+		if oldestKey != "" {
+			delete(s.pendingApprovals, oldestKey)
+		}
+	}
+	s.pendingApprovals[key] = pa
+}
+
+// consumePendingApproval retrieves and removes a pending approval.
+func (s *ChecksService) consumePendingApproval(orgID, repo string, prNumber int, sha string) *pendingApproval {
+	s.pendingApprovalsMu.Lock()
+	defer s.pendingApprovalsMu.Unlock()
+	key := fmt.Sprintf("%s\x00%s\x00%d\x00%s", orgID, repo, prNumber, sha)
+	pa, ok := s.pendingApprovals[key]
+	if !ok {
+		return nil
+	}
+	if time.Since(pa.createdAt) > pendingApprovalTTL {
+		delete(s.pendingApprovals, key)
+		return nil
+	}
+	delete(s.pendingApprovals, key)
+	return pa
+}
+
+// ClassifyAndPersistOrigin determines the Origin/RunKind for an ingested trace
+// and persists them on the TraceMeta (issue #91, D9). Best-effort: failures are
+// logged and never block ingest.
+//
+//   - hasCheckCorrelation: AttributeCheckTrace matched a CheckRunRecord.
+//   - ciProvider/ciRepo: from the OTLP resource attributes.
+//   - telemetry-mode repos in the org classify as "remote-ci".
+func (s *ChecksService) ClassifyAndPersistOrigin(ctx context.Context, orgID, traceID, ciProvider, ciRepo string, hasCheckCorrelation bool) {
+	if s.traceMeta == nil || s.repoSettings == nil {
+		return
+	}
+	telemetryRepos := make(map[string]bool)
+	settings, err := s.repoSettings.ListByOrg(ctx, orgID)
+	if err == nil {
+		for _, st := range settings {
+			if st.Mode() == domain.EnrollmentModeTelemetry {
+				telemetryRepos[strings.ToLower(st.Repo)] = true
+				// Also index the owner/name form (without host).
+				parts := strings.Split(st.Repo, "/")
+				if len(parts) >= 2 {
+					telemetryRepos[strings.ToLower(strings.Join(parts[len(parts)-2:], "/"))] = true
+				}
+			}
+		}
+	}
+	origin, runKind := ClassifyTraceOrigin(ciProvider, ciRepo, hasCheckCorrelation, false, telemetryRepos)
+	if origin == TraceOriginUser && runKind == "" {
+		return // default; nothing to persist
+	}
+	existing, err := s.traceMeta.Get(ctx, traceID)
+	if err != nil {
+		return
+	}
+	if existing.Origin == origin && existing.RunKind == runKind {
+		return
+	}
+	existing.Origin = origin
+	existing.RunKind = runKind
+	existing.UpdatedAt = time.Now().UTC()
+	if err := s.traceMeta.UpsertIngest(ctx, existing); err != nil {
+		s.logger.WithError(err).WithField("trace_id", traceID).Debug("persist trace origin failed")
+	}
 }
