@@ -88,7 +88,7 @@ func TestGitHubRegisterWebhookNarrowsEvents(t *testing.T) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"push", "pull_request", "release"}
+	want := []string{"push", "pull_request", "release", "issue_comment"}
 	if len(payload.Events) != len(want) {
 		t.Fatalf("events = %v, want %v", payload.Events, want)
 	}

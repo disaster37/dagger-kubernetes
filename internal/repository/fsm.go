@@ -3646,6 +3646,22 @@ func (f *FSM) listTraces(filter *domain.TraceFilter) []*domain.TraceListResult {
 		if filter.Username != "" && !containsFold(r.Username, filter.Username) {
 			continue
 		}
+		// Issue #91 D8: origin/run_kind/mine filters. These can only narrow,
+		// never widen, the existing org/group/user scoping in traceMatches.
+		if len(filter.Origins) > 0 && !originMatches(filter.Origins, r.Origin) {
+			continue
+		}
+		if len(filter.RunKinds) > 0 && !runKindMatches(filter.RunKinds, r.RunKind) {
+			continue
+		}
+		if filter.Mine != nil && filter.UserID != "" {
+			if *filter.Mine && r.UserID != filter.UserID {
+				continue
+			}
+			if !*filter.Mine && r.UserID == filter.UserID {
+				continue
+			}
+		}
 		out = append(out, r)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -3667,6 +3683,32 @@ func traceSortKey(m *domain.TraceMeta) time.Time {
 		return m.StartedAt
 	}
 	return m.UpdatedAt
+}
+
+// originMatches reports whether a trace's origin matches any of the requested
+// origins. Empty origin on the trace means "user" (legacy rows).
+func originMatches(origins []string, traceOrigin string) bool {
+	if traceOrigin == "" {
+		traceOrigin = "user"
+	}
+	for _, o := range origins {
+		if o == traceOrigin {
+			return true
+		}
+	}
+	return false
+}
+
+// runKindMatches reports whether a trace's run kind matches any of the
+// requested run kinds. Empty run kind on the trace matches only an empty
+// filter entry.
+func runKindMatches(runKinds []string, traceRunKind string) bool {
+	for _, rk := range runKinds {
+		if rk == traceRunKind {
+			return true
+		}
+	}
+	return false
 }
 
 // containsFold reports whether s contains substr (ASCII case-insensitive).

@@ -22,6 +22,7 @@ type rawWorkflow struct {
 	Name        string              `yaml:"name"`
 	On          rawTriggers         `yaml:"on"`
 	AfterChecks *bool               `yaml:"after_checks"`
+	Checks      *bool               `yaml:"checks"`
 	Jobs        map[string]rawJob   `yaml:"jobs"`
 	Inputs      map[string]rawInput `yaml:"inputs"`
 }
@@ -93,6 +94,9 @@ func (p *WorkflowFileParser) Parse(name string, data []byte) (*domain.Workflow, 
 	}
 	if raw.AfterChecks != nil {
 		wf.AfterChecks = *raw.AfterChecks
+	}
+	if raw.Checks != nil {
+		wf.Checks = *raw.Checks
 	}
 	wf.On = domain.WorkflowTriggers{
 		Push:         truthy(raw.On.Push),
