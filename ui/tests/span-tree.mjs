@@ -510,6 +510,58 @@ check(
     check('collectHiddenCacheMounts reports a capped walk', got.truncated === true, String(got.truncated))
     check('collectHiddenCacheMounts still returns a bounded label list', got.labels.length === 0 && got.total === 0, JSON.stringify(got))
   }
+
+  // (h) the deep transport chain observed in a real eof-run artifact:
+  //   ci export → passthrough `load workspace: .` → internal `POST /query` →
+  //   row `load module: ./dagger` → internal `Query.moduleSource` → row
+  //   `load SDK for helm: go` (no exec) → internal mount-only
+  //   `Container.withMountedCache` holding /go/pkg/mod [SHARED].
+  // The mount must surface in the load-SDK row's detail block without ever
+  // adding a row, at every focus level of the chain, and without touching the
+  // log-scope rules.
+  {
+    const mountOnly = mountSpan('m-cache', [{ path: '/go/pkg/mod', sharing: 'SHARED' }], { 'dagger.io/ui.internal': 'true' })
+    const loadSDK = node('sdk', 'load SDK for helm: go', T0, 50, {}, [mountOnly])
+    const querySrc = node('qsrc', 'Query.moduleSource', T0, 60, {}, [loadSDK])
+    const loadModule = node('mod', 'load module: ./dagger', T0, 70, {}, [querySrc])
+    const postQuery = node('pq', 'POST /query', T0, 80, {}, [loadModule])
+    const loadWorkspace = node('lw', 'load workspace: .', T0, 90, { 'dagger.io/ui.passthrough': 'true' }, [postQuery])
+    const ciExport = node('ci', 'ci export --path out', T0, 100, {}, [loadWorkspace])
+
+    // Passthrough and internal promotion collapse the transport chain: the
+    // root focus renders the module row, the module focus the SDK row.
+    const rootRows = st.visibleChildren(ciExport.children).map((n) => n.name)
+    check(
+      'deep chain: root focus renders the load-module row through passthrough+internal promotion',
+      rootRows.length === 1 && rootRows[0] === 'load module: ./dagger',
+      rootRows.join(' | '),
+    )
+    const modRows = st.visibleChildren(loadModule.children).map((n) => n.name)
+    check(
+      'deep chain: module focus renders the load-SDK row through Query.-internal promotion',
+      modRows.length === 1 && modRows[0] === 'load SDK for helm: go',
+      modRows.join(' | '),
+    )
+
+    // The mount-only span never becomes a row and the SDK row (itself without
+    // a meaningful exec) renders no sub-span: the mount is only reachable
+    // through the hidden block.
+    check('deep chain: hasMeaningfulExec stays false for the mount-only span', st.hasMeaningfulExec(mountOnly) === false)
+    check('deep chain: the exec-less SDK row still renders no sub-span', st.flattenVisibleChildren(loadSDK).spans.length === 0)
+
+    const got = st.collectHiddenCacheMounts(loadSDK)
+    check(
+      'deep chain: the SDK row detail exposes the hidden SHARED cache mount',
+      got.total === 1 && got.truncated === false && got.labels[0] === '<unnamed cache> → /go/pkg/mod [SHARED]',
+      JSON.stringify(got),
+    )
+
+    // The log scope is untouched: the internal mount span gets no owner entry of
+    // its own and the SDK row keeps owning its subtree.
+    const owners = st.computeRowOwners(loadModule)
+    check('deep chain: computeRowOwners omits the internal mount span', !owners.has('m-cache'), [...owners.keys()].join(','))
+    check('deep chain: computeRowOwners maps the SDK row to itself', owners.get('sdk') === 'sdk', String(owners.get('sdk')))
+  }
 }
 
 rmSync(harnessDir, { recursive: true, force: true })
