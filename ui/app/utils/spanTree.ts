@@ -326,6 +326,59 @@ export function cacheMountLabel(m: MountInfo): string {
   return `${cacheMountName(m)} → ${m.path}${sharing}`
 }
 
+// hiddenCacheMountLimit caps the mount labels rendered for one row; a
+// pathological trace can mount hundreds of caches and the detail must stay
+// readable. The remainder is only counted.
+export const hiddenCacheMountLimit = 20
+
+// hiddenCacheMountScanCap bounds the subtree walk, so a tree with tens of
+// thousands of hidden spans cannot stall a render.
+export const hiddenCacheMountScanCap = 2000
+
+// HiddenCacheMounts is the outcome of collectHiddenCacheMounts: the distinct
+// mount labels hidden below a row (capped for display), the real total and
+// whether the walk stopped at the scan cap instead of covering the subtree.
+export interface HiddenCacheMounts {
+  labels: string[]
+  total: number
+  truncated: boolean
+}
+
+// collectHiddenCacheMounts gathers the cache mounts of the spans that are NOT
+// rendered below root — internal, passthrough, encapsulated, or inside a
+// collapsed row — so a row's detail can show them WITHOUT making those spans
+// visible and without touching the folding rules. This is the case of a
+// mount-only `withMountedCache` span: it stays folded (hasMeaningfulExec is
+// false for a mount-only exec) yet its mount is real data the user asked for.
+//
+// A label already carried by a rendered span is dropped, so the block never
+// duplicates what zooming into the row shows. Purely presentational: it changes
+// neither visibleChildren/flattenVisible nor hasMeaningfulExec/LevelSpanIDs,
+// and therefore no log scope.
+export function collectHiddenCacheMounts(root: SpanNode): HiddenCacheMounts {
+  const rendered = new Set<string>([root.span_id])
+  for (const entry of flattenVisibleChildren(root).spans) rendered.add(entry.node.span_id)
+
+  const visible = new Set<string>()
+  const hidden = new Set<string>()
+  let scanned = 0
+  let truncated = false
+  const walk = (n: SpanNode): void => {
+    if (scanned >= hiddenCacheMountScanCap) {
+      truncated = true
+      return
+    }
+    scanned++
+    const target = rendered.has(n.span_id) ? visible : hidden
+    for (const m of n.exec?.mounts ?? []) target.add(cacheMountLabel(m))
+    for (const c of n.children ?? []) walk(c)
+  }
+  walk(root)
+
+  const labels = [...hidden].filter((label) => !visible.has(label))
+  return { labels: labels.slice(0, hiddenCacheMountLimit), total: labels.length, truncated }
+}
+
 // findSpanPathByID returns the breadcrumb path (root → node) to the span with
 // the given id, or null when absent. Used to zoom a sub-span into focus.
 export function findSpanPathByID(node: SpanNode | null, spanID: string): SpanNode[] | null {

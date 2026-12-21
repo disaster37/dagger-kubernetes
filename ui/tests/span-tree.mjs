@@ -401,6 +401,117 @@ check(
   }
 }
 
+// --- hidden cache mounts (folded sub-spans) -------------------------------
+
+// A mount-only span (Container.withMountedCache) has no meaningful exec, so it
+// never renders as a row: its mount must still be reachable from the parent
+// row's detail. These vectors mirror the live shape where a hidden mount-only
+// span hangs below a visible `load SDK for helm: go` row.
+{
+  // mountSpan builds a span carrying cache mounts in its exec view-model.
+  const mountSpan = (id, mounts, attrs = {}, children = []) => ({
+    ...node(id, id, T0, 10, attrs, children),
+    exec: { command: 'Container.withMountedCache', mounts },
+  })
+
+  // (a) an internal mount-only child is collected under its visible parent.
+  {
+    const hidden = mountSpan('hidden-cache', [{ path: '/go/pkg/mod', sharing: 'SHARED' }], { 'dagger.io/ui.internal': 'true' })
+    const row = node('load', 'load SDK for helm: go', T0, 10, {}, [hidden])
+    check('hasMeaningfulExec(mount-only) stays false (the span stays folded)', st.hasMeaningfulExec(hidden) === false)
+    check('flattenVisibleChildren(row) renders no sub-span', st.flattenVisibleChildren(row).spans.length === 0)
+    const got = st.collectHiddenCacheMounts(row)
+    check(
+      'collectHiddenCacheMounts(internal mount-only child) yields its label',
+      got.labels.length === 1 && got.labels[0] === '<unnamed cache> → /go/pkg/mod [SHARED]',
+      JSON.stringify(got),
+    )
+    check('collectHiddenCacheMounts counts the hidden labels', got.total === 1 && got.truncated === false, JSON.stringify(got))
+  }
+
+  // (b) a mount already visible on a rendered child is never duplicated.
+  {
+    const visibleChild = mountSpan('visible-cache', [{ path: '/root/.cache/go-build' }])
+    const hiddenSame = mountSpan('hidden-same', [{ path: '/root/.cache/go-build' }], { 'dagger.io/ui.internal': 'true' })
+    const row = node('row', 'Container.withExec', T0, 10, {}, [visibleChild, hiddenSame])
+    const rendered = st.flattenVisibleChildren(row).spans.map((s) => s.node.span_id)
+    check('flattenVisibleChildren(row) renders the mount-bearing child', rendered.length === 1 && rendered[0] === 'visible-cache', rendered.join(','))
+    const got = st.collectHiddenCacheMounts(row)
+    check('collectHiddenCacheMounts drops a label already visible on a rendered span', got.total === 0 && got.labels.length === 0, JSON.stringify(got))
+  }
+
+  // (c) identical labels on several hidden spans are deduplicated.
+  {
+    const row = node('row', 'load module', T0, 10, {}, [
+      mountSpan('h1', [{ path: '/cache', sharing: 'SHARED' }], { 'dagger.io/ui.internal': 'true' }),
+      mountSpan('h2', [{ path: '/cache', sharing: 'SHARED' }], { 'dagger.io/ui.passthrough': 'true' }),
+      mountSpan('h3', [{ path: '/go/bin' }], { 'dagger.io/ui.internal': 'true' }),
+    ])
+    const got = st.collectHiddenCacheMounts(row)
+    check('collectHiddenCacheMounts deduplicates identical labels', got.total === 2 && got.labels.length === 2, JSON.stringify(got))
+    check(
+      'collectHiddenCacheMounts keeps the first-seen order',
+      got.labels[0] === '<unnamed cache> → /cache [SHARED]' && got.labels[1] === '<unnamed cache> → /go/bin',
+      got.labels.join(' | '),
+    )
+  }
+
+  // (d) the display is capped, the overflow is only counted.
+  {
+    const kids = []
+    for (let i = 0; i < st.hiddenCacheMountLimit + 5; i++) {
+      kids.push(mountSpan(`h${i}`, [{ path: `/cache/${i}` }], { 'dagger.io/ui.internal': 'true' }))
+    }
+    const row = node('row', 'huge', T0, 10, {}, kids)
+    const got = st.collectHiddenCacheMounts(row)
+    check('collectHiddenCacheMounts caps the rendered labels', got.labels.length === st.hiddenCacheMountLimit, String(got.labels.length))
+    check('collectHiddenCacheMounts counts the overflow', got.total === st.hiddenCacheMountLimit + 5, String(got.total))
+  }
+
+  // (e) a tree without mounts yields nothing (no block is rendered).
+  {
+    const row = node('row', 'plain', T0, 10, {}, [node('c', 'child', T0, 5), node('i', 'POST /query', T0, 5, { 'dagger.io/ui.internal': 'true' })])
+    const got = st.collectHiddenCacheMounts(row)
+    check('collectHiddenCacheMounts(no mounts) is empty', got.total === 0 && got.labels.length === 0 && got.truncated === false, JSON.stringify(got))
+  }
+
+  // (f) an encapsulate span hides its subtree from the rows above it, so the
+  // mounts of that subtree are only reachable through the visible row's detail.
+  {
+    const inner = mountSpan('inner', [{ path: '/cache' }])
+    const encap = node('encap', 'Directory.dockerBuild', T0, 10, { 'dagger.io/ui.encapsulate': 'true' }, [inner])
+    const row = node('row', 'moduleCall', T0, 10, {}, [encap])
+    check('flattenVisibleChildren(row) keeps only the encapsulate span', st.flattenVisibleChildren(row).spans.length === 1)
+    const fromRow = st.collectHiddenCacheMounts(row)
+    check(
+      'collectHiddenCacheMounts collects a collapsed child mount under the visible encapsulate row',
+      fromRow.total === 1 && fromRow.labels[0] === '<unnamed cache> → /cache',
+      JSON.stringify(fromRow),
+    )
+    // An encapsulate span used AS a row follows the same flattenVisibleChildren
+    // rule the row detail uses (its children are listed as sub-spans there), so
+    // their mounts stay "visible" and are never duplicated into the block.
+    const ownEncap = st.collectHiddenCacheMounts(encap)
+    check(
+      'collectHiddenCacheMounts(encapsulate root) does not duplicate a sub-span mount',
+      ownEncap.total === 0 && ownEncap.labels.length === 0 && st.flattenVisibleChildren(encap).spans.length === 1,
+      JSON.stringify(ownEncap),
+    )
+  }
+
+  // (g) the traversal is capped so a pathological tree cannot stall a render.
+  {
+    const kids = []
+    for (let i = 0; i < st.hiddenCacheMountScanCap + 25; i++) {
+      kids.push(node(`n${i}`, `op${i}`, T0, 1, { 'dagger.io/ui.internal': 'true' }))
+    }
+    const row = node('huge', 'huge', T0, 10, {}, kids)
+    const got = st.collectHiddenCacheMounts(row)
+    check('collectHiddenCacheMounts reports a capped walk', got.truncated === true, String(got.truncated))
+    check('collectHiddenCacheMounts still returns a bounded label list', got.labels.length === 0 && got.total === 0, JSON.stringify(got))
+  }
+}
+
 rmSync(harnessDir, { recursive: true, force: true })
 
 if (failures > 0) {

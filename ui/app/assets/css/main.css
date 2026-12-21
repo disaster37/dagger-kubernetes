@@ -530,6 +530,18 @@ mark {
   color: #8b949e;
 }
 
+/* Cache mounts carried by folded (internal/collapsed) sub-spans: exposed in the
+   parent row's detail so the data is reachable without rendering those spans. */
+.hidden-mounts code {
+  color: #f0f6fc;
+  overflow-wrap: anywhere;
+}
+
+.hidden-mounts-more {
+  padding: 2px 0 2px 12px;
+  color: #8b949e;
+}
+
 .step-highlight .step-row {
   background: #1f2a3a;
   box-shadow: inset 0 0 0 1px #58a6ff;

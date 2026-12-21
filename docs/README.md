@@ -1590,12 +1590,22 @@ path consumes. The secret guarantee is **not** provided by this filter: it comes
 from the engine contract (secrets are exported as names), read-path redaction
 (`<secret>`), and canary scans.
 
-Two UI facts are still absent from telemetry and are shown honestly rather than
-guessed: a `withMountedCache` mount displays its real mount point and sharing mode
-but `<unnamed cache>` for the name (the engine names the cache with an object
-reference carrying no literal), and `withEntrypoint` content is not exported at
-all (no `withEntrypoint` entries in `dagger.io/dag.call`). Both are documented as
-upstream follow-ups in ADR-074.
+One UI fact is still absent from telemetry and is shown honestly rather than
+guessed: a `withMountedCache` mount displays its real mount point and sharing
+mode but `<unnamed cache>` for the name (the engine names the cache with an
+object reference carrying no literal), a documented upstream follow-up in
+ADR-074. The `withEntrypoint` argv is rendered from the
+`Container.withEntrypoint` span's `dagger.io/dag.call` `args`.
+
+Cache mounts carried by **folded** sub-spans (internal transport spans,
+passthrough, or children of a collapsed row) are listed in the parent row's
+detail under **Hidden cache mounts (n)**: the same `<unnamed cache> → path
+[SHARING]` label, deduplicated, capped at 20 labels plus a `+N more` counter,
+with a bounded traversal so a pathological tree cannot stall a render. A
+mount-only `withMountedCache` span therefore stays invisible — no new tree row
+and no new log scope — while its mount remains reachable from its parent. The
+folding rules (`hasMeaningfulExec`, `visibleChildren`/`flattenVisible`, the log
+scope `LevelSpanIDs`) are unchanged by that block.
 
 ### Pipeline disconnect detection
 

@@ -289,6 +289,20 @@ deployed backend, no shim): expand-all + live-refresh on a running trace; if the
 empty state still appears while the breadcrumb resolves, file a dedicated UI fix
 for the `watch(root)` re-resolution, separate from this ADR.
 
+Cache mounts of **folded** descendants stay reachable. `StepTree.vue` calls
+`collectHiddenCacheMounts`, which walks a row's already-derived subtree, resolves the span
+IDs `flattenVisibleChildren` actually renders, and collects the `exec.mounts` of every span
+that is NOT rendered (internal, passthrough, encapsulated, or inside a collapsed row). It
+renders them in that row's detail as a collapsible **Hidden cache mounts (n)** block using
+the same `cacheMountLabel` form (`<unnamed cache> → /go/pkg/mod [SHARED]`), with labels
+deduplicated, the label list capped at 20 (+ `+N more`), and the walk capped at 2 000 spans
+so a pathological tree cannot stall a render. A label already carried by a rendered span is
+dropped, so the block never duplicates what zooming in shows. This is a detail-only
+affordance: `hasMeaningfulExec`, `visibleChildren`/`flattenVisible` and the log scope
+(`LevelSpanIDs`) are untouched — a mount-only `withMountedCache` span still never becomes a
+row, but its mount is reachable from its parent (`ui/tests/span-tree.mjs` covers the
+internal, visible-child, dedupe, cap, empty-tree and encapsulate vectors).
+
 `withEntrypoint` is derived the same way: the declared argv rides the call's `args` list
 (`Container.withEntrypoint(["/runtime"])` → `["/runtime"]`), so `ExecInfo.Entrypoint` shows the
 entrypoint content the pipeline set, bounded by the same cap as `Args` and rendered next to the
