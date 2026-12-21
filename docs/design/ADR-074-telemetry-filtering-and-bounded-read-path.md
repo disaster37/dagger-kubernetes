@@ -11,8 +11,8 @@
 
 ## Context
 
-A large Dagger run (the "witness" trace, `3d39f38c6b023e91b1bd181db2c8427f`, ~23 min,
-~36 700 span records, 56.1 MB Tempo response, 2 066 archived OTLP objects / 137 MB) showed
+A large Dagger run (the "witness" trace, ~23 min, ~36 700 span records, 56.1 MB Tempo
+response, 2 066 archived OTLP objects / 137 MB) showed
 three separate problems.
 
 1. **Ingest volume is dominated by attributes nobody reads.** The engine emits whole classes
@@ -310,8 +310,8 @@ ADR does not fabricate them:
   attributes) — until then nothing is guessed.
 - ~~**`withEntrypoint` content.**~~ **Resolved**: live beta.30 traces do emit
   `Container.withEntrypoint` spans (`dagger.io/ui.internal=true`) whose `dagger.io/dag.call`
-  carries the declared argv in its `args` list (witness `4d81eac8…`, canary
-  `da06dab0…`: `["/runtime"]`). The view-model now surfaces it; an earlier revision of this ADR
+  carries the declared argv in its `args` list (`["/runtime"]` in both the witness and the
+  canary captures). The view-model now surfaces it; an earlier revision of this ADR
   wrongly claimed the call was absent from telemetry.
 
 ## Consequences

@@ -12,8 +12,8 @@
 
 A production 3-pod HA cluster with a stable Raft leader returned
 `502 "leader unreachable"` for slow `POST /v1/engines` provisioning requests.
-In one incident trace (`b1fded3c1054422e4f940e97c246ea52`), the request reached
-a follower at 17:38:52, was forwarded to the healthy leader, and the follower
+In one incident trace, the request reached a follower at 17:38:52, was
+forwarded to the healthy leader, and the follower
 logged `leader forward failed: ... context canceled` at 17:38:54 — exactly the
 2s default `server.forward_retry.per_attempt_timeout`. The leader completed the
 provisioning and logged `POST /v1/engines 201` 32s after the request arrived.

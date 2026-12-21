@@ -762,22 +762,22 @@ func intPtr(n int) *int { return &n }
 
 // Verbatim dagger.io/dag.call emitted by the 1.0-beta.30 engine for
 // Container.withMountedCache(path: "/go/pkg/mod", cache: <object ref>), captured
-// from the live witness trace 3d39f38c6b023e91b1bd181db2c8427f. The cache
-// argument carries no literal: this is the proof that only the MOUNT POINT (and
-// the sharing mode) is derivable, never the cache name.
+// from the live witness trace. The cache argument carries no literal: this is
+// the proof that only the MOUNT POINT (and the sharing mode) is derivable,
+// never the cache name.
 const dagCallBetaWithMountedCache = "ChV4eGgzOjMwZTEzNDg4MGNlMGM0NzgSDQoJQ29udGFpbmVyGAEaEHdpdGhNb3VudGVkQ2FjaGUiFQoEcGF0aBINOgsvZ28vcGtnL21vZCIgCgVjYWNoZRIXChV4eGgzOmNjMDVlNDg5MDNlOWJmYzYiIQoGc291cmNlEhcKFXh4aDM6YzcxMWFhNzg4ZTZhYmU1MyITCgdzaGFyaW5nEggiBlNIQVJFREoVeHhoMzo2NGNiMWIwMWVmMzA4NzMw"
 
 // Verbatim dagger.io/dag.call emitted by the 1.0-beta.30 engine for
 // Container.withMountedCache(path: "/cache", cache: <object ref>), captured from
-// the live canary trace da06dab03e2e9690a4f556d65465d9fa. The call declares no
-// sharing argument, so the derived Sharing stays empty (LOCKED is the engine
-// default and is not written into the call).
+// the live canary trace. The call declares no sharing argument, so the derived
+// Sharing stays empty (LOCKED is the engine default and is not written into
+// the call).
 const dagCallBetaWithMountedCacheNoSharing = "ChV4eGgzOjJjYjM1YTZjZTFiYjYzMWISDQoJQ29udGFpbmVyGAEaEHdpdGhNb3VudGVkQ2FjaGUiEAoEcGF0aBIIOgYvY2FjaGUiIAoFY2FjaGUSFwoVeHhoMzphYzM4YTY0ZDgzMDNjNWFmShV4eGgzOjgyY2M2YWZhMDEwYmU5OTM="
 
 // Verbatim dagger.io/dag.call emitted by the 1.0-beta.30 engine for
-// Container.withEntrypoint(["/runtime"]), captured from the live witness trace
-// 4d81eac8d948d17e1308dcad9568440c. The declared argv rides the call's "args"
-// list, which is exactly what the entrypoint view-model surfaces.
+// Container.withEntrypoint(["/runtime"]), captured from the live witness trace.
+// The declared argv rides the call's "args" list, which is exactly what the
+// entrypoint view-model surfaces.
 const dagCallBetaWithEntrypoint = "ChV4eGgzOjVkNzFmMmY3OWNmNzg5MjISDQoJQ29udGFpbmVyGAEaDndpdGhFbnRyeXBvaW50IhYKBGFyZ3MSDkIMCgo6CC9ydW50aW1lShV4eGgzOjdiY2ZkYzI2Y2FiZmZkYjY="
 
 // Verbatim dagger.io/dag.call emitted by the 1.0-beta.30 engine for
