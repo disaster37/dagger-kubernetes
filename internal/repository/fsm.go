@@ -3207,6 +3207,15 @@ func (s *fsmState) upsertTraceIngest(m *domain.TraceMeta) {
 	if m.ModuleCommit != "" {
 		existing.ModuleCommit = m.ModuleCommit
 	}
+	// Pipeline visibility classification (issue #91, D9). Written by the ingest
+	// classifier (ChecksService.ClassifyAndPersistOrigin) and by seeded rows;
+	// a new non-empty value wins, mirroring the other ingest fields.
+	if m.Origin != "" {
+		existing.Origin = m.Origin
+	}
+	if m.RunKind != "" {
+		existing.RunKind = m.RunKind
+	}
 	if m.DurationMS != 0 {
 		existing.DurationMS = m.DurationMS
 	}
@@ -3614,6 +3623,29 @@ func (f *FSM) traceStats(orgID string) (int, time.Time) {
 	return count, oldest
 }
 
+// traceMatchesVisibilityFilters applies the issue #91 D8 pipeline-visibility
+// filters (origin/run_kind/mine) on top of the joined display row. These can
+// only narrow, never widen, the existing org/group/user scoping in
+// traceMatches. Extracted from listTraces to keep its cyclomatic complexity
+// under the gocyclo threshold.
+func traceMatchesVisibilityFilters(filter *domain.TraceFilter, r *domain.TraceListResult) bool {
+	if len(filter.Origins) > 0 && !originMatches(filter.Origins, r.Origin) {
+		return false
+	}
+	if len(filter.RunKinds) > 0 && !runKindMatches(filter.RunKinds, r.RunKind) {
+		return false
+	}
+	if filter.Mine != nil && filter.UserID != "" {
+		if *filter.Mine && r.UserID != filter.UserID {
+			return false
+		}
+		if !*filter.Mine && r.UserID == filter.UserID {
+			return false
+		}
+	}
+	return true
+}
+
 // listTraces applies the filter, joins group/user names, sorts by
 // COALESCE(started_at, updated_at) DESC, and clamps the limit. The filter is
 // taken by pointer: TraceFilter exceeds gocritic's hugeParam threshold.
@@ -3646,21 +3678,8 @@ func (f *FSM) listTraces(filter *domain.TraceFilter) []*domain.TraceListResult {
 		if filter.Username != "" && !containsFold(r.Username, filter.Username) {
 			continue
 		}
-		// Issue #91 D8: origin/run_kind/mine filters. These can only narrow,
-		// never widen, the existing org/group/user scoping in traceMatches.
-		if len(filter.Origins) > 0 && !originMatches(filter.Origins, r.Origin) {
+		if !traceMatchesVisibilityFilters(filter, r) {
 			continue
-		}
-		if len(filter.RunKinds) > 0 && !runKindMatches(filter.RunKinds, r.RunKind) {
-			continue
-		}
-		if filter.Mine != nil && filter.UserID != "" {
-			if *filter.Mine && r.UserID != filter.UserID {
-				continue
-			}
-			if !*filter.Mine && r.UserID == filter.UserID {
-				continue
-			}
 		}
 		out = append(out, r)
 	}
