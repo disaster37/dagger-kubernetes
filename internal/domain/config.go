@@ -749,6 +749,18 @@ type ForgeConfig struct {
 	// WebhookSecret is the fallback HMAC secret when a source has none.
 	WebhookSecret string            `mapstructure:"webhook_secret"`
 	GitHub        ForgeGitHubConfig `mapstructure:"github"`
+	// WebhookRateLimit configures application-level per-source/per-org webhook
+	// rate limiting (issue #91, D10). In-memory, leader-local.
+	WebhookRateLimit ForgeWebhookRateLimitConfig `mapstructure:"webhook_rate_limit"`
+}
+
+// ForgeWebhookRateLimitConfig configures the sliding-window webhook rate
+// limiter (issue #91, D10).
+type ForgeWebhookRateLimitConfig struct {
+	Enabled            bool `mapstructure:"enabled"`
+	PerSourcePerMinute int  `mapstructure:"per_source_per_minute"`
+	PerOrgPerMinute    int  `mapstructure:"per_org_per_minute"`
+	Burst              int  `mapstructure:"burst"`
 }
 
 // ForgeGitHubConfig configures the outbound GitHub API and OAuth app used for
@@ -764,6 +776,12 @@ type ForgeGitHubConfig struct {
 	// WebhookBridge configures the optional org-channel webhook bridge
 	// (ADR-062): per-repo hooks point at one org channel.
 	WebhookBridge ForgeWebhookBridgeConfig `mapstructure:"webhook_bridge"`
+	// ApprovalTag is the PR comment tag that approves fork-PR runs (issue #91,
+	// D6). Default "/dagger-approve".
+	ApprovalTag string `mapstructure:"approval_tag"`
+	// TelemetryProvisioningEnabled is the kill switch for use case 3 (GitHub
+	// Actions secrets/variables provisioning). Default false.
+	TelemetryProvisioningEnabled bool `mapstructure:"telemetry_provisioning_enabled"`
 }
 
 // RepoTriggerDefaults is the deployment-global default for which webhook

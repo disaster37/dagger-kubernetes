@@ -422,6 +422,12 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("forge.github.default_events.pull_request", true)
 	v.SetDefault("forge.github.default_events.branch_push", true)
 	v.SetDefault("forge.github.webhook_bridge.url", "")
+	v.SetDefault("forge.github.approval_tag", "/dagger-approve")
+	v.SetDefault("forge.github.telemetry_provisioning_enabled", false)
+	v.SetDefault("forge.webhook_rate_limit.enabled", true)
+	v.SetDefault("forge.webhook_rate_limit.per_source_per_minute", 60)
+	v.SetDefault("forge.webhook_rate_limit.per_org_per_minute", 300)
+	v.SetDefault("forge.webhook_rate_limit.burst", 10)
 
 	v.AutomaticEnv()
 
@@ -1266,8 +1272,33 @@ func validateForgeConfig(cfg *domain.Config) error {
 			return fmt.Errorf("forge.github.webhook_bridge.url: %w", err)
 		}
 	}
-	return validateForgeGitHubOAuth(&g.OAuth)
+	if err := validateForgeGitHubOAuth(&g.OAuth); err != nil {
+		return err
+	}
+	// Issue #91: approval tag must match ^/[a-z0-9-]{1,64}$ when set. Empty is
+	// allowed here because the viper default ("/dagger-approve") is applied at
+	// load time; direct struct construction in tests may leave it empty.
+	if g.ApprovalTag != "" && !approvalTagRe.MatchString(g.ApprovalTag) {
+		return fmt.Errorf("forge.github.approval_tag %q must match ^/[a-z0-9-]{1,64}$", g.ApprovalTag)
+	}
+	// Issue #91: rate limit values must be positive when enabled.
+	rl := cfg.Forge.WebhookRateLimit
+	if rl.Enabled {
+		if rl.PerSourcePerMinute <= 0 {
+			return fmt.Errorf("forge.webhook_rate_limit.per_source_per_minute must be > 0 when enabled")
+		}
+		if rl.PerOrgPerMinute <= 0 {
+			return fmt.Errorf("forge.webhook_rate_limit.per_org_per_minute must be > 0 when enabled")
+		}
+		if rl.Burst < 0 {
+			return fmt.Errorf("forge.webhook_rate_limit.burst must be >= 0")
+		}
+	}
+	return nil
 }
+
+// approvalTagRe is the strict charset for the PR approval tag (issue #91).
+var approvalTagRe = regexp.MustCompile(`^/[a-z0-9-]{1,64}$`)
 
 // validateForgeGitHubOAuth validates the GitHub OAuth App used for credential
 // linking. The redirect flow (enabled) requires a client secret, scopes, and a

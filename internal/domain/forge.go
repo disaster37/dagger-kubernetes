@@ -135,7 +135,7 @@ func CanonicalForgeRepo(provider ForgeKind, baseURL, repo string) string {
 // WebhookEvent is the normalized forge webhook payload.
 type WebhookEvent struct {
 	Provider      ForgeKind
-	Event         string // push | tag | pull_request | release
+	Event         string // push | tag | pull_request | release | issue_comment
 	Action        string
 	Repo          string
 	SHA           string
@@ -148,6 +148,12 @@ type WebhookEvent struct {
 	TargetRepoID  string
 	IsFork        bool
 	Release       string
+	// Issue-comment approval-tag fields (issue #91). CommentAssociation is
+	// client-influenced (from the webhook payload) and must be cross-checked
+	// against the GitHub collaborator permission API before being trusted.
+	CommentBody        string // raw comment body (for approval tag parsing)
+	CommentAuthor      string // forge login of the commenter
+	CommentAssociation string // author_association from payload (UNTRUSTED — verify via API)
 }
 
 // CheckState is a commit-status/check-run state.
@@ -200,25 +206,31 @@ type CheckItem struct {
 
 // CheckRunRecord is the replicated Cloud Checks run state.
 type CheckRunRecord struct {
-	ID             string      `json:"id"`
-	OrgID          string      `json:"org_id"`
-	ProjectID      string      `json:"project_id"`
-	SourceID       string      `json:"source_id"`
-	Provider       ForgeKind   `json:"provider"`
-	Repo           string      `json:"repo"`
-	Event          string      `json:"event"`
-	SHA            string      `json:"sha"`
-	Ref            string      `json:"ref"`
-	DefaultBranch  string      `json:"default_branch,omitempty"`
-	TargetBranch   string      `json:"target_branch,omitempty"`
-	Tag            string      `json:"tag,omitempty"`
-	PRNumber       int         `json:"pr_number,omitempty"`
-	IsFork         bool        `json:"is_fork"`
-	IsRelease      bool        `json:"is_release"`
-	Status         string      `json:"status"` // waiting_approval | running | success | failed | canceled
-	IncludeSecrets bool        `json:"include_secrets"`
-	ApprovedBy     string      `json:"approved_by,omitempty"`
-	ApprovedAt     *time.Time  `json:"approved_at,omitempty"`
+	ID             string     `json:"id"`
+	OrgID          string     `json:"org_id"`
+	ProjectID      string     `json:"project_id"`
+	SourceID       string     `json:"source_id"`
+	Provider       ForgeKind  `json:"provider"`
+	Repo           string     `json:"repo"`
+	Event          string     `json:"event"`
+	SHA            string     `json:"sha"`
+	Ref            string     `json:"ref"`
+	DefaultBranch  string     `json:"default_branch,omitempty"`
+	TargetBranch   string     `json:"target_branch,omitempty"`
+	Tag            string     `json:"tag,omitempty"`
+	PRNumber       int        `json:"pr_number,omitempty"`
+	IsFork         bool       `json:"is_fork"`
+	IsRelease      bool       `json:"is_release"`
+	Status         string     `json:"status"` // waiting_approval | running | success | failed | canceled
+	IncludeSecrets bool       `json:"include_secrets"`
+	ApprovedBy     string     `json:"approved_by,omitempty"`
+	ApprovedAt     *time.Time `json:"approved_at,omitempty"`
+	// Approval-tag fields (issue #91): set when a fork-PR run was approved via
+	// a PR comment tag rather than the UI/REST endpoint. ApprovalTagSHA binds
+	// the approval to the PR head SHA at comment time.
+	ApprovalTagSHA string      `json:"approval_tag_sha,omitempty"`
+	ApprovalTagBy  string      `json:"approval_tag_by,omitempty"`
+	ApprovalTagAt  *time.Time  `json:"approval_tag_at,omitempty"`
 	Checks         []CheckItem `json:"checks,omitempty"`
 	// Filters holds the canonical "--<key>=<value>" typed-filter argv applied
 	// to a rerun (e.g. "--go-test=TestGet"). Stored only on explicit rerun.

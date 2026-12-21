@@ -225,3 +225,94 @@ func TestForgeCloneURL(t *testing.T) {
 		})
 	}
 }
+
+func TestParseApprovalTag(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		tag         string
+		wantInclude bool
+		wantOK      bool
+	}{
+		{"exact match", "/dagger-approve", "/dagger-approve", false, true},
+		{"exact match with whitespace", "  /dagger-approve  ", "/dagger-approve", false, true},
+		{"with include-secrets", "/dagger-approve include-secrets", "/dagger-approve", true, true},
+		{"with include-secrets extra space", "/dagger-approve  include-secrets", "/dagger-approve", true, true},
+		{"wrong tag", "/deploy", "/dagger-approve", false, false},
+		{"substring bypass attempt", "/dagger-approve-evil", "/dagger-approve", false, false},
+		{"prefix match no space", "/dagger-approvefoo", "/dagger-approve", false, false},
+		{"unknown argument", "/dagger-approve force", "/dagger-approve", false, false},
+		{"empty body", "", "/dagger-approve", false, false},
+		{"case sensitive", "/Dagger-Approve", "/dagger-approve", false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotInclude, gotOK := ParseApprovalTag(tt.body, tt.tag)
+			if gotInclude != tt.wantInclude || gotOK != tt.wantOK {
+				t.Errorf("ParseApprovalTag(%q, %q) = (%v, %v), want (%v, %v)",
+					tt.body, tt.tag, gotInclude, gotOK, tt.wantInclude, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestClassifyIssueComment(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		wantAccept bool
+		wantReason string
+	}{
+		{
+			name:       "created on PR",
+			body:       `{"action":"created","comment":{"body":"/dagger-approve","author_association":"OWNER","user":{"login":"alice"}},"issue":{"number":42,"pull_request":{"head":{"sha":"abc123","repo":{"id":1}},"base":{"repo":{"id":2}}}},"repository":{"full_name":"acme/repo"}}`,
+			wantAccept: true,
+		},
+		{
+			name:       "edited action ignored",
+			body:       `{"action":"edited","comment":{"body":"/dagger-approve"},"issue":{"number":42,"pull_request":{}}}`,
+			wantAccept: false,
+			wantReason: "unsupported_action",
+		},
+		{
+			name:       "non-PR issue ignored",
+			body:       `{"action":"created","comment":{"body":"/dagger-approve"},"issue":{"number":42}}`,
+			wantAccept: false,
+			wantReason: "unsupported_action",
+		},
+		{
+			name:       "deleted action ignored",
+			body:       `{"action":"deleted","comment":{"body":"/dagger-approve"},"issue":{"number":42,"pull_request":{}}}`,
+			wantAccept: false,
+			wantReason: "unsupported_action",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, err := ClassifyAndParseForgeWebhook(ForgeGitHub, "issue_comment", []byte(tt.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.Accepted != tt.wantAccept {
+				t.Errorf("Accepted = %v, want %v (reason=%q)", d.Accepted, tt.wantAccept, d.Reason)
+			}
+			if !tt.wantAccept && d.Reason != tt.wantReason {
+				t.Errorf("Reason = %q, want %q", d.Reason, tt.wantReason)
+			}
+			if tt.wantAccept && d.Event != nil {
+				if d.Event.CommentBody != "/dagger-approve" {
+					t.Errorf("CommentBody = %q, want /dagger-approve", d.Event.CommentBody)
+				}
+				if d.Event.CommentAuthor != "alice" {
+					t.Errorf("CommentAuthor = %q, want alice", d.Event.CommentAuthor)
+				}
+				if d.Event.PRNumber != 42 {
+					t.Errorf("PRNumber = %d, want 42", d.Event.PRNumber)
+				}
+				if d.Event.SHA != "abc123" {
+					t.Errorf("SHA = %q, want abc123", d.Event.SHA)
+				}
+			}
+		})
+	}
+}

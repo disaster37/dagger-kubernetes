@@ -641,6 +641,13 @@ forge:
     # webhooks direct to the supervisor).
     webhook_bridge:
       url: ""
+    # PR comment approval tag for fork-PR runs (issue #91, D6). A user with
+    # write+ permission on the repo posts this as a PR comment to approve a
+    # held fork-PR check run. Must match ^/[a-z0-9-]{1,64}$.
+    approval_tag: "/dagger-approve"
+    # Kill switch for issue #91 use case 3: provisioning GitHub Actions
+    # secrets/variables on enrolled telemetry-mode repos. Default false.
+    telemetry_provisioning_enabled: false
     # GitHub OAuth App used ONLY to link GitHub repository credentials. It is
     # independent of auth.oauth: internal-auth-only and OIDC deployments can
     # enable it, and it never changes how users log in.
@@ -685,3 +692,11 @@ forge:
       # staging ingress origin. The public URL and auth.cors.allowed_origins
       # origins are always allowed.
       allowed_redirect_uris: []
+  # Application-level webhook rate limiting (issue #91, D10). In-memory,
+  # leader-local sliding-window counters on top of the go-secguard IP-level
+  # guard. Exceeding either limit returns 429 with Retry-After.
+  webhook_rate_limit:
+    enabled: true
+    per_source_per_minute: 60               # max webhooks per repo source per minute
+    per_org_per_minute: 300                 # max webhooks per org per minute
+    burst: 10                               # burst allowance above the per-minute rate

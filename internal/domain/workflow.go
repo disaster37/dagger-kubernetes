@@ -8,11 +8,15 @@ import (
 // Workflow is a Dagger-native CD workflow parsed from
 // .dagger/workflows/*.y{a,}ml.
 type Workflow struct {
-	Name        string                   `json:"name"`
-	On          WorkflowTriggers         `json:"on"`
-	AfterChecks bool                     `json:"after_checks"`
-	Jobs        map[string]WorkflowJob   `json:"jobs"`
-	Inputs      map[string]WorkflowInput `json:"inputs,omitempty"`
+	Name        string           `json:"name"`
+	On          WorkflowTriggers `json:"on"`
+	AfterChecks bool             `json:"after_checks"`
+	// Checks declares that this workflow embeds the repository's checks (issue
+	// #91 use case 2). When true and the workflow matches the webhook event,
+	// the supervisor runs ONLY this workflow and skips a separate checks dispatch.
+	Checks bool                     `json:"checks,omitempty"`
+	Jobs   map[string]WorkflowJob   `json:"jobs"`
+	Inputs map[string]WorkflowInput `json:"inputs,omitempty"`
 }
 
 // WorkflowTriggers declares which events start a workflow.

@@ -50,11 +50,14 @@ type TraceMeta struct {
 	// attributes (`dagger.io/check.name`, `dagger.io/module.commit`). They are
 	// lookup keys for server-side check correlation only and are never trusted
 	// for authorization decisions.
-	CheckName    string    `json:"check_name,omitempty"`
-	ModuleCommit string    `json:"module_commit,omitempty"`
-	DurationMS   int64     `json:"duration_ms"`
-	StartedAt    time.Time `json:"started_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	CheckName    string `json:"check_name,omitempty"`
+	ModuleCommit string `json:"module_commit,omitempty"`
+	// Origin classifies where the pipeline executed (issue #91). "" (legacy) = "user".
+	Origin     string    `json:"origin,omitempty"`   // "user" | "dagger-kubernetes" | "remote-ci"
+	RunKind    string    `json:"run_kind,omitempty"` // "checks" | "workflow" | ""
+	DurationMS int64     `json:"duration_ms"`
+	StartedAt  time.Time `json:"started_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // TraceListResult enriches TraceMeta with joined display names.
@@ -81,6 +84,11 @@ type TraceFilter struct {
 	CIRepo            string   // case-insensitive substring on ci_repo/project_name; "" = none
 	Username          string   // case-insensitive substring on joined username; "" = none
 	Limit             int      // default DefaultTraceLimit, max MaxTraceLimit
+	// Issue #91 pipeline visibility filters. These can only narrow, never widen,
+	// the existing org/group/user scoping above.
+	Origins  []string // empty = server default (["user","dagger-kubernetes"]); values: "user","dagger-kubernetes","remote-ci"
+	RunKinds []string // empty = all; values: "checks","workflow"
+	Mine     *bool    // nil = server default; true = only caller's user_id; false = exclude caller's
 }
 
 // TraceMetaRepository is the persistence interface for trace metadata.
