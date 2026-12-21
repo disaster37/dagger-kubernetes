@@ -2885,7 +2885,7 @@ and a `delete_request_store` (filesystem by default). For object-storage
 deployments, set `delete_request_store` to the S3/GCS bucket used for delete
 requests.
 **Log ingest size ladder**: a chatty run bursts thousands of small log records
-into one collector batch; incident d748d3ba lost 3 581 records because Loki's
+into one collector batch; the large-batch incident lost 3 581 records because Loki's
 4 MiB default gRPC recv limit rejected a 5 127 162-byte batch until the
 collector's retry budget expired. The chart ships one ladder where the 64 MiB
 gRPC limit is the single real ceiling: collector batch cap 512 items (pushes
@@ -2974,7 +2974,7 @@ collector's own limit.
 
 Ingest does not stop at the collector: a batch accepted here continues to
 Loki, whose own size/rate ceilings must cover it — see the **Log ingest size
-ladder** under "Grafana Loki" above (incident d748d3ba) and ADR-074.
+ladder** under "Grafana Loki" above (the large-batch incident) and ADR-074.
 
 ---
 

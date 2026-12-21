@@ -1329,7 +1329,8 @@ opentelemetry-collector:
       # 64 MiB ingestion burst bucket (see loki.loki.server and
       # loki.limits_config); the 8192-item default could assemble a push of
       # hundreds of MiB on a chatty run, which
-      # Loki would reject wholesale — exactly the d748d3ba failure (3 581
+      # Loki would reject wholesale — exactly the failure of the
+      # large-batch incident (3 581
       # records / 5.1 MB dropped). Batching cannot split a single oversized
       # record: the raised Loki recv limit is what keeps large stdout/stderr
       # ingestible.
@@ -1560,7 +1561,7 @@ loki:
     ## the same limit internally (reproduced with grafana/loki:3.6.11: a
     ## 5 739 845-byte /loki/api/v1/push body answers
     ## `rpc error: code = ResourceExhausted desc = grpc: received message larger
-    ## than max (5795897 vs. 4194304)`). Live incident d748d3ba: the collector's
+    ## than max (5795897 vs. 4194304)`). The large-batch incident: the collector's
     ## loki exporter assembled a 5 127 162-byte batch of 3 581 log records
     ## (largest single record 65 586 B — a stdout chunk, NOT one oversized
     ## record), Loki rejected every retry for ~4.5 min, and the collector dropped
@@ -1580,7 +1581,8 @@ loki:
     ## compactor.delete_request_store to the S3/GCS bucket used for delete requests.
     limits_config:
       deletion_mode: filter-and-delete
-      ## @param loki.limits_config.ingestion_rate_mb / ingestion_burst_size_mb Per-tenant log ingestion rate (MiB/s) and burst bucket (MiB). Loki 3.x defaults are 4/6: the burst bucket is a HARD CAP on the tokens available to a single push, so a push larger than 6 MiB is rejected with HTTP 429 forever (the collector retries for ~5 min, then drops the whole batch — same permanent-loss class as the gRPC 4 MiB error of incident d748d3ba, one threshold up; proven locally: a 33.6 MB push against default limits 429-retried for 5+ minutes with no token accrual). The incident's 5 127 162-byte batch was already within 20% of that cliff. 16/64 aligns the burst with the 64 MiB gRPC recv limit: no single push allowed by the gRPC limit can be permanently rate-rejected, and sustained chatty runs drain at 16 MiB/s instead of dropping. Rate/burst are token counters, not allocations — the transient ingest memory is bounded by the push size itself (≤ the collector's 512-item batch cap ≈ 32 MiB), well inside the 2Gi Loki limit (RSS ~411 Mi). A multi-tenant SaaS deployment should revisit these.
+      ## @param loki.limits_config.ingestion_rate_mb / ingestion_burst_size_mb Per-tenant log ingestion rate (MiB/s) and burst bucket (MiB). Loki 3.x defaults are 4/6: the burst bucket is a HARD CAP on the tokens available to a single push, so a push larger than 6 MiB is rejected with HTTP 429 forever (the collector retries for ~5 min, then drops the whole batch — same permanent-loss class as the gRPC 4 MiB error of the large-batch
+      ## incident, one threshold up; proven locally: a 33.6 MB push against default limits 429-retried for 5+ minutes with no token accrual). The incident's 5 127 162-byte batch was already within 20% of that cliff. 16/64 aligns the burst with the 64 MiB gRPC recv limit: no single push allowed by the gRPC limit can be permanently rate-rejected, and sustained chatty runs drain at 16 MiB/s instead of dropping. Rate/burst are token counters, not allocations — the transient ingest memory is bounded by the push size itself (≤ the collector's 512-item batch cap ≈ 32 MiB), well inside the 2Gi Loki limit (RSS ~411 Mi). A multi-tenant SaaS deployment should revisit these.
       ingestion_rate_mb: 16
       ingestion_burst_size_mb: 64
       ## @param loki.limits_config.max_line_size Maximum size of a single log line (bytes). Loki 3.x defaults this to 256KB and rejects the whole push with HTTP 400 when one line exceeds it — a single oversized stdout record would silently drop its entire batch. 64 MiB aligns with the gRPC recv limit and the supervisor's 64 MiB OTLP body cap, so the ladder has ONE ceiling: any record the supervisor can relay is ingestible, and validation only fails loudly on data that could not have arrived through the collector anyway. (The read path keeps its own 4 MiB internal response limit by design — see ADR-074: a >4 MiB record is preserved in Loki but cannot be returned by a single query.)

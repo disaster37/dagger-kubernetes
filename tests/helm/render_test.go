@@ -972,7 +972,7 @@ func findLokiConfigMap(t *testing.T, docs []map[string]any) map[string]any {
 }
 
 // TestRenderedLokiIngestSizeBounds pins the settings that keep a large log
-// burst flowing collector -> Loki without drops. Live incident d748d3ba: the
+// burst flowing collector -> Loki without drops. The large-batch incident: the
 // collector assembled a 5 127 162-byte batch of 3 581 small log records
 // (largest single record 65 586 B — stdout chunks, NOT one oversized record),
 // Loki's default 4 MiB gRPC recv limit rejected it with

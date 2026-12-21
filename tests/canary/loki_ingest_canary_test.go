@@ -24,7 +24,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// TestLokiIngestSizeCanary replays the two shapes of incident d748d3ba against
+// TestLokiIngestSizeCanary replays the two shapes of the large-batch incident against
 // a LIVE collector + Loki and fails if any log record is dropped:
 //
 //  1. the batch shape (default): CANARY_RECORDS x CANARY_RECORD_BYTES records

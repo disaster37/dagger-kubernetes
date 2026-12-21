@@ -328,14 +328,14 @@ ADR does not fabricate them:
 - A finished trace is decoded once and then served from an immutable template at ~33 µs/request
   (measured: `BenchmarkSpanTreeReconstructorGetTraceCacheHit`, 2 236 B/op — the clone).
 
-### Log ingest size ladder (incident d748d3ba, added rev3)
+### Log ingest size ladder (the large-batch incident, added rev3)
 
-While the denylist was active on run d748d3ba, the collector→Loki log path lost **3 581 user log
+While the denylist was active on a live run, the collector→Loki log path lost **3 581 user log
 records**: Loki answered `HTTP 500 … grpc: received message larger than max (5127162 vs.
-4194304)` on 13 retries (12:39–12:43) and the exporter dropped the batch
+4194304)` on 13 retries over ~4.5 min and the exporter dropped the batch
 (`Exporting failed. Dropping data. dropped_items: 3581`).
 
-Root cause, proven from the run's archived OTLP bodies (`/tmp/opencode/telemetry-filter-work/…`)
+Root cause, proven from the run's archived OTLP bodies (kept under the local backup directory)
 and reproduced against `grafana/loki:3.6.11`:
 
 - The failing gRPC message was a **batch of 3 581 small records (~1.4 KiB each), not one

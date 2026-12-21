@@ -232,7 +232,7 @@ The multiplier change is therefore covered by unit/render validation, go-raft's
 own election tests, and the E2E-11 kind gate; raise `performanceMultiplier`
 via values if live flapping appears (plan §8a).
 
-## Upstream (prepared in `/projects/go-raft`, not released)
+## Upstream (prepared in the local go-raft checkout, not released)
 
 - Patch A — verified handoff: `ErrNoHealthyTransferTarget` and
   `ErrLeadershipTransferIncomplete` sentinels, `transferLeadershipToTarget`
@@ -248,7 +248,8 @@ also idempotent once the upstream patches ship.
 
 ## References
 
-- Implementation plan: `.opencode/plans/2026-12-16-raft-production-hardening.md`.
+- Implementation plan: the local raft production-hardening working notes (not
+  part of the repository).
 - Code: `cmd/api/main.go` (handoff retry, watchdog, budgets),
   `internal/handler/leader_forward.go` (retry policy, replay-safety),
   `internal/handler/server.go` (marker stripping),
