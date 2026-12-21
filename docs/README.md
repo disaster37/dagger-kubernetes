@@ -2884,6 +2884,23 @@ production, switch to `SimpleScalable` with S3/GCS object storage.
 and a `delete_request_store` (filesystem by default). For object-storage
 deployments, set `delete_request_store` to the S3/GCS bucket used for delete
 requests.
+**Log ingest size ladder**: a chatty run bursts thousands of small log records
+into one collector batch; incident d748d3ba lost 3 581 records because Loki's
+4 MiB default gRPC recv limit rejected a 5 127 162-byte batch until the
+collector's retry budget expired. The chart ships one ladder where the 64 MiB
+gRPC limit is the single real ceiling: collector batch cap 512 items (pushes
+≤ ~32 MiB), `loki.loki.server.grpc_server_max_recv_msg_size: 64 MiB`,
+`loki.limits_config.ingestion_rate_mb`/`ingestion_burst_size_mb: 16/64`,
+`per_stream_rate_limit`/`_burst: 16MB/64MB` (a token bucket can never bank
+more than its burst, so a push above the burst is 429-rejected forever — the
+same drop, one threshold up), and `max_line_size: 64 MiB` (the 256KB default
+fails the whole push on one long line). Nothing allocates: the limits bound
+transient push buffers (~5 MB observed) inside the unchanged 2Gi Loki limit.
+After deploying the ladder, run both canary shapes from
+`tests/canary/loki_ingest_canary_test.go` (runbook in the chart README). A
+single record above ~4 MiB is preserved but cannot be returned by one bounded
+query — the read path keeps its limits by design (ADR-069/074). See
+[ADR-074](design/ADR-074-telemetry-filtering-and-bounded-read-path.md).
 
 ### VictoriaMetrics
 PromQL-compatible metrics backend. Stores OTLP metrics via the Prometheus
@@ -2954,6 +2971,10 @@ The supervisor's OTLP cap is deliberately separate from the 4 MiB control-API
 cap (`maxControlBody`), which is unchanged. A chunked OTLP body (no
 `Content-Length`) bypasses the supervisor's up-front check and is bounded by the
 collector's own limit.
+
+Ingest does not stop at the collector: a batch accepted here continues to
+Loki, whose own size/rate ceilings must cover it — see the **Log ingest size
+ladder** under "Grafana Loki" above (incident d748d3ba) and ADR-074.
 
 ---
 

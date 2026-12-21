@@ -327,3 +327,70 @@ ADR does not fabricate them:
   the chart's default `GOMEMLIMIT` (900MiB) is the soft backstop, not the bound.
 - A finished trace is decoded once and then served from an immutable template at ~33 µs/request
   (measured: `BenchmarkSpanTreeReconstructorGetTraceCacheHit`, 2 236 B/op — the clone).
+
+### Log ingest size ladder (incident d748d3ba, added rev3)
+
+While the denylist was active on run d748d3ba, the collector→Loki log path lost **3 581 user log
+records**: Loki answered `HTTP 500 … grpc: received message larger than max (5127162 vs.
+4194304)` on 13 retries (12:39–12:43) and the exporter dropped the batch
+(`Exporting failed. Dropping data. dropped_items: 3581`).
+
+Root cause, proven from the run's archived OTLP bodies (`/tmp/opencode/telemetry-filter-work/…`)
+and reproduced against `grafana/loki:3.6.11`:
+
+- The failing gRPC message was a **batch of 3 581 small records (~1.4 KiB each), not one
+  oversized record** — the largest record in either archive is a **65 586 B** stdout chunk; no
+  record exceeds 4 MiB (histogram >4 MiB = 0 on both runs).
+- The 4 MiB rejection threshold is Loki's **default `server.grpc_server_max_recv_msg_size`**
+  (the chart never set it); the value 4194304 in the error matches it exactly, and a local Loki
+  with the default reproduces the 500 on a 5.7 MB push while the same push against
+  `grpc_server_max_recv_msg_size: 64 MiB` returns 204.
+- Collector 0.108's batch processor **cannot bound batches in bytes**: `send_batch_size` /
+  `send_batch_max_size` count items (an int — a `"4MiB"` string fails schema validation) and every
+  byte-flavored candidate key (`send_batch_max_size_bytes`, …) fails validation against the
+  0.108.0 image. Batching also cannot split a single oversized record, so the Loki-side limit is
+  the only protection for large stdout/stderr.
+
+Investigating the fix exposed **two further silent drop cliffs one threshold up**, both defaults
+of Loki 3.6.11 (read from the running process's effective config): a per-tenant token bucket
+(`ingestion_rate_mb: 4` / `ingestion_burst_size_mb: 6`) and a per-stream one
+(`per_stream_rate_limit: 3MB` / `per_stream_rate_limit_burst: 15MB`), plus
+`max_line_size: 256KB` which fails the *whole push* on one long line. A token bucket can never
+bank more tokens than its burst size, so **a push larger than the burst is rejected with 429
+forever** and dropped after the exporter's ~5 min retry budget — the same permanent-loss class
+as the gRPC error. The incident's 5 127 162-byte batch sat within 20% of the 6 MiB tenant burst;
+fixing only the gRPC limit would have moved the next failure, not removed it.
+
+Decision: one documented ladder, pinned by `TestRenderedLokiIngestSizeBounds`, where
+**the 64 MiB gRPC limit (aligned with the supervisor's 64 MiB OTLP body cap and the Tempo
+precedent) is the single real ceiling** and every other bound admits whatever it admits:
+
+| Bound | Value | Why |
+| --- | --- | --- |
+| collector `batch.send_batch_size`/`send_batch_max_size` | 512 items | push ≤ ~32 MiB at the measured 65 586 B max record; the 8192 default could assemble hundreds of MiB |
+| Loki `server.grpc_server_max_recv_msg_size` | 64 MiB | every push and any single record (≤ 64 MiB OTLP body cap) passes; ~12× the observed worst batch |
+| Loki `limits_config.ingestion_rate_mb`/`ingestion_burst_size_mb` | 16/64 | the tenant bucket can bank any admissible push; sustained chatty runs drain at 16 MiB/s instead of dropping |
+| Loki `limits_config.per_stream_rate_limit`/`_burst` | 16MB/64MB | same for one very chatty trace (one stream per trace_id × level) |
+| Loki `limits_config.max_line_size` | 64 MiB | one ceiling: any record the supervisor's 64 MiB OTLP body cap can relay is ingestible; the 256KB default fails the whole push on one long line |
+
+Memory: none of the Loki changes allocate — the gRPC limit bounds a transient buffer sized by
+the actual message (~5 MB observed, ≤ ~32 MiB by the batch cap), rate/burst are token counters,
+and `max_line_size` is validation. Loki holds RSS ~411 Mi under its unchanged 2Gi limit; the
+collector is unchanged at 512 Mi (its `memory_limiter` 400 Mi + 64 Mi spike keeps refusing data
+honestly long before any of these limits). End-to-end proof against the real images
+(collector 0.108 → Loki 3.6.11): an 800 × 65 586 B OTLP request (52.5 MiB, 12× the incident's
+per-request volume) ingests 800/800 with zero errors under the ladder, while the same request
+against a 34 MiB Loki limit drops 800/800 after 11 retries without the batch cap
+(`dropped_items: 800` — the incident reproduced exactly), and a 33.6 MB push against the
+default 6 MiB tenant burst 429-retries indefinitely (the burst cliff reproduced).
+
+The read path is deliberately NOT raised: the querier's internal gRPC hops keep their 4 MiB
+client limits and the supervisor's bounded log windows (ADR-069) keep responses below them; a
+full-trace `limit=5000` query on a chatty run legitimately fails with
+`trying to send message larger than max` instead of unbounded read memory.
+
+Post-deploy validation is mandatory and committed: `tests/canary/loki_ingest_canary_test.go`
+(env-gated, skipped in CI) runs both shapes — the incident batch (3 600 records × 1.4 KiB in
+one OTLP request) and a single 5 MiB record (the case batching cannot split) — against the
+live collector + Loki and fails if any record is dropped. Runbook: chart README,
+"Log ingest size ladder: post-deploy validation".

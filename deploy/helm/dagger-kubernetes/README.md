@@ -1248,6 +1248,7 @@ subchart values.
 | `opentelemetry-collector.config.filtering.spanAttributeDenylist` | array | `[]` | Span attributes to delete from the copy sent to Tempo (attributes only, never spans, never events, and never on an errored span: status Error, an exit-code attribute, or any event at all protects the span — see ADR-074 §3). Empty (default) renders **no** processor at all. When non-empty the chart renders `transform/traces_filter` after `memory_limiter` and before `batch`. `helm template` **fails** if an entry names something the read path consumes (`dagger.io/dag.call`, `dagger.io/exec.*`, `process.environment_variable.*`, `process.command_args`, `wcprof.op.kind`, `wcprof.exec.argv`, `dagger.io/ui.*`, `dagger.io/module.*`, `dagger.io/check.*`, `dagger.io/telemetry.*`, `dagger.io/dag.digest`, `dagger.io/cache.outcome`, `dagger.io/cache.type`, `dagger.io/cache.hit.route`, `dagger.io/cache.hit.remote`, `dagger.io/cache.retained`, `dagger.io/cache.contract`) or is not a string. Trailing-dot entries are prefixes (every regex metacharacter of an entry is escaped). See [ADR-074](../../../docs/design/ADR-074-telemetry-filtering-and-bounded-read-path.md). |
 | `opentelemetry-collector.config.filtering.dropEmptyEofLogs` | bool | `false` | Drop log records whose body is only whitespace **and** that carry `stdio.eof=true`. Renders `filter/empty_eof_logs` in the `logs` pipeline. Zero-information by construction; left off until a filtered re-run keeps every user-signal invariant. |
 | `opentelemetry-collector.config.processors.memory_limiter.limit_mib` / `spike_limit_mib` | int | `400` / `64` | Explicit (not percentage) collector memory bound, sized under the 512 Mi collector container limit so the collector GCs instead of being OOMKilled. Validated with `otel/opentelemetry-collector-contrib:0.108.0 validate`. |
+| `opentelemetry-collector.config.processors.batch.send_batch_size` / `send_batch_max_size` | int | `512` / `512` | Batch items cap bounding the loki exporter's push at ~32 MiB with the largest record the engine emits (65 586 B stdout chunks, measured on the filtered and baseline OTLP archives). Collector 0.108 cannot bound batches in bytes (no byte key passes schema validation), and batching cannot split a single oversized record, so this cap plus Loki's 64 MiB recv limit form the ingest ladder that ended incident d748d3ba (3 581 records / 5.1 MB batch dropped against the 4 MiB default). See ADR-074. |
 
 | `minio.enabled` | bool | `true` | Install MinIO subchart (S3-compatible object store for the local image cache and the CLI cache). |
 | `minio.rootUser` / `minio.rootPassword` | string | `"minioadmin"` | MinIO root credentials (dev defaults; change in production). Rendered into the `engine-s3-auth` Secret. |
@@ -1260,11 +1261,53 @@ subchart values.
 | `tempo.tempo.querier.frontend_worker.grpc_client_config.max_recv_msg_size` / `max_send_msg_size` | int | `67108864` | Querier → query-frontend gRPC client message limit (64 MiB). The hop runs over gRPC even in single-binary mode; the client limits must match the server limits or the same `response larger than the max` error persists. |
 | `tempo.tempo.resources.limits.memory` | string | `"4Gi"` | Tempo memory limit. Assembling a trace-by-ID response loads the whole trace into memory (one ~18 MB Dagger run spiked the heap past 2.7 GB), so the limit must scale with `max_bytes_per_trace`, not stay at the 2 Gi default. |
 | `loki.enabled` | bool | `true` | Install Grafana Loki subchart (logs). |
+| `loki.loki.server.grpc_server_max_recv_msg_size` | int | `67108864` | Loki gRPC message size limit (64 MiB) guarding the collector's log push path. Loki's 4 MiB default rejects any batch above it with a permanent 500 (`grpc: received message larger than max`) — incident d748d3ba dropped 3 581 records this way; 64 MiB aligns with the supervisor's 64 MiB OTLP body cap so any single record and realistic batch passes. Receive limit, not an allocation: Loki only buffers what arrives (~5 MB observed). |
+| `loki.limits_config.ingestion_rate_mb` / `ingestion_burst_size_mb` | int | `16` / `64` | Per-tenant ingestion rate (MiB/s) and burst bucket (MiB). The burst is a hard cap on the tokens one push can bank, so with the 4/6 defaults a push above 6 MiB is 429-rejected forever and dropped after the collector's retry budget — the incident's batch was within 20% of that cliff. 16/64 makes the 64 MiB gRPC limit the single real ceiling. Token counters, no allocation; multi-tenant SaaS deployments should revisit. |
+| `loki.limits_config.per_stream_rate_limit` / `per_stream_rate_limit_burst` | string | `"16MB"` / `"64MB"` | Per-stream ingestion rate and burst bucket (one stream per trace_id x level). The 3MB/15MB defaults reject forever any push adding more than 15 MiB to a single chatty trace — same permanent-loss class one threshold down. Matches the tenant-level settings so the ladder has one ceiling. |
+| `loki.limits_config.max_line_size` | int | `67108864` | Maximum size of a single log line. Loki's 256KB default fails the whole push when one line exceeds it; 64 MiB aligns with the gRPC recv limit and the supervisor's 64 MiB OTLP body cap so the ladder has one ceiling (any record the supervisor can relay is ingestible). A >4 MiB record is preserved but cannot be returned by a single query — the read path keeps its own bounded-response design (ADR-069/074). |
 | `victoria.enabled` | bool | `true` | Install VictoriaMetrics subchart (metrics). |
 | `victoria.server.scrape.enabled` | bool | `true` | Enable VictoriaMetrics' built-in Prometheus scraper. The subchart's default scrape config already includes the `kubernetes-nodes-cadvisor` job (kubelet `/metrics/cadvisor`), which supplies the `container_*` series the pipeline-view engine-metrics card queries; the subchart's ClusterRole grants `nodes/metrics` when scraping is enabled. Do not add a second cAdvisor job — duplicate jobs double every summed series. |
 | `victoria.server.extraArgs.maxLabelsPerTimeseries` | string | `"300"` | VictoriaMetrics `-maxLabelsPerTimeseries` limit. The subchart's `kubernetes-nodes-cadvisor` job copies all node labels onto each series (target ≈120 labels); VictoriaMetrics' default limit of 40 rejects every cAdvisor series with `reason="too_many_labels"`, silently emptying the runner and pipeline metrics views. 300 covers the target with headroom. |
 | `victoria.server.resources.limits.memory` | string | `"4Gi"` | VictoriaMetrics memory limit. Once the cAdvisor job's node-label fan-out is admitted by `maxLabelsPerTimeseries`, the process sits at ~0.9 GiB idle; a 1Gi limit leaves no headroom and PromQL queries are OOMKilled. Raise alongside `maxLabelsPerTimeseries` when the node carries many labels. |
 | `grafana.enabled` | bool | `true` | Install Grafana subchart (dashboards with auto-provisioned datasources). |
+
+## Log ingest size ladder: post-deploy validation (mandatory after enabling)
+
+Incident d748d3ba lost 3 581 user log records: the collector assembled a 5 127 162-byte
+batch of small log records, and Loki's default 4 MiB gRPC recv limit rejected it with
+`grpc: received message larger than max` until the exporter's retry budget expired
+(`Exporting failed. Dropping data. dropped_items: 3581`). The chart now ships one
+documented ladder — every bound aligned so the 64 MiB gRPC limit is the single real
+ceiling (see ADR-074 and the `loki.*` / `opentelemetry-collector.config.processors.batch`
+rows above): collector batch cap 512 items (→ pushes ≤ ~32 MiB), Loki gRPC recv 64 MiB,
+tenant + per-stream burst buckets 64 MiB, `max_line_size` 64 MiB.
+
+After deploying the ladder (or any change to it), run BOTH canary shapes from
+`tests/canary/loki_ingest_canary_test.go` — they are env-gated and skip in CI:
+
+```sh
+kubectl -n <ns> port-forward svc/<release>-opentelemetry-collector 4318:4318 &
+kubectl -n <ns> port-forward svc/<release>-loki 3100:3100 &
+
+# 1. Batch shape — replays the incident (3 600 records x 1.4 KiB ≈ 5.1 MiB in ONE OTLP request).
+CANARY_OTLP_URL=http://localhost:4318/v1/logs CANARY_LOKI_URL=http://localhost:3100 \
+  go test ./tests/canary/ -run TestLokiIngestSizeCanary -v
+
+# 2. Single-record shape — one 5 MiB record: the case no batch setting can split.
+CANARY_RECORDS=1 CANARY_RECORD_BYTES=5242880 \
+  CANARY_OTLP_URL=http://localhost:4318/v1/logs CANARY_LOKI_URL=http://localhost:3100 \
+  go test ./tests/canary/ -run TestLokiIngestSizeCanary -v
+```
+
+The canary fails if any record is dropped. The single >4 MiB record is verified through
+the distributor counter only: it is INGESTIBLE under the ladder but cannot be returned by
+a single bounded query — Loki's read path keeps its own internal response limits by
+design (ADR-069/074), so a UI window containing it fails loudly instead of unbounding
+read memory.
+
+Also verify by hand once after deploy: no `Dropping data` in the collector logs during a
+chatty run, and no `received message larger than max` / `Per stream rate limit exceeded` /
+`ingestion rate limit exceeded` in either the collector's or Loki's logs.
 
 ## Upgrading
 
