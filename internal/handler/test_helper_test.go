@@ -276,8 +276,10 @@ func (p *stubHistoryPurger) PurgeAll(context.Context) (*domain.HistoryPurgeResul
 type stubTraceRepo struct {
 	trace *domain.TraceInfo
 	err   error
+	calls int
 }
 
-func (s *stubTraceRepo) GetTrace(traceID string) (*domain.TraceInfo, error) {
+func (s *stubTraceRepo) GetTrace(ctx context.Context, traceID string) (*domain.TraceInfo, error) {
+	s.calls++
 	return s.trace, s.err
 }

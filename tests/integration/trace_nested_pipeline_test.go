@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -55,7 +56,7 @@ func TestNestedPipelineTreeNests(t *testing.T) {
 	}))
 	defer tempo.Close()
 
-	trace, err := repository.NewSpanTreeReconstructor(tempo.URL).GetTrace("abcdef0123456789abcdef0123456789")
+	trace, err := repository.NewSpanTreeReconstructor(tempo.URL).GetTrace(context.Background(), "abcdef0123456789abcdef0123456789")
 	if err != nil {
 		t.Fatalf("GetTrace: %v", err)
 	}

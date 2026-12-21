@@ -165,7 +165,7 @@ type TraceMetricsRecorderStore interface {
 }
 
 type TraceRepository interface {
-	GetTrace(traceID string) (*TraceInfo, error)
+	GetTrace(ctx context.Context, traceID string) (*TraceInfo, error)
 }
 
 // ErrInvalidRegex is wrapped by LogRepository.SearchTraceLogs when the query
@@ -179,6 +179,16 @@ var ErrLogUpstreamUnavailable = errors.New("log storage unavailable")
 // ErrLogQueryTimeout is wrapped when the log backend did not answer within the
 // query deadline (the per-request context deadline or the HTTP client timeout).
 var ErrLogQueryTimeout = errors.New("log query timed out")
+
+// ErrTraceUpstreamUnavailable is wrapped by TraceRepository implementations
+// when the trace backend (Tempo) cannot be reached or answers with a non-2xx
+// status other than 404. A missing trace wraps domain.ErrNotFound instead.
+var ErrTraceUpstreamUnavailable = errors.New("trace storage unavailable")
+
+// ErrTraceQueryTimeout is wrapped when the trace backend did not answer within
+// the query deadline (the per-request context deadline or the HTTP client
+// timeout).
+var ErrTraceQueryTimeout = errors.New("trace query timed out")
 
 // LogSearchMode enumerates supported log text match modes.
 type LogSearchMode string

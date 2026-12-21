@@ -1,7 +1,7 @@
 <template>
   <div class="step-tree">
     <div v-if="!root" class="empty">
-      {{ trace.status === 'running' ? 'No steps yet — waiting for spans...' : 'No steps for this pipeline' }}
+      {{ emptyMessage }}
     </div>
     <template v-else>
       <UBreadcrumb :items="breadcrumbItems" separator-icon="i-lucide-chevron-right" class="border-b border-default py-2">
@@ -192,7 +192,16 @@ const props = defineProps<{
   traceId: string
   trace: TraceDetail
   refreshKey: number
+  // loadError is set when the trace detail fetch failed (upstream trace
+  // storage error): the empty state must say so instead of claiming the
+  // pipeline simply has no spans yet.
+  loadError?: string | null
 }>()
+
+const emptyMessage = computed(() => {
+  if (props.loadError) return 'Steps unavailable — the trace backend could not be reached (see the warning above).'
+  return props.trace.status === 'running' ? 'No steps yet — waiting for spans...' : 'No steps for this pipeline'
+})
 
 const PAGE_SIZE = 500
 

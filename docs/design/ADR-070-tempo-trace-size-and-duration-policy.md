@@ -118,3 +118,51 @@ Without those three artefacts the incident stays "cause unverified" and the
   `trace_meta` there.
 - ADR-067 — duration truth (`trace_meta.DurationMS` over the Tempo-derived
   duration) and the trace-log scoping changes shipped with #87/#88.
+
+## Addendum 2026-12-18 — the query path has its own size bound
+
+**Incident.** A running pipeline's trace-by-ID response measured
+**18 244 926 bytes**, above the **16 MiB (16 777 216) gRPC message default**
+that governs the querier → query-frontend hop (gRPC even in single-binary
+mode, worker conn to 127.0.0.1:9095). The query-frontend answered
+`500 "response larger than the max (18244926 vs 16777216)"`. Assembling that
+one response spiked the Tempo heap past **2.7 GB**, OOMKilling the container
+at its 2 Gi limit; the UI's polling retriggered the query, crash-looping the
+pod. With no ready endpoints the supervisor's Tempo client burned its 30 s
+timeout per poll and `handleTracesDetail`/`handleTracesSearch` mapped every
+failure to a blanket **404 "trace not found"**, so the pipeline view rendered
+"No steps yet — waiting for spans..." for a run that had thousands of spans.
+`GET .../logs` also blocked up to 30 s on a best-effort Tempo lookup before
+querying Loki, and the UI swallowed every fetch error silently.
+
+**Decisions.**
+
+**4. Raise the query-path message limits and memory in the chart.**
+`tempo.tempo.server.grpc_server_max_recv_msg_size` /
+`grpc_server_max_send_msg_size` and
+`tempo.tempo.querier.frontend_worker.grpc_client_config.max_recv_msg_size` /
+`max_send_msg_size` are set to **67 108 864 (64 MiB)** — covering the 32 MB
+`max_bytes_per_trace` ingest bound with JSON-expansion headroom — and
+`tempo.tempo.resources.limits.memory` to **4 Gi**, because response assembly
+memory scales with the accepted trace size (one ~18 MB response ≈ 2.7 GB
+heap). The four limits must stay consistent with each other and with
+`max_bytes_per_trace`; the CI helm render test asserts all of them.
+
+**5. Trace-backend failures are honest errors, never a blanket 404.**
+`SpanTreeReconstructor.GetTrace` now checks the HTTP status (Tempo 404 →
+`domain.ErrNotFound`; other non-2xx → `ErrTraceUpstreamUnavailable`;
+deadline → `ErrTraceQueryTimeout`), takes a `context.Context`, bounds the
+client at **10 s** (was 30 s), and merges concurrent same-trace lookups into
+one flight (`singleflight`) so the UI's detail+search poll pair costs one
+Tempo query. The handlers map these to 404 / 502 / 504 respectively.
+`GET .../logs` resolves its window from `trace_meta` first (populated at
+ingest) and **skips the Tempo lookup entirely** when the meta row already
+bounds the window, so logs render even while span data is unavailable.
+
+**6. The UI surfaces fetch failures and throttles refetches.**
+The pipeline view shows a warning banner with the server's error message when
+the trace or logs fetch fails (instead of an endless "No steps yet"), the
+Steps empty state says the backend is unreachable, and SSE-triggered trace
+refetches are throttled to at most one per **2 s** — a running pipeline emits
+span batches continuously and each refetch makes Tempo reassemble the whole
+tree.
