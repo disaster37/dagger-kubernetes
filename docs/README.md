@@ -3308,6 +3308,41 @@ derive a pipeline-view URL). See
 
 ## CI integrations
 
+### Git webhook CI use cases (issue #91)
+
+Each enrolled repository has an **enrollment mode** (set per repo in the
+GitHub integration settings, or via `PUT .../github/repos/:owner/:repo/settings`
+with `enrollment_mode`):
+
+| Mode | Behavior |
+|------|----------|
+| `checks` (default) | Webhook → dispatch Dagger checks as a K8s Job. Current default. |
+| `workflows` | Webhook → run `.dagger/workflows/*.yaml`. A workflow with `checks: true` or a `call:` matching `checks`/`test` suppresses the separate checks dispatch (avoids double checks). |
+| `telemetry` | Nothing runs in dagger-kubernetes. Provision GitHub Actions secrets/vars so a GHA runner's Dagger CLI sends traces/logs/metrics here. |
+
+**Fork PR approval tag**: external fork PRs hold in `waiting_approval`. A user
+with write+ permission posts `/dagger-approve` (configurable via
+`forge.github.approval_tag`) as a PR comment to approve, bound to the head SHA.
+`/dagger-approve include-secrets` requires GitHub admin. Verified via the
+GitHub collaborator permission API + payload `author_association` cross-check.
+
+**Webhook rate limiting**: per-source (default 60/min) and per-org (default
+300/min) sliding-window limits. Exceeding returns `429` with `Retry-After`.
+Config: `forge.webhook_rate_limit.*`.
+
+**Pipeline visibility filters**: `GET /api/v1/traces` accepts `origin`
+(`user`/`dagger-kubernetes`/`remote-ci`), `run_kind` (`checks`/`workflow`),
+and `mine` (`true`/`false`) query params. Server-side default hides
+`remote-ci` unless explicitly requested.
+
+**Telemetry provisioning** (use case 3, kill switch
+`forge.github.telemetry_provisioning_enabled`): 
+`POST /api/v1/orgs/:org/github/repos/:owner/:repo/telemetry/provision`
+provisions `DAGGER_KUBERNETES_TOKEN` (secret) + `DAGGER_KUBERNETES_URL` /
+`DAGGER_KUBERNETES_ORG` (variables) on the GitHub repo.
+
+See ADR-075, ADR-076, ADR-077 for design details.
+
 ### GitHub Actions
 
 ```yaml

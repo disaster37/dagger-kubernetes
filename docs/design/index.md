@@ -82,3 +82,6 @@ the decision.
 | 072  | [Raft production hardening (verified handoff, forward idempotency, liveness watchdog, quorum guard)](ADR-072-raft-production-hardening.md) |
 | 073  | [HA follower→leader forward must not cut slow leader-pinned writes](ADR-073-ha-forward-slow-leader-writes.md) |
 | 074  | [Telemetry attribute filtering, bounded trace read path, and honest user signal (exec entrypoint + cache-mount sharing view-model)](ADR-074-telemetry-filtering-and-bounded-read-path.md) |
+| 075  | [Webhook enrollment modes (checks / workflows / telemetry)](ADR-075-webhook-enrollment-modes.md) |
+| 076  | [Remote-CI telemetry provisioning (GitHub Actions secrets/variables)](ADR-076-remote-ci-telemetry-provisioning.md) |
+| 077  | [External PR approval tag and webhook rate limiting](ADR-077-external-pr-approval-tag.md) |
