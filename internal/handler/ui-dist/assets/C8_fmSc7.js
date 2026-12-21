@@ -1,0 +1,1 @@
+import{En as e,g as t}from"./B8D2lM98.js";import{i as n}from"./CeYKV_b_.js";function r(r){return t(()=>!e(r)||!!n(r)?.closest(`form`))}export{r as t};

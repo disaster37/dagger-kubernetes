@@ -1,0 +1,1 @@
+function e(e,n=6,r=300){return(async()=>{for(let i=0;i<n;i++){i>0&&await t(Math.min(r*2**(i-1),1500));try{await e()}catch(e){i===n-1&&console.error(`refreshAfterWrite: background refresh failed`,e)}}})()}function t(e){return new Promise(t=>window.setTimeout(t,e))}export{e as t};
