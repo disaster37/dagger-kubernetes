@@ -338,3 +338,122 @@ func TestWebhookApprovalTag(t *testing.T) {
 		}
 	})
 }
+
+// TestWebhookApprovalTagModeGates covers the interaction of the approval tag
+// with the issue #91 enrollment-mode gate and workflows-mode dispatch:
+//
+//   - a stale waiting_approval record in a repo switched to telemetry mode must
+//     NOT be dispatchable via an approval tag (the mode gate wins);
+//   - in workflows mode, an approved fork PR starts the checks-inclusive
+//     workflow and never dispatches a separate check Job;
+//   - an out-of-order approval (comment before the PR event) starts the
+//     workflow directly in workflows mode instead of parking forever.
+func TestWebhookApprovalTagModeGates(t *testing.T) {
+	t.Run("telemetry mode ignores approval tags on stale records", func(t *testing.T) {
+		checkRunner := &recordingCheckRunner{}
+		env := newIssue91Env(t, checkRunner, nil)
+		const repoName = "acme/tag-telemetry"
+		env.setSetting(t, repoName, domain.EnrollmentModeChecks)
+		env.github.setPermission("owner", "admin")
+
+		// Hold a fork PR while the repo is in checks mode...
+		const sha = "telemode000sha"
+		resp, body := env.post(t, "pull_request", forkPullRequestPayload(repoName, sha, 201)) //nolint:bodyclose // post closes the body
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("fork pr status = %d body=%s", resp.StatusCode, body)
+		}
+		if record := env.checkRun(t, checkRunID(sha)); record.Status != "waiting_approval" {
+			t.Fatalf("status = %q, want waiting_approval", record.Status)
+		}
+
+		// ...then the operator switches the repo to telemetry-only.
+		env.setSetting(t, repoName, domain.EnrollmentModeTelemetry)
+
+		before := checkRunner.count()
+		resp, body = env.post(t, "issue_comment", //nolint:bodyclose // post closes the body
+			issueCommentPayload(repoName, sha, "owner", "OWNER", "/dagger-approve", 201))
+		if reason := ignoredReason(t, resp.StatusCode, body); reason != "telemetry_only" {
+			t.Fatalf("ignored reason = %q, want telemetry_only", reason)
+		}
+		if checkRunner.count() != before {
+			t.Fatal("a telemetry-mode repo must never dispatch from an approval tag")
+		}
+		if record := env.checkRun(t, checkRunID(sha)); record.Status != "waiting_approval" {
+			t.Fatalf("status = %q, want waiting_approval (approval must not apply)", record.Status)
+		}
+	})
+
+	t.Run("workflows mode approval starts the workflow, not a check job", func(t *testing.T) {
+		checkRunner := &recordingCheckRunner{}
+		flowRunner := &recordingWorkflowRunner{}
+		env := newIssue91Env(t, checkRunner, flowRunner)
+		const repoName = "acme/tag-workflows"
+		env.setSetting(t, repoName, domain.EnrollmentModeWorkflows)
+		projID := env.projectID(t, repoName)
+		env.syncWorkflows(t, projID, checksInclusiveWorkflow())
+		env.github.setPermission("owner", "admin")
+
+		const sha = "wffork000000sha"
+		// Fork PR in workflows mode: held as the approval vehicle, no workflow yet.
+		resp, body := env.post(t, "pull_request", forkPullRequestPayload(repoName, sha, 202)) //nolint:bodyclose // post closes the body
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("fork pr status = %d body=%s", resp.StatusCode, body)
+		}
+		if record := env.checkRun(t, checkRunID(sha)); record.Status != "waiting_approval" {
+			t.Fatalf("status = %q, want waiting_approval", record.Status)
+		}
+		if got := len(env.workflowRuns(t, projID)); got != 0 {
+			t.Fatalf("workflow runs = %d, want 0 before approval", got)
+		}
+
+		// Approval tag: the workflow starts and NO check Job is dispatched.
+		jobsBefore := checkRunner.count()
+		resp, body = env.post(t, "issue_comment", //nolint:bodyclose // post closes the body
+			issueCommentPayload(repoName, sha, "owner", "OWNER", "/dagger-approve", 202))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("approval status = %d body=%s", resp.StatusCode, body)
+		}
+		if got := checkRunner.count() - jobsBefore; got != 0 {
+			t.Fatalf("check jobs dispatched = %d, want 0: workflows mode must not run a check Job", got)
+		}
+		runs := env.workflowRuns(t, projID)
+		if len(runs) != 1 || runs[0].Workflow != "ci" || runs[0].SHA != sha || !runs[0].IsFork {
+			t.Fatalf("workflow runs = %+v, want one fork ci run for %s", runs, sha)
+		}
+	})
+
+	t.Run("workflows mode out-of-order approval starts the workflow on the PR event", func(t *testing.T) {
+		checkRunner := &recordingCheckRunner{}
+		flowRunner := &recordingWorkflowRunner{}
+		env := newIssue91Env(t, checkRunner, flowRunner)
+		const repoName = "acme/tag-ooo-wf"
+		env.setSetting(t, repoName, domain.EnrollmentModeWorkflows)
+		projID := env.projectID(t, repoName)
+		env.syncWorkflows(t, projID, checksInclusiveWorkflow())
+		env.github.setPermission("owner", "admin")
+
+		const sha = "wfoo000000000sha"
+		// Comment first: parked as a pending approval.
+		resp, body := env.post(t, "issue_comment", //nolint:bodyclose // post closes the body
+			issueCommentPayload(repoName, sha, "owner", "OWNER", "/dagger-approve", 203))
+		if resp.StatusCode != http.StatusOK || bytes.Contains(body, []byte(`"status":"ignored"`)) {
+			t.Fatalf("out-of-order approval status = %d body=%s", resp.StatusCode, body)
+		}
+		if got := len(env.workflowRuns(t, projID)); got != 0 {
+			t.Fatalf("workflow runs = %d, want 0 before the PR event", got)
+		}
+
+		// PR event second: the parked approval applies and the workflow starts.
+		resp, body = env.post(t, "pull_request", forkPullRequestPayload(repoName, sha, 203)) //nolint:bodyclose // post closes the body
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("pr status = %d body=%s", resp.StatusCode, body)
+		}
+		runs := env.workflowRuns(t, projID)
+		if len(runs) != 1 || runs[0].Workflow != "ci" || runs[0].SHA != sha {
+			t.Fatalf("workflow runs = %+v, want one ci run for %s", runs, sha)
+		}
+		if checkRunner.count() != 0 {
+			t.Fatalf("check jobs = %d, want 0 in workflows mode", checkRunner.count())
+		}
+	})
+}

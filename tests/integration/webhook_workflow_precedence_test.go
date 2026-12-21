@@ -33,7 +33,7 @@ func TestWebhookWorkflowPrecedence(t *testing.T) {
 		{
 			name:  "root checks flag suppresses checks dispatch",
 			mode:  domain.EnrollmentModeWorkflows,
-			defs:  []*domain.WorkflowDef{checksInclusiveWorkflow("ci")},
+			defs:  []*domain.WorkflowDef{checksInclusiveWorkflow()},
 			event: "push", wantFlow: true, wantCode: http.StatusOK,
 		},
 		{
@@ -175,7 +175,7 @@ func TestWebhookWorkflowModeIdempotent(t *testing.T) {
 	const repoName, sha = "acme/precedence-idempotent", "idempotentsha001"
 	env.setSetting(t, repoName, domain.EnrollmentModeWorkflows)
 	projID := env.projectID(t, repoName)
-	env.syncWorkflows(t, projID, checksInclusiveWorkflow("ci"))
+	env.syncWorkflows(t, projID, checksInclusiveWorkflow())
 
 	for i := 0; i < 2; i++ {
 		resp, body := env.post(t, "push", pushPayload(repoName, sha)) //nolint:bodyclose // post closes the body

@@ -73,10 +73,10 @@ func issueCommentPayload(repoName, sha, login, association, commentBody string, 
 
 // checksInclusiveWorkflow is a workflow whose checks root flag marks it as
 // embedding the repository's checks (issue #91, D2).
-func checksInclusiveWorkflow(name string) *domain.WorkflowDef {
+func checksInclusiveWorkflow() *domain.WorkflowDef {
 	return &domain.WorkflowDef{
 		Workflow: domain.Workflow{
-			Name:   name,
+			Name:   "ci",
 			On:     domain.WorkflowTriggers{Push: true, PullRequest: true},
 			Checks: true,
 			Jobs:   map[string]domain.WorkflowJob{"lint": {Call: "checks:lint"}},

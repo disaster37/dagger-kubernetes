@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // WebhookDisposition is the classification of one forge delivery: whether it is
@@ -322,7 +324,8 @@ func parseGitStyleWebhook(provider ForgeKind, event string, body []byte) (*Webho
 // ParseApprovalTag parses a PR comment body for the approval tag. The trimmed
 // body must equal the tag exactly, or start with the tag followed by whitespace
 // and an optional "include-secrets" argument. Case-sensitive, no substring
-// matching (prevents "/dagger-approve-evil" bypass).
+// matching: "/dagger-approve-evil" and "/dagger-approveinclude-secrets" (no
+// whitespace boundary) are both rejected.
 func ParseApprovalTag(body, tag string) (includeSecrets, ok bool) {
 	trimmed := strings.TrimSpace(body)
 	if trimmed == tag {
@@ -331,14 +334,20 @@ func ParseApprovalTag(body, tag string) (includeSecrets, ok bool) {
 	if !strings.HasPrefix(trimmed, tag) {
 		return false, false
 	}
-	rest := strings.TrimSpace(trimmed[len(tag):])
-	if rest == "" {
+	rest := trimmed[len(tag):]
+	// The tag must be followed by whitespace; a glued suffix is not an argument.
+	sep, _ := utf8.DecodeRuneInString(rest)
+	if !unicode.IsSpace(sep) {
+		return false, false
+	}
+	switch arg := strings.TrimSpace(rest); arg {
+	case "":
 		return false, true
-	}
-	if rest == "include-secrets" {
+	case "include-secrets":
 		return true, true
+	default:
+		return false, false
 	}
-	return false, false
 }
 
 func parseGitLabWebhook(event string, body []byte) (*WebhookEvent, error) {

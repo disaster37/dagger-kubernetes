@@ -42,7 +42,7 @@ func TestWebhookEnrollmentModes(t *testing.T) {
 			env.setSetting(t, repoName, tc.mode)
 			projID := env.projectID(t, repoName)
 			if tc.mode == domain.EnrollmentModeWorkflows {
-				env.syncWorkflows(t, projID, checksInclusiveWorkflow("ci"))
+				env.syncWorkflows(t, projID, checksInclusiveWorkflow())
 			}
 
 			payload := pushPayload(repoName, sha)

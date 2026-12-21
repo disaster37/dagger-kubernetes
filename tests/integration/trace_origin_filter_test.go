@@ -156,6 +156,8 @@ func TestTraceOriginFilter(t *testing.T) {
 		wantTraceIDs(t, "alice all", env.traceRowsAs(t, aliceToken, "org="+issue91Org), traceGroupBob, traceGroupAlice)
 		wantTraceIDs(t, "alice mine", env.traceRowsAs(t, aliceToken, "org="+issue91Org+"&mine=true"), traceGroupAlice)
 		wantTraceIDs(t, "alice not mine", env.traceRowsAs(t, aliceToken, "org="+issue91Org+"&mine=false"), traceGroupBob)
+		// A non-boolean mine value is ignored (same as absent), never coerced to false.
+		wantTraceIDs(t, "alice mine garbage", env.traceRowsAs(t, aliceToken, "org="+issue91Org+"&mine=banana"), traceGroupBob, traceGroupAlice)
 	})
 
 	t.Run("filters cannot widen non-admin scoping", func(t *testing.T) {
@@ -275,4 +277,47 @@ func TestTraceOriginClassifiedAtIngest(t *testing.T) {
 		t.Fatalf("POST /v1/traces (local) status = %d", resp.StatusCode)
 	}
 	wantTraceIDs(t, "user origin after local ingest", env.traceRows(t, "org="+issue91Org), localTrace)
+
+	// A trace whose ID matches a WorkflowJobRun classifies as
+	// dagger-kubernetes/workflow at ingest (issue #91 D9).
+	const wfTrace = "dddd0000000000000000000000000003"
+	proj, err := env.projects.GetOrCreateByName(context.Background(), issue91Org, telemetryRepo)
+	if err != nil {
+		t.Fatalf("project: %v", err)
+	}
+	if _, err := env.wfRepo.CreateRun(context.Background(), &domain.WorkflowRun{
+		Workflow: "ci", OrgID: issue91Org, ProjectID: proj.ID, SHA: "wfingestsha",
+		Status: "running", TriggeredBy: "webhook",
+		Jobs: map[string]domain.WorkflowJobRun{
+			"lint": {Name: "lint", Status: "running", TraceID: wfTrace},
+		},
+	}); err != nil {
+		t.Fatalf("seed workflow run: %v", err)
+	}
+	req, err = http.NewRequest(http.MethodPost, env.base+"/v1/traces", bytes.NewReader(otlpCITraceBody(t, wfTrace, map[string]string{
+		"dagger.io/git.remote": "acme/logs-metrics",
+	})))
+	if err != nil {
+		t.Fatalf("build workflow OTLP request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+env.admin)
+	req.Header.Set("X-Dagger-Org", issue91Org)
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/traces (workflow): %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/traces (workflow) status = %d", resp.StatusCode)
+	}
+	meta, err = env.traceMeta.Get(context.Background(), wfTrace)
+	if err != nil {
+		t.Fatalf("trace meta for workflow trace: %v", err)
+	}
+	if meta.Origin != service.TraceOriginDaggerKubernetes || meta.RunKind != service.TraceRunKindWorkflow {
+		t.Fatalf("workflow trace origin/run_kind = %q/%q, want dagger-kubernetes/workflow", meta.Origin, meta.RunKind)
+	}
+	wantTraceIDs(t, "workflow origin visible via dagger-kubernetes", env.traceRows(t, "org="+issue91Org+"&origin=dagger-kubernetes&run_kind=workflow"), wfTrace)
 }

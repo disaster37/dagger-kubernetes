@@ -44,7 +44,7 @@ func (s *Server) handleTracesList(ctx context.Context, c *app.RequestContext) {
 			f.RunKinds = append(f.RunKinds, v)
 		}
 	}
-	if m := strings.TrimSpace(c.Query("mine")); m != "" {
+	if m := strings.TrimSpace(c.Query("mine")); m == "true" || m == "false" {
 		v := m == "true"
 		f.Mine = &v
 	}
