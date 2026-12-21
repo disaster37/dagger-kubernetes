@@ -838,6 +838,28 @@ func (s *WorkflowService) FindRunsBySHA(ctx context.Context, orgID, projectID, s
 	return out, nil
 }
 
+// HasTraceRun reports whether any job of any run in the org references the
+// trace ID. Used by ChecksService to classify ingested traces as
+// dagger-kubernetes/workflow (issue #91, D9). Best-effort: a storage error
+// reports false.
+func (s *WorkflowService) HasTraceRun(ctx context.Context, orgID, traceID string) bool {
+	if s.repo == nil || traceID == "" {
+		return false
+	}
+	runs, err := s.repo.ListRuns(ctx, &domain.WorkflowRunFilter{OrgID: orgID})
+	if err != nil {
+		return false
+	}
+	for _, r := range runs {
+		for jobName := range r.Jobs {
+			if r.Jobs[jobName].TraceID == traceID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Dispatch starts a workflow_dispatch run from the indexed catalog.
 func (s *WorkflowService) Dispatch(ctx context.Context, orgID, projectID, workflowName, ref string, inputs map[string]any, caller *domain.Identity) (*domain.WorkflowRun, error) {
 	if !s.enabled.Load() {
