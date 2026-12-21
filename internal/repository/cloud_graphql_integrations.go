@@ -791,6 +791,7 @@ func (u *graphqlUser) Repositories(ctx context.Context, args struct{ Refs *[]str
 						effectiveRunChecksOnDefaultBranch: rs.RunChecksOnDefaultBranch,
 						effectiveRunChecksOnPullRequest:   rs.RunChecksOnPullRequest,
 						effectiveRunChecksOnBranchPush:    rs.RunChecksOnBranchPush,
+						enrollmentMode:                    rs.EnrollmentMode,
 					},
 				}
 				if u.root.accountSources != nil {
@@ -997,6 +998,7 @@ func (o *graphqlOrg) RepoSettings(ctx context.Context, args struct{ Repo *string
 				effectiveRunChecksOnDefaultBranch: rs.RunChecksOnDefaultBranch,
 				effectiveRunChecksOnPullRequest:   rs.RunChecksOnPullRequest,
 				effectiveRunChecksOnBranchPush:    rs.RunChecksOnBranchPush,
+				enrollmentMode:                    rs.EnrollmentMode,
 			})
 		}
 	}
@@ -1440,6 +1442,7 @@ type graphqlRepoSettings struct {
 	effectiveRunChecksOnDefaultBranch bool
 	effectiveRunChecksOnPullRequest   bool
 	effectiveRunChecksOnBranchPush    bool
+	enrollmentMode                    string
 }
 
 func (s *graphqlRepoSettings) Repo() string   { return s.repo }
@@ -1452,6 +1455,18 @@ func (s *graphqlRepoSettings) EffectiveRunChecksOnPullRequest() bool {
 }
 func (s *graphqlRepoSettings) EffectiveRunChecksOnBranchPush() bool {
 	return s.effectiveRunChecksOnBranchPush
+}
+
+// EnrollmentMode returns the repo's enrollment mode (issue #91 D1). Empty for
+// legacy rows and forge-source-only repos (the domain Mode() default is
+// "checks"); the UI treats empty as "checks". The resolver returns a pointer
+// because the SDL field is nullable (graphql-go requires pointer resolvers for
+// nullable output fields).
+func (s *graphqlRepoSettings) EnrollmentMode() *string {
+	if s.enrollmentMode == "" {
+		return nil
+	}
+	return &s.enrollmentMode
 }
 
 // graphqlRepoSettingInput is the RepoSettingInput SDL input type.

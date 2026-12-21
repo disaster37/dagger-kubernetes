@@ -124,6 +124,60 @@
               @update:model-value="(v: boolean | 'indeterminate') => toggleRepo(repo, 'branchPush', v === true)"
             />
           </div>
+          <!-- Issue #91 D1: per-repo enrollment mode selector. -->
+          <div v-if="repo.selected" class="mt-2 flex flex-wrap items-center gap-2">
+            <label class="text-sm">Enrollment mode:</label>
+            <USelect
+              :model-value="enrollmentModes[repo.repository] ?? 'checks'"
+              :items="enrollmentModeOptions"
+              size="xs"
+              @update:model-value="(v: string) => setEnrollmentMode(repo, v)"
+            />
+          </div>
+          <!-- Issue #91 use case 3: telemetry provisioning controls, shown
+               only when the repo is in telemetry mode. -->
+          <div v-if="repo.selected && (enrollmentModes[repo.repository] ?? 'checks') === 'telemetry'" class="mt-2 rounded border border-default p-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <UBadge v-if="telemetryStatus[repo.repository]?.provisioned_at" color="success" variant="soft">
+                provisioned {{ formatTelemetryDate(telemetryStatus[repo.repository]?.provisioned_at) }}
+              </UBadge>
+              <UBadge v-else color="warning" variant="soft">not provisioned</UBadge>
+              <UButton
+                size="xs"
+                :loading="repoAction === `telemetry-prov-${repo.repository}`"
+                @click="provisionRepoTelemetry(repo)"
+              >
+                {{ telemetryStatus[repo.repository]?.provisioned_at ? 'Re-provision' : 'Provision GitHub secrets' }}
+              </UButton>
+              <UButton
+                v-if="telemetryStatus[repo.repository]?.provisioned_at"
+                size="xs"
+                color="error"
+                variant="soft"
+                :loading="repoAction === `telemetry-deprov-${repo.repository}`"
+                @click="deprovisionRepoTelemetry(repo)"
+              >
+                Deprovision
+              </UButton>
+              <UButton
+                size="xs"
+                variant="soft"
+                :loading="repoAction === `telemetry-snippet-${repo.repository}`"
+                @click="showTelemetrySnippet(repo)"
+              >
+                Workflow snippet
+              </UButton>
+            </div>
+            <p v-if="telemetryStatus[repo.repository]?.last_error" class="mt-1 text-error">
+              Last error: {{ telemetryStatus[repo.repository]?.last_error }}
+            </p>
+            <p class="mt-1 text-muted">
+              Provisions <code>DAGGER_KUBERNETES_TOKEN</code> (secret) and
+              <code>DAGGER_KUBERNETES_URL</code> / <code>DAGGER_KUBERNETES_ORG</code> (variables)
+              on the GitHub repo so a GitHub Actions runner sends traces here. Requires a forge
+              token with Actions secrets/variables write permission.
+            </p>
+          </div>
           <p v-if="repo.selected && repo.webhook_url" class="mt-2 text-muted">
             Webhook URL: <code class="select-all break-all">{{ repo.webhook_url }}</code>
           </p>
@@ -230,8 +284,34 @@
       </form>
     </UCard>
 
-    <UModal v-model:open="deviceModalOpen" title="Authorize GitHub device" @update:open="onDeviceModalOpen">
+    <!-- Issue #91 use case 3: generated GHA workflow snippet modal. -->
+    <UModal v-model:open="telemetrySnippetOpen" :title="`Telemetry workflow — ${telemetrySnippetRepo}`">
       <template #body>
+        <div class="space-y-3 text-[13px]">
+          <p class="text-muted">
+            Commit this as <code>.github/workflows/dagger-telemetry.yaml</code> in
+            {{ telemetrySnippetRepo }}. Replace <code>&lt;pipeline-target&gt;</code> with your
+            module's target.
+          </p>
+          <pre class="max-h-96 overflow-auto rounded border border-default bg-elevated p-3 text-xs"><code>{{ telemetrySnippet }}</code></pre>
+        </div>
+      </template>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <UButton
+            size="sm"
+            variant="soft"
+            icon="i-lucide-copy"
+            @click="copyTelemetrySnippet"
+          >
+            Copy
+          </UButton>
+          <UButton color="neutral" variant="outline" @click="telemetrySnippetOpen = false">Close</UButton>
+        </div>
+      </template>
+    </UModal>
+
+    <UModal v-model:open="deviceModalOpen" title="Authorize GitHub device" @update:open="onDeviceModalOpen">      <template #body>
         <div v-if="device" class="space-y-4 text-[13px]">
           <p class="text-muted">Enter this code on GitHub to authorize {{ org }}:</p>
           <div class="flex flex-wrap items-center gap-2">
@@ -271,6 +351,7 @@ import {
   connectGitHubPAT,
   createForgeSource,
   createOrgGitHubAccount,
+  deprovisionTelemetry,
   deleteForgeSource,
   deleteOrgGitHubAccount,
   deleteOrgGitHubRepoClaim,
@@ -281,11 +362,14 @@ import {
   generateOrgGitHubWebhookSecret,
   getGitHubConnection,
   getOrgGitHubWebhook,
+  getTelemetryStatus,
+  getTelemetryWorkflowSnippet,
   listForgeSources,
   listGitHubOwners,
   listOrgGitHubAccounts,
   listOrgGitHubRepositories,
   pollGitHubDeviceFlow,
+  provisionTelemetry,
   startGitHubDeviceFlow,
   startOrgGitHubOAuth,
   updateOrgGitHubRepoSettings,
@@ -299,6 +383,7 @@ import type {
   GitHubRepoDefaults,
   GitHubWebhookState,
   SourceRepositoryItem,
+  TelemetryProvisioningStatus,
 } from '~/api/types'
 
 const route = useRoute()
@@ -310,6 +395,18 @@ const accounts = ref<GitHubAccountSource[]>([])
 const owners = ref<GitHubOwner[]>([])
 const repositories = ref<SourceRepositoryItem[]>([])
 const triggers = reactive<Record<string, { defaultBranch: boolean; pullRequest: boolean; branchPush: boolean }>>({})
+// Issue #91 D1: per-repo enrollment mode + telemetry provisioning status.
+const enrollmentModes = reactive<Record<string, string>>({})
+const telemetryStatus = reactive<Record<string, TelemetryProvisioningStatus>>({})
+const telemetrySnippet = ref('')
+const telemetrySnippetRepo = ref('')
+const telemetrySnippetOpen = ref(false)
+
+const enrollmentModeOptions = [
+  { label: 'Checks', value: 'checks' },
+  { label: 'Workflows', value: 'workflows' },
+  { label: 'Telemetry only', value: 'telemetry' },
+]
 
 const patToken = ref('')
 const patLoading = ref(false)
@@ -465,6 +562,12 @@ async function loadRepositories() {
           defaultBranch: match?.effectiveRunChecksOnDefaultBranch ?? defaults.value.run_checks_on_default_branch,
           pullRequest: match?.effectiveRunChecksOnPullRequest ?? defaults.value.run_checks_on_pull_request,
           branchPush: match?.effectiveRunChecksOnBranchPush ?? defaults.value.run_checks_on_branch_push,
+        }
+        // Issue #91 D1: enrollment mode ("" legacy = "checks").
+        enrollmentModes[item.repository] = match?.enrollmentMode || 'checks'
+        // Fetch telemetry provisioning status for telemetry-mode repos.
+        if ((match?.enrollmentMode || 'checks') === 'telemetry') {
+          void refreshTelemetryStatus(item)
         }
       }
     }
@@ -710,6 +813,110 @@ async function toggleRepo(item: SourceRepositoryItem, key: 'defaultBranch' | 'pu
     })
   } catch (e: any) {
     error.value = e?.response?.data?.message ?? 'Failed to update check triggers'
+  }
+}
+
+// --- Issue #91: enrollment mode + telemetry provisioning ---
+
+async function setEnrollmentMode(item: SourceRepositoryItem, mode: string) {
+  const [owner, name] = item.full_name.split('/')
+  if (!owner || !name) return
+  repoAction.value = item.repository
+  error.value = ''
+  try {
+    await updateOrgGitHubRepoSettings(org.value, owner, name, { enrollment_mode: mode })
+    enrollmentModes[item.repository] = mode
+    notice.value = `Enrollment mode for ${item.full_name} set to ${mode}.`
+    if (mode === 'telemetry') {
+      await refreshTelemetryStatus(item)
+    } else {
+      delete telemetryStatus[item.repository]
+    }
+  } catch (e: any) {
+    error.value = e?.response?.data?.message ?? 'Failed to update enrollment mode'
+  } finally {
+    repoAction.value = ''
+  }
+}
+
+async function refreshTelemetryStatus(item: SourceRepositoryItem) {
+  const [owner, name] = item.full_name.split('/')
+  if (!owner || !name) return
+  try {
+    telemetryStatus[item.repository] = await getTelemetryStatus(org.value, owner, name)
+  } catch {
+    // Status endpoint may 404 for never-provisioned repos; leave empty.
+  }
+}
+
+async function provisionRepoTelemetry(item: SourceRepositoryItem) {
+  const [owner, name] = item.full_name.split('/')
+  if (!owner || !name) return
+  repoAction.value = `telemetry-prov-${item.repository}`
+  error.value = ''
+  try {
+    telemetryStatus[item.repository] = await provisionTelemetry(org.value, owner, name)
+    notice.value = `Telemetry secrets provisioned on ${item.full_name}.`
+  } catch (e: any) {
+    error.value = e?.response?.data?.message ?? 'Failed to provision telemetry secrets'
+    await refreshTelemetryStatus(item)
+  } finally {
+    repoAction.value = ''
+  }
+}
+
+async function deprovisionRepoTelemetry(item: SourceRepositoryItem) {
+  const [owner, name] = item.full_name.split('/')
+  if (!owner || !name) return
+  repoAction.value = `telemetry-deprov-${item.repository}`
+  error.value = ''
+  try {
+    await deprovisionTelemetry(org.value, owner, name)
+    delete telemetryStatus[item.repository]
+    notice.value = `Telemetry secrets removed from ${item.full_name}.`
+  } catch (e: any) {
+    error.value = e?.response?.data?.message ?? 'Failed to deprovision telemetry secrets'
+  } finally {
+    repoAction.value = ''
+  }
+}
+
+async function showTelemetrySnippet(item: SourceRepositoryItem) {
+  const [owner, name] = item.full_name.split('/')
+  if (!owner || !name) return
+  repoAction.value = `telemetry-snippet-${item.repository}`
+  error.value = ''
+  try {
+    telemetrySnippet.value = await getTelemetryWorkflowSnippet(org.value, owner, name)
+    telemetrySnippetRepo.value = item.full_name
+    telemetrySnippetOpen.value = true
+  } catch (e: any) {
+    error.value = e?.response?.data?.message ?? 'Failed to load workflow snippet'
+  } finally {
+    repoAction.value = ''
+  }
+}
+
+function formatTelemetryDate(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleDateString()
+}
+
+async function copyTelemetrySnippet() {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(telemetrySnippet.value)
+    } else {
+      fallbackCopy(telemetrySnippet.value)
+    }
+  } catch {
+    try {
+      fallbackCopy(telemetrySnippet.value)
+    } catch {
+      // Ignore — the snippet is selectable in the modal.
+    }
   }
 }
 

@@ -94,6 +94,9 @@ export interface TraceRow {
   group_name: string
   username: string
   started_at: string
+  // Issue #91 D9: execution origin + run kind (absent on legacy rows).
+  origin?: string // "user" | "dagger-kubernetes" | "remote-ci"
+  run_kind?: string // "checks" | "workflow" | ""
 }
 
 export interface TraceFilterParams {
@@ -101,6 +104,11 @@ export interface TraceFilterParams {
   ciRepo?: string // substring
   user?: string // substring
   org?: string // org slug, or 'all' for admin cross-org view
+  // Issue #91 D8: pipeline visibility filters (server-side defaults apply
+  // when absent: origins default to ["user","dagger-kubernetes"]).
+  origins?: string[] // repeatable ?origin= — "user" | "dagger-kubernetes" | "remote-ci"
+  runKinds?: string[] // repeatable ?run_kind= — "checks" | "workflow"
+  mine?: boolean // ?mine=true|false — scope to / exclude the caller's traces
 }
 
 export interface ExecEnvVar {
@@ -601,8 +609,21 @@ export interface RepoSetting {
   run_checks_on_pull_request: boolean
   run_checks_on_branch_push: boolean
   claimed_by_user_id?: string
+  // Issue #91 D1: enrollment mode — "" (legacy) means "checks".
+  enrollment_mode?: string // "checks" | "workflows" | "telemetry"
+  telemetry_provisioning?: TelemetryProvisioningStatus
   created_at: string
   updated_at: string
+}
+
+// TelemetryProvisioningStatus is the persisted provisioning record for
+// telemetry-mode repos (issue #91 use case 3, D4/D5).
+export interface TelemetryProvisioningStatus {
+  provisioned_at?: string
+  provisioned_by?: string
+  secrets_provisioned?: string[]
+  variables_provisioned?: string[]
+  last_error?: string
 }
 
 export interface OrgRepoSettings {
@@ -611,6 +632,8 @@ export interface OrgRepoSettings {
   effectiveRunChecksOnDefaultBranch: boolean
   effectiveRunChecksOnPullRequest: boolean
   effectiveRunChecksOnBranchPush: boolean
+  // Issue #91 D1: enrollment mode ("" = legacy = "checks").
+  enrollmentMode?: string
 }
 
 export interface GitHubAdminOrg {

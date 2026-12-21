@@ -1,1 +1,0 @@
-import{b as e,ct as t,k as n,mt as r}from"./B8D2lM98.js";import{p as i}from"./DObLybJ0.js";import{fn as a}from"#entry";var o={class:`text-sm text-muted`},s=n({__name:`groups`,setup(n){let s=a(),c=i();return t(()=>c.replace(s.activeSlug?`/orgs/${s.activeSlug}/groups`:`/admin/orgs`)),(t,n)=>(r(),e(`div`,o,`Redirecting…`))}});export{s as default};

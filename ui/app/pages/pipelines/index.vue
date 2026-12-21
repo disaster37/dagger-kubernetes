@@ -6,11 +6,11 @@
       <div class="flex flex-wrap items-center gap-3">
         <div class="flex items-center gap-2">
           <label class="text-sm">Filter by group:</label>
-          <USelect v-model="groupFilter" :items="groupOptions" @change="load" />
+          <USelect v-model="groupFilter" :items="groupOptions" @change="onFilterChange" />
         </div>
         <div class="flex items-center gap-2">
           <label class="text-sm">All organizations</label>
-          <USwitch v-model="allOrgs" @change="load" />
+          <USwitch v-model="allOrgs" @change="onFilterChange" />
         </div>
       </div>
     </UCard>
@@ -19,11 +19,25 @@
       <div class="flex flex-wrap items-end gap-3">
         <div class="min-w-[220px] flex-1">
           <label class="mb-1 block text-sm">Repository</label>
-          <UInput v-model="repoFilter" placeholder="e.g. github.com/org/repo" @change="load" />
+          <UInput v-model="repoFilter" placeholder="e.g. github.com/org/repo" @change="onFilterChange" />
         </div>
         <div class="min-w-[180px] flex-1">
           <label class="mb-1 block text-sm">User</label>
-          <UInput v-model="userFilter" placeholder="e.g. alice" @change="load" />
+          <UInput v-model="userFilter" placeholder="e.g. alice" @change="onFilterChange" />
+        </div>
+      </div>
+    </UCard>
+
+    <!-- Issue #91 D8: pipeline visibility filters. State syncs with the URL
+         query (ADR-021 pattern) so filtered views are shareable. -->
+    <UCard class="mb-4">
+      <div class="flex flex-wrap items-center gap-x-6 gap-y-2">
+        <UCheckbox v-model="mineChecked" label="My pipelines" @change="onFilterChange" />
+        <UCheckbox v-model="daggerK8sChecked" label="Dagger Kubernetes" @change="onFilterChange" />
+        <UCheckbox v-model="remoteCIChecked" label="Remote CI (GitHub runner etc.)" @change="onFilterChange" />
+        <div class="flex items-center gap-2">
+          <label class="text-sm">Run type:</label>
+          <USelect v-model="runKindFilter" :items="runKindOptions" @change="onFilterChange" />
         </div>
       </div>
     </UCard>
@@ -49,6 +63,9 @@
         <template #ci-cell="{ row }">
           {{ ciLabel(row.original.ci_provider) }}
         </template>
+        <template #origin-cell="{ row }">
+          {{ originLabel(row.original.origin) }}
+        </template>
         <template #group-cell="{ row }">
           {{ row.original.group_name || '-' }}
         </template>
@@ -66,12 +83,30 @@ import { useAuthStore } from '~/stores/auth'
 import type { TraceRow, Group } from '~/api/types'
 
 const auth = useAuthStore()
+const route = useRoute()
+const router = useRouter()
 const traces = ref<TraceRow[]>([])
 const groups = ref<Group[]>([])
 const groupFilter = ref('__all__')
 const repoFilter = ref('')
 const userFilter = ref('')
 const allOrgs = ref(false)
+
+// Issue #91 D8: pipeline visibility filters. Defaults mirror the server-side
+// defaults (origins = ["user","dagger-kubernetes"], mine = true for
+// non-admins). "user" origin (local manual runs) is always included — it has
+// no checkbox; the three checkboxes control mine / dagger-kubernetes /
+// remote-ci.
+const mineChecked = ref(true)
+const daggerK8sChecked = ref(true)
+const remoteCIChecked = ref(false)
+const runKindFilter = ref('__all__')
+
+const runKindOptions = [
+  { label: 'All', value: '__all__' },
+  { label: 'Checks only', value: 'checks' },
+  { label: 'Workflows only', value: 'workflow' },
+]
 
 const columns = [
   { id: 'pipeline', accessorKey: 'trace_id', header: 'Pipeline' },
@@ -80,6 +115,7 @@ const columns = [
   { id: 'duration', accessorKey: 'duration_ms', header: 'Duration' },
   { id: 'date', accessorKey: 'started_at', header: 'Date' },
   { id: 'ci', accessorKey: 'ci_provider', header: 'CI' },
+  { id: 'origin', accessorKey: 'origin', header: 'Origin' },
   { id: 'group', accessorKey: 'group_name', header: 'Group' },
   { id: 'actions', header: '' },
 ]
@@ -90,7 +126,82 @@ const groupOptions = computed(() => [
   ...groups.value.map((g) => ({ label: g.name, value: g.id })),
 ])
 
-const emptyText = 'No pipelines yet. Run dagger call with DAGGER_CLOUD_URL set to this server.'
+// Distinct empty states: "no pipelines exist at all" vs "the current filters
+// exclude everything" (issue #91 D8).
+const filtersActive = computed(() => {
+  return !mineChecked.value
+    || !daggerK8sChecked.value
+    || remoteCIChecked.value
+    || runKindFilter.value !== '__all__'
+    || repoFilter.value.trim() !== ''
+    || userFilter.value.trim() !== ''
+    || groupFilter.value !== '__all__'
+})
+const emptyText = computed(() => {
+  if (filtersActive.value) {
+    return 'No pipelines match the current filters. Adjust the checkboxes above.'
+  }
+  return 'No pipelines yet. Run dagger call with DAGGER_CLOUD_URL set to this server.'
+})
+
+// --- URL query sync (ADR-021 pattern): read initial state from route.query,
+// write changes back via router.replace so filtered views are shareable. ---
+
+// originsFromQuery reads the repeatable ?origin= params; absent = server
+// default (["user","dagger-kubernetes"]).
+function originsFromQuery(): string[] {
+  const q = route.query.origin
+  const list = Array.isArray(q) ? q : q ? [q] : []
+  const origins = list.map((v) => String(v)).filter((v) => v !== '')
+  return origins.length > 0 ? origins : ['user', 'dagger-kubernetes']
+}
+
+function applyQueryToFilters() {
+  const origins = originsFromQuery()
+  daggerK8sChecked.value = origins.includes('dagger-kubernetes')
+  remoteCIChecked.value = origins.includes('remote-ci')
+  const mine = route.query.mine
+  mineChecked.value = mine === undefined ? true : String(mine) !== 'false'
+  const rk = route.query.run_kind
+  const rkList = Array.isArray(rk) ? rk : rk ? [rk] : []
+  runKindFilter.value = rkList.length === 1 ? String(rkList[0]) : '__all__'
+  repoFilter.value = String(route.query.ci_repo ?? '')
+  userFilter.value = String(route.query.user ?? '')
+  groupFilter.value = String(route.query.group_id ?? '__all__')
+  allOrgs.value = String(route.query.org ?? '') === 'all'
+}
+
+// currentOrigins computes the origins array from the checkbox state. "user"
+// is always included (local manual runs have no checkbox).
+function currentOrigins(): string[] {
+  const origins = ['user']
+  if (daggerK8sChecked.value) origins.push('dagger-kubernetes')
+  if (remoteCIChecked.value) origins.push('remote-ci')
+  return origins
+}
+
+// syncQueryToURL writes the filter state back to the URL query. Default-valued
+// params are omitted to keep URLs clean; non-default state is always explicit.
+function syncQueryToURL() {
+  const query: Record<string, string | string[]> = {}
+  const origins = currentOrigins()
+  // Only write origin params when they deviate from the server default
+  // (["user","dagger-kubernetes"]) so default URLs stay clean.
+  const isDefaultOrigins = origins.length === 2 && origins.includes('user') && origins.includes('dagger-kubernetes')
+  if (!isDefaultOrigins) query.origin = origins
+  if (!mineChecked.value) query.mine = 'false'
+  if (runKindFilter.value !== '__all__') query.run_kind = runKindFilter.value
+  if (repoFilter.value.trim()) query.ci_repo = repoFilter.value.trim()
+  if (userFilter.value.trim()) query.user = userFilter.value.trim()
+  if (groupFilter.value !== '__all__') query.group_id = groupFilter.value
+  if (allOrgs.value) query.org = 'all'
+  router.replace({ query })
+}
+
+function onFilterChange() {
+  syncQueryToURL()
+  void load()
+}
 
 // Live-ticking clock (1s cadence is enough for the list) used by
 // liveRowDuration; a running row recomputes elapsed from now − started_at.
@@ -102,6 +213,9 @@ let listEventSource: EventSource | undefined
 let disposed = false
 
 onMounted(async () => {
+  // Issue #91 D8: hydrate filter state from the URL query before the first
+  // load so shared/filtered URLs render the right view.
+  applyQueryToFilters()
   if (auth.isAdmin) {
     try {
       groups.value = await listGroups()
@@ -164,6 +278,10 @@ async function load() {
       ciRepo: repoFilter.value.trim() || undefined,
       user: userFilter.value.trim() || undefined,
       org: allOrgs.value ? 'all' : undefined,
+      // Issue #91 D8: visibility filters.
+      origins: currentOrigins(),
+      runKinds: runKindFilter.value === '__all__' ? undefined : [runKindFilter.value],
+      mine: mineChecked.value,
     })
   } catch (e) {
     console.error('Failed to fetch traces', e)
@@ -252,5 +370,18 @@ function ciLabel(ci?: string): string {
   if (!ci || ci === 'false') return 'manual'
   if (ci === 'true') return 'ci'
   return ci
+}
+
+// originLabel maps the trace origin (issue #91 D9) to a display label.
+// Absent/empty (legacy rows) renders as "user".
+function originLabel(origin?: string): string {
+  switch (origin) {
+    case 'dagger-kubernetes':
+      return 'dagger-k8s'
+    case 'remote-ci':
+      return 'remote-ci'
+    default:
+      return 'user'
+  }
 }
 </script>
