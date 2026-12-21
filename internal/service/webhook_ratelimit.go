@@ -7,13 +7,13 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// windowCounter is a sliding-window counter with TTL eviction.
+// windowCounter is a fixed 1-minute window counter with TTL eviction.
 type windowCounter struct {
 	count       int
 	windowStart time.Time
 }
 
-// WebhookRateLimiter is an in-memory, leader-local sliding-window rate limiter
+// WebhookRateLimiter is an in-memory, leader-local fixed-window (1-minute) rate limiter
 // for forge webhooks (issue #91, D10). It bounds per-source and per-org delivery
 // rates so a commit flood from one repo cannot exhaust the K8s Job queue.
 // Bounded: max 4096 entries per map; oldest evicted on overflow.

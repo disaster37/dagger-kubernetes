@@ -693,7 +693,7 @@ forge:
       # origins are always allowed.
       allowed_redirect_uris: []
   # Application-level webhook rate limiting (issue #91, D10). In-memory,
-  # leader-local sliding-window counters on top of the go-secguard IP-level
+  # leader-local fixed 1-minute-window counters on top of the go-secguard IP-level
   # guard. Exceeding either limit returns 429 with Retry-After.
   webhook_rate_limit:
     enabled: true

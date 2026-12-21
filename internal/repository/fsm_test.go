@@ -2,6 +2,7 @@ package repository
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1314,5 +1315,89 @@ func TestFSMListTracesByCheck(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestFSMIssue91AdditiveFieldsRoundTrip proves the issue #91 additive payload
+// fields ride existing Raft kinds safely (D11): legacy JSON without the new
+// fields decodes cleanly on a new node, new fields round-trip through apply,
+// and new JSON unmarshalled into a legacy-shaped struct simply drops the
+// unknown fields (old nodes ignore them).
+func TestFSMIssue91AdditiveFieldsRoundTrip(t *testing.T) {
+	f := newTestFSM(t)
+
+	// --- kindUpsertTraceIngest (12): legacy payload without origin/run_kind.
+	legacyTrace := `{"trace_id":"t-legacy","org_id":"o1","status":"success","duration_ms":5,"started_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:01Z"}`
+	if _, err := f.applyCommand(&command{Kind: kindUpsertTraceIngest, Data: json.RawMessage(legacyTrace)}); err != nil {
+		t.Fatalf("legacy trace ingest: %v", err)
+	}
+	got := f.state.traces["t-legacy"]
+	if got == nil || got.Origin != "" || got.RunKind != "" {
+		t.Fatalf("legacy trace = %+v, want empty origin/run_kind", got)
+	}
+
+	// New payload with the issue #91 fields.
+	newTrace := `{"trace_id":"t-new","org_id":"o1","status":"success","duration_ms":7,"origin":"remote-ci","run_kind":"checks","started_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:01Z"}`
+	if _, err := f.applyCommand(&command{Kind: kindUpsertTraceIngest, Data: json.RawMessage(newTrace)}); err != nil {
+		t.Fatalf("new trace ingest: %v", err)
+	}
+	got = f.state.traces["t-new"]
+	if got == nil || got.Origin != "remote-ci" || got.RunKind != "checks" {
+		t.Fatalf("new trace = %+v, want origin=remote-ci run_kind=checks", got)
+	}
+	// A legacy-shaped decode of the new payload ignores the unknown fields
+	// without error (what an old node would store).
+	var legacyShape struct {
+		TraceID string `json:"trace_id"`
+		OrgID   string `json:"org_id"`
+		Status  string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(newTrace), &legacyShape); err != nil {
+		t.Fatalf("legacy decode of new payload must not error: %v", err)
+	}
+	if legacyShape.TraceID != "t-new" || legacyShape.Status != "success" {
+		t.Fatalf("legacy decode = %+v", legacyShape)
+	}
+
+	// --- kindBatchUpsertRepoSettings (51): legacy vs new payload.
+	legacySetting := `{"org_id":"o1","writes":[{"setting":{"org_id":"o1","repo":"github.com/acme/api","provider":"github","source_id":"s1","forge_source_id":"f1","is_public":true,"run_checks_on_default_branch":true,"run_checks_on_pull_request":true,"run_checks_on_branch_push":true,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}]}`
+	if _, err := f.applyCommand(&command{Kind: kindBatchUpsertRepoSettings, Data: json.RawMessage(legacySetting)}); err != nil {
+		t.Fatalf("legacy repo setting: %v", err)
+	}
+	rs := f.state.repoSettings[repoSettingKey("o1", "github.com/acme/api")]
+	if rs == nil || rs.EnrollmentMode != "" || rs.TelemetryProvisioning != nil {
+		t.Fatalf("legacy repo setting = %+v, want empty enrollment_mode/telemetry_provisioning", rs)
+	}
+	if rs.Mode() != domain.EnrollmentModeChecks {
+		t.Fatalf("legacy Mode() = %q, want checks", rs.Mode())
+	}
+
+	newSetting := `{"org_id":"o1","writes":[{"setting":{"org_id":"o1","repo":"github.com/acme/api","provider":"github","source_id":"s1","forge_source_id":"f1","is_public":true,"run_checks_on_default_branch":true,"run_checks_on_pull_request":true,"run_checks_on_branch_push":true,"enrollment_mode":"telemetry","telemetry_provisioning":{"provisioned_at":"2026-01-01T00:00:00Z","secrets_provisioned":["DAGGER_KUBERNETES_TOKEN"]},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}]}`
+	if _, err := f.applyCommand(&command{Kind: kindBatchUpsertRepoSettings, Data: json.RawMessage(newSetting)}); err != nil {
+		t.Fatalf("new repo setting: %v", err)
+	}
+	rs = f.state.repoSettings[repoSettingKey("o1", "github.com/acme/api")]
+	if rs == nil || rs.Mode() != domain.EnrollmentModeTelemetry || rs.TelemetryProvisioning == nil ||
+		len(rs.TelemetryProvisioning.SecretsProvisioned) != 1 {
+		t.Fatalf("new repo setting = %+v, want telemetry mode with provisioning status", rs)
+	}
+
+	// --- kindUpsertCheckRun: legacy vs new approval-tag fields.
+	legacyRun := `{"record":{"id":"check-s1-abc","org_id":"o1","project_id":"p1","source_id":"s1","provider":"github","repo":"github.com/acme/api","event":"pull_request","sha":"abc","is_fork":true,"status":"waiting_approval"}}`
+	if _, err := f.applyCommand(&command{Kind: kindUpsertCheckRun, Data: json.RawMessage(legacyRun)}); err != nil {
+		t.Fatalf("legacy check run: %v", err)
+	}
+	cr := f.state.checkRuns["check-s1-abc"]
+	if cr == nil || cr.ApprovalTagSHA != "" || cr.ApprovalTagBy != "" || cr.ApprovalTagAt != nil {
+		t.Fatalf("legacy check run = %+v, want empty approval tag fields", cr)
+	}
+
+	newRun := `{"record":{"id":"check-s1-abc","org_id":"o1","project_id":"p1","source_id":"s1","provider":"github","repo":"github.com/acme/api","event":"pull_request","sha":"abc","is_fork":true,"status":"running","approved_by":"tag:owner","approval_tag_sha":"abc","approval_tag_by":"owner","approval_tag_at":"2026-01-01T00:00:00Z"}}`
+	if _, err := f.applyCommand(&command{Kind: kindUpsertCheckRun, Data: json.RawMessage(newRun)}); err != nil {
+		t.Fatalf("new check run: %v", err)
+	}
+	cr = f.state.checkRuns["check-s1-abc"]
+	if cr == nil || cr.ApprovalTagSHA != "abc" || cr.ApprovalTagBy != "owner" || cr.ApprovalTagAt == nil {
+		t.Fatalf("new check run = %+v, want approval tag fields persisted", cr)
 	}
 }

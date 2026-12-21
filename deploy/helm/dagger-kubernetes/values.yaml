@@ -612,7 +612,7 @@ supervisor:
           refreshSkew: "5m"
 ## @param supervisor.config.forge.github.oauth.allowedRedirectUris Extra exact callback URLs (path must be /github/callback) allowed for the redirect flow.
           allowedRedirectUris: []
-## @param supervisor.config.forge.webhookRateLimit.enabled Enable application-level webhook rate limiting (issue #91, in-memory leader-local sliding window).
+## @param supervisor.config.forge.webhookRateLimit.enabled Enable application-level webhook rate limiting (issue #91, in-memory leader-local fixed 1-minute window).
 ## @param supervisor.config.forge.webhookRateLimit.perSourcePerMinute Max webhooks per repo source per minute.
 ## @param supervisor.config.forge.webhookRateLimit.perOrgPerMinute Max webhooks per org per minute.
 ## @param supervisor.config.forge.webhookRateLimit.burst Burst allowance above the per-minute rate.

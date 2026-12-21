@@ -15,10 +15,14 @@ webhook delivery triggers.
   `"telemetry"`. `RepoSetting.Mode()` defaults empty to `"checks"`.
 - Webhook orchestration order in `ChecksService.HandleWebhook` (D3):
   1. Load source, verify HMAC (constant-time).
-  2. Rate limit check (per-source + per-org sliding window, ADR-077).
-  3. Classify event (`issue_comment` handled separately, ADR-077).
-  4. Resolve `RepoSetting`, gate on `AllowsWebhookEvent`.
-  5. Mode `telemetry` → return `ignored{telemetry_only}` (nothing runs locally).
+  2. Rate limit check (per-source + per-org fixed 1-minute window, ADR-077).
+  3. Classify event.
+  4. Resolve `RepoSetting`, gate on `AllowsWebhookEvent` (dispatch events only;
+     `issue_comment` is not gated by the trigger flags).
+  5. Mode `telemetry` → return `ignored{telemetry_only}` (nothing runs locally,
+     including approval-tag comments: a stale `waiting_approval` record in a
+     telemetry-mode repo is not dispatchable). `issue_comment` is routed to the
+     approval-tag handler only after this gate (ADR-077).
   6. Mode `workflows` → resolve applicable workflows (catalog first, forge API
      fetch fallback, bounded: 20 files, 64 KiB each, 5s timeout).
   7. Checks-inclusive workflow (D2: root `checks: true` or any job `call:`

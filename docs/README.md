@@ -3331,7 +3331,7 @@ closed, never a silent downgrade). Verified via the GitHub collaborator
 permission API + payload `author_association` cross-check.
 
 **Webhook rate limiting**: per-source (default 60/min) and per-org (default
-300/min) sliding-window limits. Exceeding returns `429` with `Retry-After`.
+300/min) fixed 1-minute-window limits. Exceeding returns `429` with `Retry-After`.
 Config: `forge.webhook_rate_limit.*`.
 
 **Pipeline visibility filters**: `GET /api/v1/traces` accepts `origin`

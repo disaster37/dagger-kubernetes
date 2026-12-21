@@ -754,7 +754,7 @@ type ForgeConfig struct {
 	WebhookRateLimit ForgeWebhookRateLimitConfig `mapstructure:"webhook_rate_limit"`
 }
 
-// ForgeWebhookRateLimitConfig configures the sliding-window webhook rate
+// ForgeWebhookRateLimitConfig configures the fixed-window (1-minute) webhook rate
 // limiter (issue #91, D10).
 type ForgeWebhookRateLimitConfig struct {
 	Enabled            bool `mapstructure:"enabled"`

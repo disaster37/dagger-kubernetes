@@ -54,7 +54,7 @@ commit floods. The existing mitigation holds fork PRs in `waiting_approval`
 
 ### Rate limiting (D10)
 - `WebhookRateLimiter` (in-memory, leader-local): per-source + per-org
-  sliding-window counters (1-minute window). Config:
+  fixed-window counters (1-minute window). Config:
   `forge.webhook_rate_limit.{enabled,per_source_per_minute,per_org_per_minute,burst}`
   (defaults: true, 60, 300, 10). Bounded maps (max 4096 entries, oldest
   evicted). Exceeding → `429` with `Retry-After: 60`.
