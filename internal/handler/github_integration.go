@@ -61,10 +61,11 @@ type githubSourcesRequest struct {
 }
 
 type githubRepoSettingsRequest struct {
-	RunChecksOnDefaultBranch *bool `json:"run_checks_on_default_branch"`
-	RunChecksOnPullRequest   *bool `json:"run_checks_on_pull_request"`
-	RunChecksOnBranchPush    *bool `json:"run_checks_on_branch_push"`
-	IsPublic                 *bool `json:"is_public"`
+	RunChecksOnDefaultBranch *bool   `json:"run_checks_on_default_branch"`
+	RunChecksOnPullRequest   *bool   `json:"run_checks_on_pull_request"`
+	RunChecksOnBranchPush    *bool   `json:"run_checks_on_branch_push"`
+	IsPublic                 *bool   `json:"is_public"`
+	EnrollmentMode           *string `json:"enrollment_mode,omitempty"`
 }
 
 func (s *Server) requireGitHubHuman(ctx context.Context, c *app.RequestContext) (*domain.Identity, bool) {
@@ -344,6 +345,7 @@ func (s *Server) handleGitHubOrgRepoSettingsPut(ctx context.Context, c *app.Requ
 		RunChecksOnDefaultBranch: req.RunChecksOnDefaultBranch,
 		RunChecksOnPullRequest:   req.RunChecksOnPullRequest,
 		RunChecksOnBranchPush:    req.RunChecksOnBranchPush,
+		EnrollmentMode:           req.EnrollmentMode,
 	}
 	if err := s.githubIntegration.UpdateOrgRepoSettings(ctx, id.UserID, id.IsAdmin(), org, []domain.RepoSettingMutation{mutation}); err != nil {
 		s.writeServiceError(c, err)
@@ -443,4 +445,91 @@ func (s *Server) handleGitHubOrgWebhookGenerate(ctx context.Context, c *app.Requ
 		return
 	}
 	writeJSON(c, map[string]string{"secret": secret})
+}
+
+// ---------------------------------------------------------------------------
+// Issue #91 use case 3: telemetry provisioning handlers
+// ---------------------------------------------------------------------------
+
+// handleTelemetryProvision provisions GitHub Actions secrets/variables on a
+// telemetry-mode repo (org admin only).
+func (s *Server) handleTelemetryProvision(ctx context.Context, c *app.RequestContext) {
+	org, id, ok := s.requireOrgAdminResolved(ctx, c)
+	if !ok {
+		return
+	}
+	if s.telemetryProvisioning == nil {
+		writeError(c, consts.StatusServiceUnavailable, "telemetry provisioning unavailable")
+		return
+	}
+	repo := githubRepoFromPath(c)
+	canonical := domain.CanonicalForgeRepo(domain.ForgeGitHub, "", repo)
+	status, err := s.telemetryProvisioning.Provision(ctx, org.ID, canonical, id.UserID)
+	if err != nil {
+		s.writeServiceError(c, err)
+		return
+	}
+	writeJSON(c, status)
+}
+
+// handleTelemetryDeprovision removes provisioned GitHub Actions secrets/
+// variables from a telemetry-mode repo (org admin only).
+func (s *Server) handleTelemetryDeprovision(ctx context.Context, c *app.RequestContext) {
+	org, _, ok := s.requireOrgAdminResolved(ctx, c)
+	if !ok {
+		return
+	}
+	if s.telemetryProvisioning == nil {
+		writeError(c, consts.StatusServiceUnavailable, "telemetry provisioning unavailable")
+		return
+	}
+	repo := githubRepoFromPath(c)
+	canonical := domain.CanonicalForgeRepo(domain.ForgeGitHub, "", repo)
+	if err := s.telemetryProvisioning.Deprovision(ctx, org.ID, canonical); err != nil {
+		s.writeServiceError(c, err)
+		return
+	}
+	c.SetStatusCode(consts.StatusNoContent)
+}
+
+// handleTelemetryStatus returns the provisioning status for a repo (org member).
+func (s *Server) handleTelemetryStatus(ctx context.Context, c *app.RequestContext) {
+	org, _, ok := s.requireOrgMember(ctx, c)
+	if !ok {
+		return
+	}
+	if s.telemetryProvisioning == nil {
+		writeError(c, consts.StatusServiceUnavailable, "telemetry provisioning unavailable")
+		return
+	}
+	repo := githubRepoFromPath(c)
+	canonical := domain.CanonicalForgeRepo(domain.ForgeGitHub, "", repo)
+	status, err := s.telemetryProvisioning.Status(ctx, org.ID, canonical)
+	if err != nil {
+		s.writeServiceError(c, err)
+		return
+	}
+	writeJSON(c, status)
+}
+
+// handleTelemetryWorkflowSnippet returns the generated GHA workflow YAML
+// (org member).
+func (s *Server) handleTelemetryWorkflowSnippet(ctx context.Context, c *app.RequestContext) {
+	org, _, ok := s.requireOrgMember(ctx, c)
+	if !ok {
+		return
+	}
+	if s.telemetryProvisioning == nil {
+		writeError(c, consts.StatusServiceUnavailable, "telemetry provisioning unavailable")
+		return
+	}
+	repo := githubRepoFromPath(c)
+	canonical := domain.CanonicalForgeRepo(domain.ForgeGitHub, "", repo)
+	snippet, err := s.telemetryProvisioning.GenerateWorkflowSnippet(ctx, org.ID, canonical)
+	if err != nil {
+		s.writeServiceError(c, err)
+		return
+	}
+	c.Response.Header.Set("Content-Type", "text/yaml; charset=utf-8")
+	c.SetBodyString(snippet)
 }
