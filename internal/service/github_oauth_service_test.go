@@ -1835,3 +1835,102 @@ func TestGitHubIntegrationRepositoryListShowsWebhookURL(t *testing.T) {
 		t.Fatal("acme/api missing from the picker")
 	}
 }
+
+// fakeTelemetryDeprovisioner records Deprovision calls.
+type fakeTelemetryDeprovisioner struct {
+	calls []string
+	err   error
+}
+
+func (f *fakeTelemetryDeprovisioner) Deprovision(_ context.Context, orgID, canonicalRepo string) error {
+	f.calls = append(f.calls, orgID+"|"+canonicalRepo)
+	return f.err
+}
+
+// TestGitHubIntegrationTelemetryDeprovisionCascade verifies the issue #91
+// deprovision cascade: switching a telemetry-mode repo to another mode, or
+// deleting its claim, invokes the deprovisioner (best-effort); staying in
+// telemetry mode does not.
+func TestGitHubIntegrationTelemetryDeprovisionCascade(t *testing.T) {
+	env := newGitHubEnv(t)
+	ctx := context.Background()
+	acct, err := env.svc.ConnectOrgAccount(ctx, env.alice.ID, false, env.org.ID, "alice", "", "ghp_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const canonical = "github.com/alice/api"
+	seed := &domain.RepoSetting{
+		OrgID: env.org.ID, Repo: canonical, Provider: domain.ForgeGitHub,
+		SourceID: acct.ID, ForgeSourceID: "ghrepo-seed",
+		RunChecksOnDefaultBranch: true, RunChecksOnPullRequest: true, RunChecksOnBranchPush: true,
+		EnrollmentMode:        domain.EnrollmentModeTelemetry,
+		TelemetryProvisioning: &domain.TelemetryProvisioningStatus{SecretsProvisioned: []string{"DAGGER_KUBERNETES_TOKEN"}},
+	}
+	if err := env.repoSets.BatchUpsert(ctx, env.org.ID, []domain.RepoSettingWrite{{Setting: seed}}); err != nil {
+		t.Fatal(err)
+	}
+	dep := &fakeTelemetryDeprovisioner{}
+	env.svc.WithTelemetryDeprovisioner(dep)
+
+	mutate := func(mode string) error {
+		return env.svc.UpdateOrgRepoSettings(ctx, env.alice.ID, false, env.org, []domain.RepoSettingMutation{{
+			Repo: canonical, SourceID: &acct.ID, EnrollmentMode: &mode,
+		}})
+	}
+	// reseed restores the telemetry-mode row with provisioning state (the
+	// fake deprovisioner records calls but does not clear the stored status).
+	reseed := func() {
+		t.Helper()
+		if err := env.repoSets.BatchUpsert(ctx, env.org.ID, []domain.RepoSettingWrite{{Setting: &domain.RepoSetting{
+			OrgID: env.org.ID, Repo: canonical, Provider: domain.ForgeGitHub,
+			SourceID: acct.ID, ForgeSourceID: "ghrepo-seed",
+			RunChecksOnDefaultBranch: true, RunChecksOnPullRequest: true, RunChecksOnBranchPush: true,
+			EnrollmentMode:        domain.EnrollmentModeTelemetry,
+			TelemetryProvisioning: &domain.TelemetryProvisioningStatus{SecretsProvisioned: []string{"DAGGER_KUBERNETES_TOKEN"}},
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Staying in telemetry mode: no deprovision.
+	if err := mutate(domain.EnrollmentModeTelemetry); err != nil {
+		t.Fatal(err)
+	}
+	if len(dep.calls) != 0 {
+		t.Fatalf("deprovision calls = %v, want none while staying in telemetry mode", dep.calls)
+	}
+
+	// Switching to checks: deprovision fires once with the canonical repo.
+	if err := mutate(domain.EnrollmentModeChecks); err != nil {
+		t.Fatal(err)
+	}
+	if len(dep.calls) != 1 || dep.calls[0] != env.org.ID+"|"+canonical {
+		t.Fatalf("deprovision calls = %v, want [%s|%s]", dep.calls, env.org.ID, canonical)
+	}
+	setting, err := env.repoSets.Get(ctx, env.org.ID, canonical)
+	if err != nil || setting.Mode() != domain.EnrollmentModeChecks {
+		t.Fatalf("setting after mode switch = %+v err=%v", setting, err)
+	}
+
+	// Deprovisioner failures are swallowed (best-effort) and never fail the
+	// settings update.
+	reseed()
+	dep.err = errors.New("github unreachable")
+	if err := mutate(domain.EnrollmentModeWorkflows); err != nil {
+		t.Fatalf("mode switch with failing deprovisioner must succeed: %v", err)
+	}
+	dep.err = nil
+	if len(dep.calls) != 2 {
+		t.Fatalf("deprovision calls = %v, want 2", dep.calls)
+	}
+
+	// Deleting the claim deprovisions a repo that still carries provisioning
+	// state.
+	reseed()
+	if err := env.svc.DeleteOrgRepoSetting(ctx, env.alice.ID, false, env.org, canonical); err != nil {
+		t.Fatal(err)
+	}
+	if len(dep.calls) != 3 {
+		t.Fatalf("deprovision calls = %v, want 3 after claim deletion", dep.calls)
+	}
+}

@@ -614,6 +614,9 @@ func run(c *cli.Context) error {
 		repoSettingRepo, forgeSourceRepo, secretSvc, orgsSvc, githubClient,
 		cfg.Server.PublicURL, cfg.Forge.GitHub.TelemetryProvisioningEnabled, logger,
 	)
+	// Issue #91: leaving telemetry mode or unclaiming a repo deprovisions the
+	// GitHub Actions secrets/variables (best-effort).
+	githubIntegrationSvc.WithTelemetryDeprovisioner(telemetryProvisioningSvc)
 	cloudGraphQL.WithForgeSources(forgeSourceRepo).WithProjects(projectRepo).WithPublicURL(cfg.Server.PublicURL).
 		WithGitHubConnections(githubConnRepo).
 		WithGitHubAccountSources(githubAccountRepo).

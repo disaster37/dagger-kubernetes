@@ -115,6 +115,14 @@ type DeviceFlowStartResult struct {
 	Interval        int       `json:"interval"`
 }
 
+// TelemetryDeprovisioner removes provisioned GitHub Actions secrets/variables
+// from a repo (implemented by TelemetryProvisioningService, issue #91 use case
+// 3). Optional hook: when nil, leaving telemetry mode or deleting a claim does
+// not call out to GitHub (the explicit DELETE endpoint stays available).
+type TelemetryDeprovisioner interface {
+	Deprovision(ctx context.Context, orgID, canonicalRepo string) error
+}
+
 // GitHubIntegrationService implements GitHub OAuth credential linking, account
 // sources, and per-repo claims.
 type GitHubIntegrationService struct {
@@ -136,6 +144,9 @@ type GitHubIntegrationService struct {
 	leaderFn       func() bool
 	metrics        *observ.Metrics
 	refreshes      githubRefreshGate
+	// telemetryDeprovisioner is the optional best-effort hook invoked when a
+	// repo leaves telemetry mode or its claim is deleted (issue #91).
+	telemetryDeprovisioner TelemetryDeprovisioner
 }
 
 var _ domain.GitHubCloudIntegrator = (*GitHubIntegrationService)(nil)
@@ -197,6 +208,26 @@ func (s *GitHubIntegrationService) DefaultEvents() domain.RepoTriggerDefaults {
 // WebhookBridgeURL returns the configured org-channel bridge template
 // ("" = per-repo webhooks direct to the supervisor).
 func (s *GitHubIntegrationService) WebhookBridgeURL() string { return s.cfg.WebhookBridgeURL }
+
+// WithTelemetryDeprovisioner wires the best-effort hook that removes GitHub
+// Actions secrets/variables when a repo leaves telemetry mode or its claim
+// is deleted (issue #91 use case 3).
+func (s *GitHubIntegrationService) WithTelemetryDeprovisioner(d TelemetryDeprovisioner) *GitHubIntegrationService {
+	s.telemetryDeprovisioner = d
+	return s
+}
+
+// deprovisionTelemetryBestEffort removes GitHub Actions secrets/variables from
+// a repo that carried provisioning state. Failures are logged and never fail
+// the settings update or claim deletion (issue #91).
+func (s *GitHubIntegrationService) deprovisionTelemetryBestEffort(ctx context.Context, orgID, canonicalRepo string) {
+	if s.telemetryDeprovisioner == nil {
+		return
+	}
+	if err := s.telemetryDeprovisioner.Deprovision(ctx, orgID, canonicalRepo); err != nil {
+		s.logger.WithError(err).WithField("repo", canonicalRepo).Warn("telemetry deprovision on unclaim/mode change failed")
+	}
+}
 
 // OrgWebhookSecret reports whether the org-global GitHub webhook secret is
 // stored. The plaintext is never returned here.
@@ -1151,8 +1182,17 @@ func (s *GitHubIntegrationService) applyRepoSetting(ctx context.Context, actorUs
 	}
 	if existing != nil {
 		setting := *existing
+		// Issue #91: leaving telemetry mode must remove the provisioned GitHub
+		// Actions secrets/variables (best-effort, after the mode is persisted).
+		wasTelemetry := setting.Mode() == domain.EnrollmentModeTelemetry && setting.TelemetryProvisioning != nil
 		s.applyTriggers(&setting, in, false)
-		return s.repoSettings.BatchUpsert(ctx, org.ID, []domain.RepoSettingWrite{{Setting: &setting}})
+		if err := s.repoSettings.BatchUpsert(ctx, org.ID, []domain.RepoSettingWrite{{Setting: &setting}}); err != nil {
+			return err
+		}
+		if wasTelemetry && setting.Mode() != domain.EnrollmentModeTelemetry {
+			s.deprovisionTelemetryBestEffort(ctx, org.ID, setting.Repo)
+		}
+		return nil
 	}
 	if legacy != nil {
 		setting := &domain.RepoSetting{
@@ -1325,6 +1365,11 @@ func (s *GitHubIntegrationService) DeleteOrgRepoSetting(ctx context.Context, act
 		return fmt.Errorf("%w: organization administrator role required", domain.ErrForbidden)
 	}
 	if setting, err := s.findRepoSetting(ctx, org.ID, repo); err == nil {
+		// Issue #91: unclaiming a telemetry-mode repo removes its provisioned
+		// GitHub Actions secrets/variables (best-effort, before the delete).
+		if setting.TelemetryProvisioning != nil {
+			s.deprovisionTelemetryBestEffort(ctx, org.ID, setting.Repo)
+		}
 		s.deleteRemoteWebhook(ctx, org.ID, setting.ForgeSourceID)
 		return s.repoSettings.Delete(ctx, org.ID, setting.Repo, setting.ForgeSourceID)
 	} else if !errors.Is(err, domain.ErrNotFound) {
