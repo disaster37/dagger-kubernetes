@@ -323,7 +323,7 @@ func parseGitStyleWebhook(provider ForgeKind, event string, body []byte) (*Webho
 // body must equal the tag exactly, or start with the tag followed by whitespace
 // and an optional "include-secrets" argument. Case-sensitive, no substring
 // matching (prevents "/dagger-approve-evil" bypass).
-func ParseApprovalTag(body, tag string) (includeSecrets bool, ok bool) {
+func ParseApprovalTag(body, tag string) (includeSecrets, ok bool) {
 	trimmed := strings.TrimSpace(body)
 	if trimmed == tag {
 		return false, true

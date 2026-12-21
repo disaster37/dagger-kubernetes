@@ -14,7 +14,7 @@ import (
 
 // Telemetry provisioning env/secret names (issue #91, D5).
 const (
-	TelemetrySecretToken = "DAGGER_KUBERNETES_TOKEN"
+	TelemetrySecretToken = "DAGGER_KUBERNETES_TOKEN" // #nosec G101 -- env var NAME, not a credential value
 	TelemetryVarURL      = "DAGGER_KUBERNETES_URL"
 	TelemetryVarOrg      = "DAGGER_KUBERNETES_ORG"
 )
@@ -99,14 +99,14 @@ func (s *TelemetryProvisioningService) Provision(ctx context.Context, orgID, can
 	key, err := s.github.GetActionsPublicKey(ctx, apiBase, token, owner, repo)
 	if err != nil {
 		status.LastError = fmt.Sprintf("get actions public key: %v", err)
-		s.persistStatus(ctx, orgID, canonicalRepo, status)
+		_ = s.persistStatus(ctx, orgID, canonicalRepo, status) // best-effort: the provisioning error is the primary signal
 		return status, fmt.Errorf("get actions public key: %w", err)
 	}
 
 	// Step 2: provision the DAGGER_KUBERNETES_TOKEN secret.
 	if err := s.github.PutActionsSecret(ctx, apiBase, token, owner, repo, TelemetrySecretToken, orgToken, key); err != nil {
 		status.LastError = fmt.Sprintf("put secret %s: %v", TelemetrySecretToken, err)
-		s.persistStatus(ctx, orgID, canonicalRepo, status)
+		_ = s.persistStatus(ctx, orgID, canonicalRepo, status) // best-effort: the provisioning error is the primary signal
 		return status, fmt.Errorf("put secret %s: %w", TelemetrySecretToken, err)
 	}
 	status.SecretsProvisioned = []string{TelemetrySecretToken}
@@ -125,7 +125,7 @@ func (s *TelemetryProvisioningService) Provision(ctx context.Context, orgID, can
 		if err != nil {
 			status.LastError = fmt.Sprintf("provision variable %s: %v", name, err)
 			status.VariablesProvisioned = provisionedVars
-			s.persistStatus(ctx, orgID, canonicalRepo, status)
+			_ = s.persistStatus(ctx, orgID, canonicalRepo, status) // best-effort: the provisioning error is the primary signal
 			return status, fmt.Errorf("provision variable %s: %w", name, err)
 		}
 		provisionedVars = append(provisionedVars, name)
