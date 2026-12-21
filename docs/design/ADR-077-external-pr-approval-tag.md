@@ -25,7 +25,21 @@ commit floods. The existing mitigation holds fork PRs in `waiting_approval`
      require `permission in {admin, maintain, write}`.
   3. Cross-check: payload `comment.author_association` must ALSO be in
      `{OWNER, MEMBER, COLLABORATOR}` (defense in depth).
-  4. `include-secrets` requires GitHub `admin` permission.
+  4. `include-secrets` requires BOTH GitHub `admin` permission on the repo AND
+   the dagger org-admin role (mirrors `ApproveForkRun`, which rejects rather
+   than downgrades). The commenter is a GitHub login, not an authenticated
+   dagger identity, so the org-admin role is verified by mapping the login to
+   a local user: GitHub OAuth identities are keyed by numeric user ID
+   (`service/oauth_github.go`), resolved via `GET /users/{login}` over the
+   forge token (never trusting the payload), then
+   `UserRepository.GetByOAuth("github", numericID)` →
+   `OrgService.IsOrgAdmin(orgID, userID)`. Every failure mode — API error,
+   unknown login, no local user, missing membership, users repository not
+   wired — denies the WHOLE approval tag (fail closed, never a silent
+   downgrade to a secrets-less approval the approver believes exposed
+   secrets). Rejection reasons: `approval_unauthorized` (GitHub permission
+   insufficient) and `approval_include_secrets_unverified` (org-admin mapping
+   failed).
 - SHA binding: approval applies to the PR head SHA at comment time. Stored on
   `CheckRunRecord.ApprovalTagSHA/By/At` (additive `omitempty`, rides
   `kindUpsertCheckRun`). A `synchronize` event (new commits) creates a new
@@ -52,6 +66,10 @@ commit floods. The existing mitigation holds fork PRs in `waiting_approval`
 ### Threat model
 - External user posts `/dagger-approve` → collaborator API check fails →
   ignored (payload `author_association` alone is never sufficient).
+- Repo admin (GitHub) who is NOT a dagger org admin posts
+  `/dagger-approve include-secrets` → org-admin mapping fails → whole tag
+  rejected (`approval_include_secrets_unverified`). GitHub repo admin alone
+  never grants secret exposure; the dagger org-admin role is also required.
 - Owner approves, then external user pushes new commit → new SHA → new record
   ID → `waiting_approval` again.
 - 100 rapid commits → rate limiter returns 429 after threshold.

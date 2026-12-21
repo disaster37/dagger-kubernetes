@@ -441,6 +441,10 @@ type GitHubActionsAPI interface {
 	DeleteActionsSecret(ctx context.Context, apiBaseURL, token, owner, repo, name string) error
 	DeleteActionsVariable(ctx context.Context, apiBaseURL, token, owner, repo, name string) error
 	GetCollaboratorPermission(ctx context.Context, apiBaseURL, token, owner, repo, username string) (string, error)
+	// GetUserID resolves a GitHub login to the numeric user ID
+	// (GET /users/{username}). Used to map a webhook commenter to a local
+	// dagger user (OAuth identity is keyed by numeric ID, issue #91 D6).
+	GetUserID(ctx context.Context, apiBaseURL, token, username string) (int64, error)
 	GetRepoContents(ctx context.Context, apiBaseURL, token, owner, repo, path, ref string) ([]byte, error)
 	ListRepoTree(ctx context.Context, apiBaseURL, token, owner, repo, sha string) ([]string, error)
 }

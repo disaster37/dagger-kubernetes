@@ -3323,8 +3323,12 @@ with `enrollment_mode`):
 **Fork PR approval tag**: external fork PRs hold in `waiting_approval`. A user
 with write+ permission posts `/dagger-approve` (configurable via
 `forge.github.approval_tag`) as a PR comment to approve, bound to the head SHA.
-`/dagger-approve include-secrets` requires GitHub admin. Verified via the
-GitHub collaborator permission API + payload `author_association` cross-check.
+`/dagger-approve include-secrets` requires BOTH GitHub repo `admin` permission
+AND the dagger org-admin role — the commenter's GitHub login is resolved to a
+local user (via `GET /users/{login}` → OAuth identity keyed by numeric ID) and
+their org membership role is checked. Any failure denies the whole tag (fail
+closed, never a silent downgrade). Verified via the GitHub collaborator
+permission API + payload `author_association` cross-check.
 
 **Webhook rate limiting**: per-source (default 60/min) and per-org (default
 300/min) sliding-window limits. Exceeding returns `429` with `Retry-After`.

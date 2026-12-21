@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,7 @@ type ChecksService struct {
 	workflows     *WorkflowService
 	workflowDefs  domain.WorkflowRepository
 	githubAPI     domain.GitHubActionsAPI
+	users         domain.UserRepository
 	providers     map[domain.ForgeKind]domain.ForgeProvider
 	publicURL     string
 	webhookSecret string
@@ -157,6 +159,14 @@ func (s *ChecksService) WithGitHubAPI(api domain.GitHubActionsAPI) *ChecksServic
 	return s
 }
 
+// WithUsers sets the user repository used to map a GitHub commenter to a
+// local dagger user for the approval-tag include-secrets org-admin check
+// (issue #91, D6). Without it, include-secrets approvals fail closed.
+func (s *ChecksService) WithUsers(users domain.UserRepository) *ChecksService {
+	s.users = users
+	return s
+}
+
 // WithApprovalTag sets the PR approval tag (issue #91, D6).
 func (s *ChecksService) WithApprovalTag(tag string) *ChecksService {
 	if tag != "" {
@@ -261,7 +271,7 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 	// applicable workflows BEFORE creating a CheckRunRecord; a checks-inclusive
 	// workflow suppresses the separate checks dispatch.
 	if mode == domain.EnrollmentModeWorkflows && s.workflows != nil {
-		workflows, werr := s.resolveWorkflowsForEvent(ctx, src, setting, ev, proj)
+		workflows, werr := s.resolveWorkflowsForEvent(ctx, src, ev, proj)
 		if werr != nil {
 			// Fail closed in workflows mode: the user explicitly chose
 			// workflow-driven CI; silently falling back to checks would run
@@ -275,7 +285,7 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 				// Fork PRs still hold for approval. Create a minimal
 				// CheckRunRecord in waiting_approval purely as the approval
 				// vehicle (it carries WorkflowFiles for the eventual run).
-				return s.holdForkForApproval(ctx, src, proj, ev, applicable, rawEvent)
+				return s.holdForkForApproval(ctx, src, proj, ev, rawEvent)
 			}
 			// Idempotency: skip workflows that already have a non-terminal run
 			// for this SHA (duplicate webhook deliveries).
@@ -377,7 +387,11 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 		Name: "dagger/checks", HeadSHA: ev.SHA, State: domain.CheckPending,
 		Title: "Dagger checks queued", DetailsURL: fmt.Sprintf("%s/checks", s.publicURL),
 	})
-	if ev.IsFork {
+	// A fork PR holds here only while it is still waiting for approval: an
+	// out-of-order approval tag (D6) may already have flipped the record to
+	// running above, in which case the run dispatches now instead of being
+	// stranded.
+	if ev.IsFork && record.Status == "waiting_approval" {
 		s.logger.WithFields(logrus.Fields{
 			"source_id": src.ID,
 			"sha":       ev.SHA,
@@ -1143,7 +1157,7 @@ func (s *ChecksService) Delete(ctx context.Context, id string) error {
 // resolveWorkflowsForEvent loads and parses workflow definitions applicable to
 // this event, using the indexed catalog first and falling back to a bounded
 // forge API fetch (issue #91, D3).
-func (s *ChecksService) resolveWorkflowsForEvent(ctx context.Context, src *domain.ForgeSource, setting *domain.RepoSetting, ev *domain.WebhookEvent, proj *domain.Project) ([]*domain.Workflow, error) {
+func (s *ChecksService) resolveWorkflowsForEvent(ctx context.Context, src *domain.ForgeSource, ev *domain.WebhookEvent, proj *domain.Project) ([]*domain.Workflow, error) {
 	// Fast path: indexed catalog synced by OnCommitLoaded on default-branch pushes.
 	if s.workflowDefs != nil {
 		defs, err := s.workflowDefs.ListDefs(ctx, src.OrgID, proj.ID)
@@ -1220,8 +1234,8 @@ func anyWorkflowHasChecks(workflows []*domain.Workflow) bool {
 		if wf.Checks {
 			return true
 		}
-		for _, job := range wf.Jobs {
-			if checksEquivalentCallRe.MatchString(job.Call) {
+		for name := range wf.Jobs {
+			if checksEquivalentCallRe.MatchString(wf.Jobs[name].Call) {
 				return true
 			}
 		}
@@ -1231,7 +1245,7 @@ func anyWorkflowHasChecks(workflows []*domain.Workflow) bool {
 
 // holdForkForApproval creates a minimal CheckRunRecord in waiting_approval as
 // the approval vehicle for a fork PR in workflows mode (issue #91, 4.5).
-func (s *ChecksService) holdForkForApproval(ctx context.Context, src *domain.ForgeSource, proj *domain.Project, ev *domain.WebhookEvent, workflows []*domain.Workflow, rawEvent string) (*WebhookResult, error) {
+func (s *ChecksService) holdForkForApproval(ctx context.Context, src *domain.ForgeSource, proj *domain.Project, ev *domain.WebhookEvent, rawEvent string) (*WebhookResult, error) {
 	now := time.Now().UTC()
 	record := &domain.CheckRunRecord{
 		ID:            fmt.Sprintf("check-%s-%s", src.ID, ev.SHA),
@@ -1334,8 +1348,33 @@ func (s *ChecksService) handleIssueComment(ctx context.Context, src *domain.Forg
 		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
 	}
 	// include-secrets requires GitHub admin permission.
-	if includeSecrets && permission != "admin" {
-		includeSecrets = false
+	// include-secrets requires BOTH GitHub admin permission on the repo AND the
+	// dagger org-admin role (issue #91, D6) — mirroring ApproveForkRun, which
+	// rejects includeSecrets for non-org-admins instead of downgrading. The
+	// commenter is a GitHub login, not an authenticated dagger identity, so
+	// the org-admin role is verified by mapping the login to a local user:
+	// GitHub OAuth identities are keyed by numeric user ID
+	// (service/oauth_github.go), resolved here via GET /users/{login} over
+	// the forge token (never trusting the webhook payload). Any failure
+	// denies the WHOLE approval tag — fail closed, never a silent downgrade
+	// to a secrets-less approval the approver believes exposed secrets.
+	if includeSecrets {
+		if permission != "admin" {
+			s.logger.WithFields(logrus.Fields{
+				"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
+				"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
+				"permission": permission, "result": "rejected_include_secrets_not_admin",
+			}).Info("pr approval tag processed")
+			return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+		}
+		if !s.commenterIsOrgAdmin(ctx, src, token, ev.CommentAuthor) {
+			s.logger.WithFields(logrus.Fields{
+				"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
+				"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
+				"permission": permission, "result": "rejected_include_secrets_not_org_admin",
+			}).Info("pr approval tag processed")
+			return &WebhookResult{Ignored: true, Reason: "approval_include_secrets_unverified", RawEvent: rawEvent}, nil
+		}
 	}
 	s.logger.WithFields(logrus.Fields{
 		"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
@@ -1378,6 +1417,30 @@ func (s *ChecksService) handleIssueComment(ctx context.Context, src *domain.Forg
 		}
 	}
 	return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
+}
+
+// commenterIsOrgAdmin reports whether the GitHub commenter maps to a local
+// dagger user holding the org-admin role in src.OrgID (issue #91, D6). The
+// mapping resolves the login to the numeric GitHub user ID via the forge
+// token (GET /users/{login}), then looks up the local OAuth identity
+// ("github", numeric ID) and the direct org membership role. Every failure
+// mode — API error, unknown login, no local user, missing membership,
+// users repository not wired — returns false: include-secrets fails closed.
+func (s *ChecksService) commenterIsOrgAdmin(ctx context.Context, src *domain.ForgeSource, token, login string) bool {
+	if s.users == nil || s.githubAPI == nil || s.orgs == nil {
+		return false
+	}
+	numericID, err := s.githubAPI.GetUserID(ctx, src.BaseURL, token, login)
+	if err != nil {
+		s.logger.WithError(err).WithField("commenter", login).Warn("approval tag: resolve commenter numeric id failed")
+		return false
+	}
+	u, err := s.users.GetByOAuth(ctx, "github", strconv.FormatInt(numericID, 10))
+	if err != nil {
+		s.logger.WithError(err).WithField("commenter", login).Warn("approval tag: no local dagger user for commenter")
+		return false
+	}
+	return s.orgs.IsOrgAdmin(ctx, src.OrgID, u.ID)
 }
 
 // storePendingApproval stores an out-of-order approval (issue #91, D6).

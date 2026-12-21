@@ -599,6 +599,7 @@ func run(c *cli.Context) error {
 		WithSilent(cfg.Checks.Silent).
 		WithRepoSettings(repoSettingRepo).
 		WithTraceMeta(traceMetaRepo).
+		WithUsers(userRepo).
 		WithRateLimiter(service.NewWebhookRateLimiter(
 			cfg.Forge.WebhookRateLimit.Enabled,
 			cfg.Forge.WebhookRateLimit.PerSourcePerMinute,
