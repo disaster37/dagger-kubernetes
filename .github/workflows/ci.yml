@@ -47,10 +47,24 @@ jobs:
     # REQUIRED merge gate (completion plan §2/Task 7): the real-Kubernetes
     # lifecycle matrix runs on every PR. The kind/kubectl/Helm versions below
     # are pinned; the job builds and loads the real supervisor image, installs
-    # the real chart, and runs the E2E-1..E2E-6 matrix from tests/e2e.
+    # the real chart, and runs the E2E-1..E2E-12 matrix from tests/e2e.
+    # E2E-10 drives a continuous 250ms group create+delete write loop through
+    # the control Service during `kubectl rollout restart` and asserts 0 failed
+    # writes plus no orphan groups after quiesce; E2E-11 force-kills the leader
+    # pod (identified via the status API, not pod labels) and asserts a new
+    # leader within 3x the election timeout (~6s at performanceMultiplier 2.0)
+    # with 0 write failures outside the explicitly defined election window.
+    # Both authenticate as the first-boot admin and reach the Service from the
+    # runner through a temporary NodePort patch (port-forward would pin one
+    # backend pod and mask endpoint-propagation failures).
     # E2E-7 (v1.0.0 upgrade fixture) skips with an explicit reason until
     # E2E_PREVIOUS_CHART_DIR points at the tagged previous chart — that is a
     # recorded release-approval precondition, not a silent pass.
+    # E2E-12 applies the chart-rendered ValidatingAdmissionPolicy with
+    # `kubectl apply --dry-run=server` so the API server's CEL compiler validates
+    # it: a render-only check cannot catch a rejected CEL expression (the rev-200
+    # has() regression), and this step needs no extra tooling beyond the pinned
+    # kubectl above.
     name: Raft StatefulSet E2E (kind)
     runs-on: ubuntu-latest
     timeout-minutes: 90

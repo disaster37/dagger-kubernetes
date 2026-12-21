@@ -25,6 +25,17 @@ data:
       max_data_conns: 2048
       internal_control_url: {{ printf "https://%s-control.%s.svc:%v" (include "dagger-kubernetes.fullname" .) (include "dagger-kubernetes.namespace" .) .Values.service.control.port | quote }}
       internal_data_host: {{ printf "%s-data.%s.svc:%v" (include "dagger-kubernetes.fullname" .) (include "dagger-kubernetes.namespace" .) .Values.service.data.port | quote }}
+      # Bounded follower->leader retry (P2-7). Non-idempotent writes are only
+      # replayed when the previous attempt provably never reached a leader.
+      # The per-attempt timeout is armed only when a retry can follow; the
+      # response-header timeout bounds slow leader-pinned writes (ADR-073).
+      forward_retry:
+        enabled: {{ .Values.supervisor.config.server.forwardRetry.enabled }}
+        max_attempts: {{ .Values.supervisor.config.server.forwardRetry.maxAttempts }}
+        per_attempt_timeout: {{ .Values.supervisor.config.server.forwardRetry.perAttemptTimeout | quote }}
+        total_budget: {{ .Values.supervisor.config.server.forwardRetry.totalBudget | quote }}
+        retry_after_seconds: {{ .Values.supervisor.config.server.forwardRetry.retryAfterSeconds }}
+        response_header_timeout: {{ .Values.supervisor.config.server.forwardRetry.responseHeaderTimeout | quote }}
     auth:
       internal:
         enabled: true
@@ -117,6 +128,9 @@ data:
       performance_multiplier: {{ .Values.supervisor.config.raft.performanceMultiplier }}
       raft_log_cache_size: {{ .Values.supervisor.config.raft.raftLogCacheSize }}
       termination_grace_period: {{ printf "%ds" (.Values.supervisor.config.raft.terminationGracePeriodSeconds | int) | quote }}
+      livez_watchdog_interval: {{ .Values.supervisor.config.raft.livezWatchdogInterval | quote }}
+      livez_watchdog_threshold: {{ .Values.supervisor.config.raft.livezWatchdogThreshold | quote }}
+      allow_unsafe_replicas: {{ .Values.supervisor.config.raft.allowUnsafeVoterCount | default false }}
       no_snapshot_restore_on_start: {{ .Values.supervisor.config.raft.noSnapshotRestoreOnStart }}
       transport_max_pool: {{ .Values.supervisor.config.raft.transportMaxPool }}
       tls:
@@ -135,6 +149,17 @@ data:
         ca_secret: {{ include "dagger-kubernetes.supervisorRaftCASecret" . | quote }}
         ca_bootstrap: false
         client_auth: {{ .Values.supervisor.config.raft.tls.clientAuth }}
+      autopilot:
+        enabled: {{ .Values.supervisor.config.raft.autopilot.enabled }}
+        cleanup_dead_servers: {{ .Values.supervisor.config.raft.autopilot.cleanupDeadServers }}
+        dead_server_last_contact_threshold: {{ .Values.supervisor.config.raft.autopilot.deadServerLastContactThreshold | quote }}
+        desired_peer_reap_after: {{ .Values.supervisor.config.raft.autopilot.desiredPeerReapAfter | quote }}
+        min_quorum: {{ .Values.supervisor.config.raft.autopilot.minQuorum }}
+        stabilization_time: {{ .Values.supervisor.config.raft.autopilot.stabilizationTime | quote }}
+        heartbeat_interval: {{ .Values.supervisor.config.raft.autopilot.heartbeatInterval | quote }}
+      join:
+        retry_interval: {{ .Values.supervisor.config.raft.join.retryInterval | quote }}
+        max_concurrent: {{ .Values.supervisor.config.raft.join.maxConcurrent }}
     telemetry:
       collector_url: {{ include "dagger-kubernetes.collectorUrl" . | quote }}
       tempo_url: {{ include "dagger-kubernetes.tempoUrl" . | quote }}
@@ -198,6 +223,7 @@ data:
       max_sessions_per_replica: {{ .Values.supervisor.config.fleet.maxSessionsPerReplica }}
       replica_idle_ttl: {{ .Values.supervisor.config.fleet.replicaIdleTtl | quote }}
       version_retention: {{ .Values.supervisor.config.fleet.versionRetention | quote }}
+      engine_wait_ready_timeout: {{ .Values.supervisor.config.fleet.engineWaitReadyTimeout | quote }}
       engine_image_registry: {{ .Values.supervisor.config.fleet.engineImageRegistry | quote }}
       engine_storage_class: {{ .Values.supervisor.config.fleet.engineStorageClass | quote }}
       engine_storage_size: {{ .Values.supervisor.config.fleet.engineStorageSize | quote }}

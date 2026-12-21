@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,8 +18,12 @@ import (
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
 
-// stubLogRepo is a configurable domain.LogRepository for handler tests.
+// stubLogRepo is a configurable domain.LogRepository for handler tests. It is
+// safe for concurrent use: the trace-view semaphore tests exercise the search
+// handler from many goroutines at once, and the recording fields would
+// otherwise be a data race (the race detector caught exactly that).
 type stubLogRepo struct {
+	mu      sync.Mutex
 	page    domain.LogSearchPage
 	err     error
 	lastReq domain.LogSearchRequest
@@ -34,6 +39,8 @@ type stubLogRepo struct {
 }
 
 func (s *stubLogRepo) QueryTraceLogs(_ string, start, end time.Time, limit int) ([]domain.LogEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.logsCalls++
 	s.logsStart, s.logsEnd, s.logsLimit = start, end, limit
 	return s.logsEntries, s.logsErr
@@ -41,6 +48,8 @@ func (s *stubLogRepo) QueryTraceLogs(_ string, start, end time.Time, limit int) 
 
 //nolint:gocritic // signature is fixed by domain.LogRepository.
 func (s *stubLogRepo) SearchTraceLogs(_ context.Context, _ string, req domain.LogSearchRequest) (domain.LogSearchPage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.calls++
 	s.lastReq = req
 	return s.page, s.err

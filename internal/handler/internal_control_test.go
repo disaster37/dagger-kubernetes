@@ -4,8 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/cloudwego/hertz/pkg/app/server"
+	"github.com/cloudwego/hertz/pkg/common/ut"
 
 	"github.com/disaster/dagger-kubernetes/internal/repository"
 )
@@ -181,5 +186,64 @@ func TestInternalControlListenerShutdown(t *testing.T) {
 			t.Fatal("internal listener still accepting connections after Shutdown")
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestForwardMarkersStrippedOnPublicListener proves the loop-prevention marker
+// (and the forwarded Host/client-IP attribution) is honored only on the
+// internal listener: a public client presenting the marker is still forwarded
+// to the leader, while the internal hop is served locally.
+func TestForwardMarkersStrippedOnPublicListener(t *testing.T) {
+	env := newTestEnv(t)
+	s := env.server
+	s.leaderInfo = &fakeLeaderInfo{leader: false, addr: "127.0.0.1:8082"}
+	s.internalControlPort = 8082
+	fake := &fakeForwarder{}
+	s.forwardFn = fake.forward
+
+	tests := []struct {
+		name         string
+		internal     bool
+		wantAttempts int
+	}{
+		{name: "public listener strips the marker and forwards", internal: false, wantAttempts: 1},
+		{name: "internal listener honors the marker and serves locally", internal: true, wantAttempts: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fake.reset()
+			h := server.Default(server.WithHostPorts("127.0.0.1:0"))
+			s.registerRoutes(h, tc.internal)
+			w := ut.PerformRequest(h.Engine, "POST", "/api/v1/users",
+				&ut.Body{Body: strings.NewReader("payload"), Len: len("payload")},
+				ut.Header{Key: leaderForwardedHeader, Value: "1"},
+				ut.Header{Key: forwardedHostHeader, Value: "attacker.example.com"})
+			if fake.attempts != tc.wantAttempts {
+				t.Fatalf("forward attempts = %d, want %d (status %d)", fake.attempts, tc.wantAttempts, w.Result().StatusCode())
+			}
+			// The forged attribution must never reach the leader.
+			if tc.wantAttempts > 0 {
+				if got := fake.lastHeader.Get(forwardedHostHeader); got == "attacker.example.com" {
+					t.Fatal("a forged forwarded-host header must not survive the public boundary")
+				}
+			}
+		})
+	}
+}
+
+// TestStripForwardMarkers proves the public boundary deletes every forward
+// marker.
+func TestStripForwardMarkers(t *testing.T) {
+	c := app.NewContext(0)
+	c.Request.Header.Set(leaderForwardedHeader, "1")
+	c.Request.Header.Set(forwardedHostHeader, "supv.example.com")
+	c.Request.Header.Set(forwardedClientIPHeader, "203.0.113.7")
+
+	stripForwardMarkers(c)
+
+	for _, header := range []string{leaderForwardedHeader, forwardedHostHeader, forwardedClientIPHeader} {
+		if got := string(c.Request.Header.Peek(header)); got != "" {
+			t.Fatalf("%s = %q after strip, want empty", header, got)
+		}
 	}
 }

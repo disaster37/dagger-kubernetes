@@ -1,4 +1,4 @@
-import type { ExecEnvVar, ExecInfo, LogSearchMode, LogSearchRequest, SpanNode, TraceLogEntry } from '~/api/types'
+import type { ExecEnvVar, ExecInfo, LogSearchMode, LogSearchRequest, MountInfo, SpanNode, TraceLogEntry } from '~/api/types'
 
 // Internal-span name rules, ported from internal/service/ci_steps.go
 // (internalSpanPrefixes/internalSpanExact) so the pipeline UI folds the same
@@ -79,11 +79,15 @@ export function visibleChildren(nodes: SpanNode[]): SpanNode[] {
 }
 
 // hasMeaningfulExec reports whether a span carries an exec view-model worth
-// showing (a command, env, workdir/user, or a non-zero/failed exit code).
+// showing (a command, a declared entrypoint, env, workdir/user, or a
+// non-zero/failed exit code). The entrypoint case keeps an internal
+// Container.withEntrypoint span visible so its content is not hidden; it
+// mirrors service.HasMeaningfulExec one-for-one (parity test: span-tree.mjs).
 export function hasMeaningfulExec(n: SpanNode): boolean {
   const exec = n.exec
   if (!exec) return false
   if (exec.args && exec.args.length > 0) return true
+  if (exec.entrypoint && exec.entrypoint.length > 0) return true
   if (exec.env && exec.env.length > 0) return true
   if (exec.cwd) return true
   if (exec.user) return true
@@ -284,6 +288,12 @@ export function formatArgv(exec: ExecInfo): string {
   return parts.map(quoteArg).join(' ')
 }
 
+// formatEntrypoint renders a declared withEntrypoint argv for display, quoting
+// like formatArgv so a multi-word entrypoint stays readable and copy-pasteable.
+export function formatEntrypoint(entrypoint: string[]): string {
+  return entrypoint.map(quoteArg).join(' ')
+}
+
 // shellMeta matches characters that need quoting in a POSIX shell word.
 const SHELL_META = /[\s"'`$&|;<>()*?{}[\]!#~=\\]/
 
@@ -298,6 +308,75 @@ function quoteArg(arg: string): string {
 // `FOO=bar-value BAZ=<secret>`.
 export function formatEnvInline(env: ExecEnvVar[]): string {
   return env.map((e) => `${e.name}=${e.is_secret ? '<secret>' : (e.value ?? '')}`).join(' ')
+}
+
+// cacheMountName is the display name of a withMountedCache mount: the cache's
+// name when the engine exposes one, otherwise an explicit placeholder. The beta
+// engine names the cache with an object reference that carries no dagql literal,
+// so the name is empty today — the placeholder makes that absence visible
+// instead of rendering a blank cell (see ADR-074 "upstream follow-ups").
+export function cacheMountName(m: MountInfo): string {
+  return m.name && m.name.length > 0 ? m.name : '<unnamed cache>'
+}
+
+// cacheMountLabel renders one mount as `name → path [sharing]`, the single-line
+// form used by the step tree.
+export function cacheMountLabel(m: MountInfo): string {
+  const sharing = m.sharing ? ` [${m.sharing}]` : ''
+  return `${cacheMountName(m)} → ${m.path}${sharing}`
+}
+
+// hiddenCacheMountLimit caps the mount labels rendered for one row; a
+// pathological trace can mount hundreds of caches and the detail must stay
+// readable. The remainder is only counted.
+export const hiddenCacheMountLimit = 20
+
+// hiddenCacheMountScanCap bounds the subtree walk, so a tree with tens of
+// thousands of hidden spans cannot stall a render.
+export const hiddenCacheMountScanCap = 2000
+
+// HiddenCacheMounts is the outcome of collectHiddenCacheMounts: the distinct
+// mount labels hidden below a row (capped for display), the real total and
+// whether the walk stopped at the scan cap instead of covering the subtree.
+export interface HiddenCacheMounts {
+  labels: string[]
+  total: number
+  truncated: boolean
+}
+
+// collectHiddenCacheMounts gathers the cache mounts of the spans that are NOT
+// rendered below root — internal, passthrough, encapsulated, or inside a
+// collapsed row — so a row's detail can show them WITHOUT making those spans
+// visible and without touching the folding rules. This is the case of a
+// mount-only `withMountedCache` span: it stays folded (hasMeaningfulExec is
+// false for a mount-only exec) yet its mount is real data the user asked for.
+//
+// A label already carried by a rendered span is dropped, so the block never
+// duplicates what zooming into the row shows. Purely presentational: it changes
+// neither visibleChildren/flattenVisible nor hasMeaningfulExec/LevelSpanIDs,
+// and therefore no log scope.
+export function collectHiddenCacheMounts(root: SpanNode): HiddenCacheMounts {
+  const rendered = new Set<string>([root.span_id])
+  for (const entry of flattenVisibleChildren(root).spans) rendered.add(entry.node.span_id)
+
+  const visible = new Set<string>()
+  const hidden = new Set<string>()
+  let scanned = 0
+  let truncated = false
+  const walk = (n: SpanNode): void => {
+    if (scanned >= hiddenCacheMountScanCap) {
+      truncated = true
+      return
+    }
+    scanned++
+    const target = rendered.has(n.span_id) ? visible : hidden
+    for (const m of n.exec?.mounts ?? []) target.add(cacheMountLabel(m))
+    for (const c of n.children ?? []) walk(c)
+  }
+  walk(root)
+
+  const labels = [...hidden].filter((label) => !visible.has(label))
+  return { labels: labels.slice(0, hiddenCacheMountLimit), total: labels.length, truncated }
 }
 
 // findSpanPathByID returns the breadcrumb path (root → node) to the span with

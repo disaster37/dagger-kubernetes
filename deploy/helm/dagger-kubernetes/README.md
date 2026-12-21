@@ -467,6 +467,20 @@ grafana:
   There is **no HPA**: the supervisor is a quorum-based Raft store, so the
   voter count must follow `supervisor.replicaCount` exactly and cannot track
   an autoscaler.
+  **Quorum guard:** the render fails on an even or sub-quorum
+  `supervisor.replicaCount` (2, 4, …) unless
+  `supervisor.config.raft.allowUnsafeVoterCount: true` is set explicitly (a
+  2-voter cluster loses quorum on any single pod failure; the release notes warn).
+  `podDisruptionBudget.enabled` (default `true`) renders a PDB whose
+  `minAvailable` is the computed quorum (`replicaCount/2 + 1`); an explicit
+  integer value that would allow quorum loss fails the render, so a node drain
+  or eviction can never take the cluster below a majority. Percentage values
+  (e.g. `"50%"`) are rejected for both `minAvailable` and `maxUnavailable`:
+  they cannot be validated against the Raft quorum.
+  `supervisor.topologySpread` (default on, `kubernetes.io/hostname`,
+  `ScheduleAnyway`) spreads voters across nodes instead of letting them pile onto
+  one; switch `topologyKey` to `topology.kubernetes.io/zone` to spread across
+  zones.
 - **Loki**: use `deploymentMode: SimpleScalable` with S3/GCS object storage for
   multi-replica setups. SingleBinary is sufficient for up to ~20 GB/day.
 - **Tempo**: use object storage (S3/GCS) for persistence beyond pod lifetime.
@@ -557,6 +571,9 @@ grafana:
 | `dataIngress.tls.secretName` | cert-manager (Let's Encrypt) secret for the data plane | `""` |
 | `ingress.enabled` | Enable control-plane Ingress | `true` |
 | `service.control.host` / `service.data.host` | Routable hostname when exposed via LoadBalancer/NodePort (no ingress) | `""` |
+| `podDisruptionBudget.enabled` | Render a supervisor PodDisruptionBudget so a voluntary eviction can never take the cluster below quorum | `true` |
+| `podDisruptionBudget.minAvailable` | Explicit minimum available pods as an integer; empty renders the computed quorum (`replicaCount/2 + 1`). An integer below quorum fails the render; percentage values are rejected (cannot be validated against the quorum) | `""` |
+| `podDisruptionBudget.maxUnavailable` | Explicit maximum unavailable pods as an integer; empty (recommended) uses the computed quorum. A value that would allow quorum loss fails the render; percentage values are rejected (cannot be validated against the quorum) | `""` |
 | `serviceMonitor.enabled` | Enable Prometheus ServiceMonitor | `false` |
 
 ### Tool toggles
@@ -673,6 +690,21 @@ RBAC-restricted to the supervisor ServiceAccount (see [Security](#security)).
 
 **Follower reads:** every pod waits until *a* leader exists, then serves stale
 local reads; writes on a follower return `ErrNotLeader` (503) and clients retry.
+
+**Forward retries:** the follower→leader hop is retried across a leader change
+(`server.forward_retry`: 3 attempts, 2s each, 5s total). `ErrNoLeader` attempts
+are spaced across the remaining budget with a context-aware wait, so a write
+can wait up to `total_budget` before its final 503 instead of exhausting all
+attempts before an election finishes. Leader-pinned local serves also wait for
+`IsCleanState()` up to that budget even when retries are disabled; timeout returns
+`503 raft state is catching up` with outcome `catching_up`. `/readyz` checks Raft
+cleanliness before the aggregate status cache. A request is only
+replayed when it provably never left the pod (`ErrNoLeader`) or when the method
+is replay-safe (`GET`/`HEAD`/`OPTIONS`/`DELETE`): a `POST`/`PUT`/`PATCH` is never
+blind-replayed on a transport error — the client gets `502`/`503` with
+`Retry-After` and reconciles by re-reading state. The forward markers
+(`X-Dagger-Kubernetes-Leader-Forwarded`, `X-Dagger-Kubernetes-Forwarded-Host`) are
+stripped on the public listener, so a client cannot pin a request to a follower.
 
 **Leader forwarding / relay (ADR-041):** the `-control` and `-data` Services
 select **all** pods. A follower serves reads locally, forwards leader-pinned
@@ -820,11 +852,13 @@ subchart values.
 | `supervisor.image.pullPolicy` | string | `IfNotPresent` | Image pull policy. |
 | `supervisor.image.pullSecrets` | array | `[]` | Image pull secrets for private registries. |
 | `supervisor.replicaCount` | int | `3` | Number of supervisor pods. Single source of truth for the Raft cluster size: each supervisor pod is one Raft voter, so the voter count is derived from this value (never asked separately). Use an odd number >= 3 for quorum fault tolerance (a 2-node cluster has no failure tolerance). |
+| `supervisor.preStopDelaySeconds` | int | `5` | Seconds the preStop hook waits before sending SIGTERM to PID 1. Gives kube-proxy and the ingress time to drop the terminating pod from Service endpoints before the server stops accepting connections, which prevents brief 502s during rolling updates. The pod's terminationGracePeriodSeconds is the Raft grace period plus this delay. |
 | `supervisor.probes.scheme` | string | `HTTPS` | Scheme for the startup/readiness/liveness probes (HTTP or HTTPS). The control plane serves HTTPS: the dataplane keypair is fail-closed-mandatory and reused for the control plane, so probes must reach it over TLS. The knob exists for a future plain-HTTP control plane. |
 | `supervisor.resources.requests.cpu` | string | `250m` | Supervisor CPU request. |
 | `supervisor.resources.requests.memory` | string | `256Mi` | Supervisor memory request. |
 | `supervisor.resources.limits.cpu` | string | `1000m` | Supervisor CPU limit. |
 | `supervisor.resources.limits.memory` | string | `1Gi` | Supervisor memory limit. |
+| `supervisor.gomemlimit` | string | `"900MiB"` | `GOMEMLIMIT` env on the supervisor container: the Go runtime's soft memory limit, in a unit the runtime accepts — an integer with a `B`/`KiB`/`MiB`/`GiB`/`TiB` suffix (e.g. `900MiB`), plain bytes, or the lowercase keyword `off` (disable). `900Mi`/`3Gi` (and fractions such as `1.5GiB`) make the Go runtime abort at startup with `fatal error: malformed GOMEMLIMIT`, so the chart fails the render instead of shipping them. The default sits just under the default 1Gi pod limit and turns transient allocation spikes (large-trace views, OTLP ingest bursts) into GC pressure instead of OOMKills — the handler's view semaphore and the repository's read caps/budget remain the primary bounds. Raise it (e.g. `3GiB`) when the pod memory limit is raised; set `""` to disable. |
 | `supervisor.persistence.enabled` | bool | `true` | Enable a per-pod PVC for the Raft data directory (StatefulSet volumeClaimTemplate). disabled = emptyDir (dev only). |
 | `supervisor.persistence.storageClass` | string | `""` | StorageClass for the supervisor PVC (empty = cluster default). |
 | `supervisor.persistence.size` | string | `2Gi` | PVC size for each supervisor pod's Raft data directory. |
@@ -846,13 +880,31 @@ subchart values.
 | `supervisor.dns.enabled` | bool | `true` | Bypass NodeLocal DNSCache for the supervisor pod: render `dnsPolicy: None` + `dnsConfig` pointing at kube-dns (CoreDNS) directly. `false` renders neither key (cluster default DNS). |
 | `supervisor.dns.nameserver` | string | `"10.43.0.10"` | kube-dns (CoreDNS) service ClusterIP used by the bypass (k3s `10.43.0.10`, kubeadm `10.96.0.10`). Fail-closed: required when `supervisor.dns.enabled` is true. |
 | `supervisor.dns.ndots` | int | `1` | `resolv.conf` `ndots` for the supervisor pod. |
+| `supervisor.topologySpread.enabled` | bool | `true` | Render a `topologySpreadConstraints` block so Raft voters spread across nodes instead of piling onto one. |
+| `supervisor.topologySpread.topologyKey` | string | `kubernetes.io/hostname` | Node label the constraint spreads across (`topology.kubernetes.io/zone` for zone spreading). |
+| `supervisor.topologySpread.maxSkew` | int | `1` | Maximum allowed difference in voter count between topology domains. |
+| `supervisor.topologySpread.whenUnsatisfiable` | string | `ScheduleAnyway` | `ScheduleAnyway` (default) prefers spreading but always schedules — required on single-node and two-AZ clusters; `DoNotSchedule` is strict and leaves voters Pending while the skew cannot be met. |
 
 ### Supervisor configuration
 
 | Name | Type | Default | Description |
 |---|---|---|---|
-| `supervisor.config.raft.tls.enabled` | bool | `true` | Enable mTLS for the Raft transport. |
+| `supervisor.config.server.forwardRetry.enabled` | bool | `true` | Retry the follower->leader forward hop across a leader change. `false` restores a single attempt; the local Raft catch-up barrier still uses totalBudget. Default: true. |
+| `supervisor.config.server.forwardRetry.maxAttempts` | int | `3` | Attempt ceiling per forwarded request. Default: 3. |
+| `supervisor.config.server.forwardRetry.perAttemptTimeout` | string | `"2s"` | Per-attempt ceiling, armed only when a retry can follow (ADR-073). Must be `> 0`. Default: "2s". |
+| `supervisor.config.server.forwardRetry.totalBudget` | string | `"5s"` | Retry and local Raft catch-up budget; never bounds the final wait for response headers. Must be `<= 30s`. Default: "5s". |
+| `supervisor.config.server.forwardRetry.retryAfterSeconds` | int | `1` | Retry-After hint (seconds) sent with 503/504 responses. Default: 1. |
+| `supervisor.config.server.forwardRetry.responseHeaderTimeout` | string | `"15m"` | Bound on the follower->leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= supervisor.config.fleet.engineWaitReadyTimeout`. Default: "15m". |
+| `supervisor.config.raft.tls.enabled` | bool | `true` | Enable mTLS for the Raft transport. **Must stay true**: plaintext Raft is rejected for the StatefulSet lifecycle (the render fails and the supervisor refuses to start with a `statefulset_name`, `replicas > 1`, or more than one static peer). |
 | `supervisor.config.raft.tls.clientAuth` | bool | `true` | Require and verify peer client certs (mTLS). |
+| `supervisor.config.raft.terminationGracePeriodSeconds` | int | `60` | Application Raft drain grace period. The Raft drain budget is this value minus 10s (reserved for HTTP/process cleanup), so the chart requires at least 15s. The pod kubelet terminationGracePeriodSeconds is this value plus supervisor.preStopDelaySeconds. |
+| `supervisor.config.raft.autopilot.desiredPeerReapAfter` | string | `"0s"` | Minimum no-contact age before autopilot may reap a committed server absent from the live desired peer set. `0s` derives 2x the termination grace (120s at the default 60s); a positive value below 2x fails the render. |
+| `supervisor.config.raft.secretCreateGuard.enabled` | bool | `true` | Render the `ValidatingAdmissionPolicy` + binding that restricts `CREATE`/`UPDATE` of the `<release>-raft-ca` bootstrap Secret to the supervisor ServiceAccount (release namespace, absent-or-exact Helm labels). Requires `admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy`; disabling is non-production only. |
+| `supervisor.config.raft.secretCreateGuard.deleteBreakGlassUsers` | array | `[]` | Kubernetes identities allowed to `DELETE` the managed Raft bootstrap Secret (guarded by the same policy) during a documented quorum-loss recovery. Empty denies `DELETE` for everyone, which is the fail-closed setting: set it only for the recovery, then unset it. |
+| `supervisor.config.raft.performanceMultiplier` | float | `2.0` | Scales Raft election/heartbeat/lease defaults (1s/1s/500ms): `2.0` → election 2s / heartbeat 2s / lease 1s, detecting a dead leader in ~2s. Must be `> 0` and `<= 10`; the render fails otherwise. Raise only for slow disks/CPU (and raise the grace period with it). |
+| `supervisor.config.raft.livezWatchdogInterval` | string | `"10s"` | Cadence of the local Raft progress probe behind `/livez`. Must be a duration `> 0`. |
+| `supervisor.config.raft.livezWatchdogThreshold` | string | `"5m"` | How stale the last successful probe may be before `/livez` answers `503 {"status":"wedged"}` (restart the pod). `0s` disables; otherwise it must be at least `3x` the interval. |
+| `supervisor.config.raft.allowUnsafeVoterCount` | bool | `false` | Allow an even or sub-quorum `supervisor.replicaCount` (2, 4, …). The render fails by default: an even voter count adds no failure tolerance and a 2-voter cluster loses quorum on any single pod failure. Explicit non-production exception (renders a `NOTES.txt` warning). |
 | `supervisor.config.raft.clusterDomain` | string | `"cluster.local"` | Cluster DNS suffix appended to peer addresses (`<pod>.<headless>.<ns>.svc.<clusterDomain>`). Default `"cluster.local"` produces fully-qualified names that bypass CoreDNS negative-cache poisoning (short `.svc` names go through the cache plugin which can serve stale NXDOMAIN for up to 30 s during bootstrap). Set to `""` only when your cluster DNS does not serve the `cluster.local` suffix. |
 | `supervisor.config.telemetry.collectorUrl` | string | `""` | OTel collector URL (auto-wired to `<release>-opentelemetry-collector.<namespace>.svc:4318` when the opentelemetry-collector subchart is enabled; the Service name follows the subchart's own fullname rules and honors its `fullnameOverride`/`nameOverride`). |
 | `supervisor.config.telemetry.tempoUrl` | string | `""` | Tempo URL for trace queries (auto-wired to `<release>-tempo.<namespace>.svc:3200` when the tempo subchart is enabled; the Service name follows the subchart's own fullname rules and honors its `fullnameOverride`/`nameOverride`). |
@@ -881,6 +933,7 @@ subchart values.
 | `supervisor.config.fleet.maxSessionsPerReplica` | int | `8` | Maximum concurrent sessions per engine replica. |
 | `supervisor.config.fleet.replicaIdleTtl` | string | `"5m"` | Idle TTL before scaling down an engine replica. |
 | `supervisor.config.fleet.versionRetention` | string | `"24h"` | Idle version GC: delete a version's StatefulSet + Service after this long with zero replicas and no pinned sessions (`<= 0` disables; positive values `< 1m` rejected). |
+| `supervisor.config.fleet.engineWaitReadyTimeout` | string | `"10m"` | Bound on waiting for a newly scaled or pending engine pod to become Ready on the leader. Must be `> 0` and `<= 1h`, and must not exceed `server.forwardRetry.responseHeaderTimeout`. Default: "10m". |
 | `supervisor.config.fleet.engineImageRegistry` | string | `"registry.dagger.io/engine"` | Engine container image registry. |
 | `supervisor.config.fleet.engineStorageClass` | string | `""` | StorageClass for engine PVCs (empty = cluster default). |
 | `supervisor.config.fleet.engineStorageSize` | string | `"50Gi"` | PVC size for each engine. |
@@ -1192,6 +1245,11 @@ subchart values.
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `opentelemetry-collector.enabled` | bool | `true` | Install OpenTelemetry Collector subchart. |
+| `opentelemetry-collector.config.filtering.spanAttributeDenylist` | array | `[]` | Span attributes to delete from the copy sent to Tempo (attributes only, never spans, never events, and never on an errored span: status Error, an exit-code attribute, or any event at all protects the span — see ADR-074 §3). Empty (default) renders **no** processor at all. When non-empty the chart renders `transform/traces_filter` after `memory_limiter` and before `batch`. `helm template` **fails** if an entry names something the read path consumes (`dagger.io/dag.call`, `dagger.io/exec.*`, `process.environment_variable.*`, `process.command_args`, `wcprof.op.kind`, `wcprof.exec.argv`, `dagger.io/ui.*`, `dagger.io/module.*`, `dagger.io/check.*`, `dagger.io/telemetry.*`, `dagger.io/dag.digest`, `dagger.io/cache.outcome`, `dagger.io/cache.type`, `dagger.io/cache.hit.route`, `dagger.io/cache.hit.remote`, `dagger.io/cache.retained`, `dagger.io/cache.contract`) or is not a string. Trailing-dot entries are prefixes (every regex metacharacter of an entry is escaped). See [ADR-074](../../../docs/design/ADR-074-telemetry-filtering-and-bounded-read-path.md). |
+| `opentelemetry-collector.config.filtering.dropEmptyEofLogs` | bool | `false` | Drop log records whose body is only whitespace **and** that carry `stdio.eof=true`. Renders `filter/empty_eof_logs` in the `logs` pipeline. Zero-information by construction; left off until a filtered re-run keeps every user-signal invariant. |
+| `opentelemetry-collector.config.processors.memory_limiter.limit_mib` / `spike_limit_mib` | int | `400` / `64` | Explicit (not percentage) collector memory bound, sized under the 512 Mi collector container limit so the collector GCs instead of being OOMKilled. Validated with `otel/opentelemetry-collector-contrib:0.108.0 validate`. |
+| `opentelemetry-collector.config.processors.batch.send_batch_size` / `send_batch_max_size` | int | `512` / `512` | Batch items cap bounding the loki exporter's push at ~32 MiB with the largest record the engine emits (65 586 B stdout chunks, measured on the filtered and baseline OTLP archives). Collector 0.108 cannot bound batches in bytes (no byte key passes schema validation), and batching cannot split a single oversized record, so this cap plus Loki's 64 MiB recv limit form the ingest ladder that ended the large-batch incident (3 581 records / 5.1 MB batch dropped against the 4 MiB default). See ADR-074. |
+
 | `minio.enabled` | bool | `true` | Install MinIO subchart (S3-compatible object store for the local image cache and the CLI cache). |
 | `minio.rootUser` / `minio.rootPassword` | string | `"minioadmin"` | MinIO root credentials (dev defaults; change in production). Rendered into the `engine-s3-auth` Secret. |
 | `minio.users` | array | `[]` | Extra MinIO users to create; empty (default) disables the subchart's built-in `console` user. |
@@ -1203,11 +1261,53 @@ subchart values.
 | `tempo.tempo.querier.frontend_worker.grpc_client_config.max_recv_msg_size` / `max_send_msg_size` | int | `67108864` | Querier → query-frontend gRPC client message limit (64 MiB). The hop runs over gRPC even in single-binary mode; the client limits must match the server limits or the same `response larger than the max` error persists. |
 | `tempo.tempo.resources.limits.memory` | string | `"4Gi"` | Tempo memory limit. Assembling a trace-by-ID response loads the whole trace into memory (one ~18 MB Dagger run spiked the heap past 2.7 GB), so the limit must scale with `max_bytes_per_trace`, not stay at the 2 Gi default. |
 | `loki.enabled` | bool | `true` | Install Grafana Loki subchart (logs). |
+| `loki.loki.server.grpc_server_max_recv_msg_size` | int | `67108864` | Loki gRPC message size limit (64 MiB) guarding the collector's log push path. Loki's 4 MiB default rejects any batch above it with a permanent 500 (`grpc: received message larger than max`) — the large-batch incident dropped 3 581 records this way; 64 MiB aligns with the supervisor's 64 MiB OTLP body cap so any single record and realistic batch passes. Receive limit, not an allocation: Loki only buffers what arrives (~5 MB observed). |
+| `loki.limits_config.ingestion_rate_mb` / `ingestion_burst_size_mb` | int | `16` / `64` | Per-tenant ingestion rate (MiB/s) and burst bucket (MiB). The burst is a hard cap on the tokens one push can bank, so with the 4/6 defaults a push above 6 MiB is 429-rejected forever and dropped after the collector's retry budget — the incident's batch was within 20% of that cliff. 16/64 makes the 64 MiB gRPC limit the single real ceiling. Token counters, no allocation; multi-tenant SaaS deployments should revisit. |
+| `loki.limits_config.per_stream_rate_limit` / `per_stream_rate_limit_burst` | string | `"16MB"` / `"64MB"` | Per-stream ingestion rate and burst bucket (one stream per trace_id x level). The 3MB/15MB defaults reject forever any push adding more than 15 MiB to a single chatty trace — same permanent-loss class one threshold down. Matches the tenant-level settings so the ladder has one ceiling. |
+| `loki.limits_config.max_line_size` | int | `67108864` | Maximum size of a single log line. Loki's 256KB default fails the whole push when one line exceeds it; 64 MiB aligns with the gRPC recv limit and the supervisor's 64 MiB OTLP body cap so the ladder has one ceiling (any record the supervisor can relay is ingestible). A >4 MiB record is preserved but cannot be returned by a single query — the read path keeps its own bounded-response design (ADR-069/074). |
 | `victoria.enabled` | bool | `true` | Install VictoriaMetrics subchart (metrics). |
 | `victoria.server.scrape.enabled` | bool | `true` | Enable VictoriaMetrics' built-in Prometheus scraper. The subchart's default scrape config already includes the `kubernetes-nodes-cadvisor` job (kubelet `/metrics/cadvisor`), which supplies the `container_*` series the pipeline-view engine-metrics card queries; the subchart's ClusterRole grants `nodes/metrics` when scraping is enabled. Do not add a second cAdvisor job — duplicate jobs double every summed series. |
 | `victoria.server.extraArgs.maxLabelsPerTimeseries` | string | `"300"` | VictoriaMetrics `-maxLabelsPerTimeseries` limit. The subchart's `kubernetes-nodes-cadvisor` job copies all node labels onto each series (target ≈120 labels); VictoriaMetrics' default limit of 40 rejects every cAdvisor series with `reason="too_many_labels"`, silently emptying the runner and pipeline metrics views. 300 covers the target with headroom. |
 | `victoria.server.resources.limits.memory` | string | `"4Gi"` | VictoriaMetrics memory limit. Once the cAdvisor job's node-label fan-out is admitted by `maxLabelsPerTimeseries`, the process sits at ~0.9 GiB idle; a 1Gi limit leaves no headroom and PromQL queries are OOMKilled. Raise alongside `maxLabelsPerTimeseries` when the node carries many labels. |
 | `grafana.enabled` | bool | `true` | Install Grafana subchart (dashboards with auto-provisioned datasources). |
+
+## Log ingest size ladder: post-deploy validation (mandatory after enabling)
+
+The large-batch incident lost 3 581 user log records: the collector assembled a 5 127 162-byte
+batch of small log records, and Loki's default 4 MiB gRPC recv limit rejected it with
+`grpc: received message larger than max` until the exporter's retry budget expired
+(`Exporting failed. Dropping data. dropped_items: 3581`). The chart now ships one
+documented ladder — every bound aligned so the 64 MiB gRPC limit is the single real
+ceiling (see ADR-074 and the `loki.*` / `opentelemetry-collector.config.processors.batch`
+rows above): collector batch cap 512 items (→ pushes ≤ ~32 MiB), Loki gRPC recv 64 MiB,
+tenant + per-stream burst buckets 64 MiB, `max_line_size` 64 MiB.
+
+After deploying the ladder (or any change to it), run BOTH canary shapes from
+`tests/canary/loki_ingest_canary_test.go` — they are env-gated and skip in CI:
+
+```sh
+kubectl -n <ns> port-forward svc/<release>-opentelemetry-collector 4318:4318 &
+kubectl -n <ns> port-forward svc/<release>-loki 3100:3100 &
+
+# 1. Batch shape — replays the incident (3 600 records x 1.4 KiB ≈ 5.1 MiB in ONE OTLP request).
+CANARY_OTLP_URL=http://localhost:4318/v1/logs CANARY_LOKI_URL=http://localhost:3100 \
+  go test ./tests/canary/ -run TestLokiIngestSizeCanary -v
+
+# 2. Single-record shape — one 5 MiB record: the case no batch setting can split.
+CANARY_RECORDS=1 CANARY_RECORD_BYTES=5242880 \
+  CANARY_OTLP_URL=http://localhost:4318/v1/logs CANARY_LOKI_URL=http://localhost:3100 \
+  go test ./tests/canary/ -run TestLokiIngestSizeCanary -v
+```
+
+The canary fails if any record is dropped. The single >4 MiB record is verified through
+the distributor counter only: it is INGESTIBLE under the ladder but cannot be returned by
+a single bounded query — Loki's read path keeps its own internal response limits by
+design (ADR-069/074), so a UI window containing it fails loudly instead of unbounding
+read memory.
+
+Also verify by hand once after deploy: no `Dropping data` in the collector logs during a
+chatty run, and no `received message larger than max` / `Per stream rate limit exceeded` /
+`ingestion rate limit exceeded` in either the collector's or Loki's logs.
 
 ## Upgrading
 

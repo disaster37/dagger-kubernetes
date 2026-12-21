@@ -66,8 +66,20 @@ supervisor:
     limits:
       cpu: 1000m
       memory: 1Gi
-## @param supervisor.gomemlimit Optional GOMEMLIMIT for the supervisor container (e.g. "3Gi").
-  gomemlimit: ""
+## @param supervisor.gomemlimit GOMEMLIMIT for the supervisor container, the Go
+## runtime's soft memory limit, in a unit the Go runtime accepts: an integer with
+## the B/KiB/MiB/GiB/TiB suffix (e.g. "900MiB"), plain bytes, or the lowercase
+## keyword "off" (disable — same as leaving the value empty). The suffix is
+## mandatory when scaling: Go rejects IEC-style "900Mi" AND SI-style "3Gi" at
+## startup with `fatal error: malformed GOMEMLIMIT` (a CrashLoopBackOff — it
+## happened at rev 207), and fractions such as "1.5GiB" are rejected too, so the
+## chart fails the render on anything else. The default (900MiB) sits just under
+## the default 1Gi pod limit and turns transient allocation spikes (large-trace
+## views, OTLP ingest bursts) into GC pressure instead of OOMKills — the soak in
+## internal/handler measured a 1.2 GiB heap peak under a 30-request large-trace
+## burst when no limit is set. Raise it (e.g. "3GiB") with the pod limit; set ""
+## to disable.
+  gomemlimit: "900MiB"
 ## @param supervisor.cacheScratch.sizeLimit Size limit of the dedicated remote-cache index emptyDir.
   cacheScratch:
     sizeLimit: "8Gi"
@@ -221,6 +233,20 @@ supervisor:
 ##   StatefulSet pod names, peer discovery from the headless Service DNS, and
 ##   the internal CA is auto-bootstrapped in the <release>-raft-ca Secret.
   config:
+## @param supervisor.config.server.forwardRetry.enabled Retry the follower->leader forward hop across a leader change. `false` restores a single attempt; the local Raft catch-up barrier still uses totalBudget. Default: true.
+## @param supervisor.config.server.forwardRetry.maxAttempts Attempt ceiling per forwarded request. Default: 3.
+## @param supervisor.config.server.forwardRetry.perAttemptTimeout Per-attempt ceiling, armed only when a retry can follow (ADR-073). Must be `> 0`. Default: "2s".
+## @param supervisor.config.server.forwardRetry.totalBudget Retry and local Raft catch-up budget; never bounds the final wait for response headers. Must be `<= 30s`. Default: "5s".
+## @param supervisor.config.server.forwardRetry.retryAfterSeconds Retry-After hint (seconds) sent with 503/504 responses. Default: 1.
+## @param supervisor.config.server.forwardRetry.responseHeaderTimeout Bound on the follower->leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= supervisor.config.fleet.engineWaitReadyTimeout`. Default: "15m".
+    server:
+      forwardRetry:
+        enabled: true
+        maxAttempts: 3
+        perAttemptTimeout: "2s"
+        totalBudget: "5s"
+        retryAfterSeconds: 1
+        responseHeaderTimeout: "15m"
     raft:
 ## @param supervisor.config.raft.clusterDomain Cluster DNS suffix appended to peer addresses (`<pod>.<headless>.<ns>.svc.<clusterDomain>`). Default `"cluster.local"` produces fully-qualified names that bypass CoreDNS negative-cache poisoning (short `.svc` names go through the cache plugin which can serve stale NXDOMAIN for up to 30 s during bootstrap). Set to `""` only when your cluster DNS does not serve the `cluster.local` suffix.
       clusterDomain: "cluster.local"
@@ -346,6 +372,7 @@ supervisor:
 ## @param supervisor.config.fleet.maxSessionsPerReplica Maximum concurrent sessions per engine replica.
 ## @param supervisor.config.fleet.replicaIdleTtl Idle TTL before scaling down an engine replica.
 ## @param supervisor.config.fleet.versionRetention Idle version GC: delete a version's StatefulSet + Service after this long with zero replicas and no pinned sessions (<= 0 disables; positive values < 1m rejected).
+## @param supervisor.config.fleet.engineWaitReadyTimeout Bound on waiting for a newly scaled or pending engine pod to become Ready on the leader. Must be `> 0` and `<= 1h`, and must not exceed server.forwardRetry.responseHeaderTimeout. Default: "10m".
 ## @param supervisor.config.fleet.engineImageRegistry Engine container image registry.
 ## @param supervisor.config.fleet.engineStorageClass StorageClass for engine PVCs (empty = cluster default).
 ## @param supervisor.config.fleet.engineStorageSize PVC size for each engine.
@@ -385,6 +412,7 @@ supervisor:
       maxSessionsPerReplica: 8
       replicaIdleTtl: "5m"
       versionRetention: "24h"
+      engineWaitReadyTimeout: "10m"
       engineImageRegistry: "registry.dagger.io/engine"
       engineStorageClass: ""
       engineStorageSize: "50Gi"
@@ -1252,7 +1280,22 @@ opentelemetry-collector:
     - name: otel-collector-config
       mountPath: /conf
       readOnly: true
+  ## The pipeline config below is the single `config` key: a duplicate key
+  ## would silently shadow (the later one wins in the values merge), so keep
+  ## every receiver/processor/exporter setting in the one block rendered by
+  ## templates/otel-collector-configmap.yaml.
+  ## @param opentelemetry-collector.config.filtering.spanAttributeDenylist Span attribute keys (or prefixes ending in ".") removed from the Tempo copy of a trace. DEFAULT EMPTY (off): the rules ship disabled and are enabled only after a baseline + canary run. Never list a key the read path consumes (dagger.io/dag.call, dagger.io/exec.*, process.environment_variable.*, process.command_args, wcprof.op.kind, wcprof.exec.argv, dagger.io/ui.*, dagger.io/module.*, dagger.io/check.*, dagger.io/telemetry.*, and the retained cache/dag debug indicators) — the chart fails to render if one is listed.
+  ## @param opentelemetry-collector.config.filtering.dropEmptyEofLogs Drop Loki log records whose body is empty and whose stdio.eof marker is set. DEFAULT FALSE (off); enabled only once the class-A invariants are green on a replayed run and the secret-canary module has passed.
+  ## These two knobs live under `config` because the collector subchart's
+  ## values.schema.json rejects unknown top-level keys (fail-closed). The parent
+  ## chart's otel-collector-configmap.yaml reads them and strips them from the
+  ## rendered relay.yaml, so they never reach the collector itself.
+  ## The raw S3 OTLP archive (otlp-archive/ prefix) is written by the supervisor BEFORE the
+  ## collector proxy, so it is never filtered: deep debugging always has the full payload.
   config:
+    filtering:
+      spanAttributeDenylist: []
+      dropEmptyEofLogs: false
     receivers:
       otlp:
         protocols:
@@ -1262,7 +1305,38 @@ opentelemetry-collector:
             # OTLP log batches are not rejected by the collector.
             max_request_body_size: 67108864
     processors:
-      batch: {}
+      # memory_limiter runs FIRST in every pipeline (it must see the data before
+      # any other processor buffers it). The collector container limit is
+      # 512 Mi; explicit values (not a percentage) keep the limiter honest if
+      # the limit is ever tuned: 400 Mi limit + 64 Mi spike reserves ~48 Mi of
+      # headroom for the runtime and the in-flight payload.
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 400
+        spike_limit_mib: 64
+        # Explicitly zero the subchart's percentage defaults: the mib values are
+        # authoritative so a future change of the container limit cannot silently
+        # move the limiter above the pod's memory budget.
+        limit_percentage: 0
+        spike_limit_percentage: 0
+      # The batch processor bounds batches in ITEMS, not bytes: collector 0.108
+      # has no byte-based batch option (verified against the 0.108.0 image —
+      # every send_batch_*_bytes candidate key fails schema validation, and
+      # send_batch_max_size requires an integer item count). 512 items caps the
+      # loki exporter's push at ~32 MiB with the largest record the engine
+      # emits (65 586 B stdout chunks, measured on both the filtered and
+      # baseline OTLP archives), safely under Loki's 64 MiB gRPC recv limit and
+      # 64 MiB ingestion burst bucket (see loki.loki.server and
+      # loki.limits_config); the 8192-item default could assemble a push of
+      # hundreds of MiB on a chatty run, which
+      # Loki would reject wholesale — exactly the failure of the
+      # large-batch incident (3 581
+      # records / 5.1 MB dropped). Batching cannot split a single oversized
+      # record: the raised Loki recv limit is what keeps large stdout/stderr
+      # ingestible.
+      batch:
+        send_batch_size: 512
+        send_batch_max_size: 512
       transform/logs:
         log_statements:
           - context: log
@@ -1294,15 +1368,15 @@ opentelemetry-collector:
       pipelines:
         traces:
           receivers: [otlp]
-          processors: [batch]
+          processors: [memory_limiter, batch]
           exporters: [otlphttp/tempo]
         logs:
           receivers: [otlp]
-          processors: [transform/logs, batch]
+          processors: [memory_limiter, transform/logs, batch]
           exporters: [loki]
         metrics:
           receivers: [otlp]
-          processors: [batch]
+          processors: [memory_limiter, batch]
           exporters: [prometheusremotewrite]
 
 ## @skip minio
@@ -1482,6 +1556,24 @@ loki:
     ## with "at least 2 live replicas required".
     commonConfig:
       replication_factor: 1
+    ## @param loki.loki.server.grpc_server_max_recv_msg_size gRPC message size limit (bytes) for Loki's servers — the bound that guards the collector's log push path.
+    ## Loki defaults this to 4 MiB (4194304), and its HTTP push handler enforces
+    ## the same limit internally (reproduced with grafana/loki:3.6.11: a
+    ## 5 739 845-byte /loki/api/v1/push body answers
+    ## `rpc error: code = ResourceExhausted desc = grpc: received message larger
+    ## than max (5795897 vs. 4194304)`). The large-batch incident: the collector's
+    ## loki exporter assembled a 5 127 162-byte batch of 3 581 log records
+    ## (largest single record 65 586 B — a stdout chunk, NOT one oversized
+    ## record), Loki rejected every retry for ~4.5 min, and the collector dropped
+    ## all 3 581 records ("Exporting failed. Dropping data."). 64 MiB is the
+    ## primary protection for large user stdout/stderr: a single record can
+    ## never exceed the supervisor's 64 MiB OTLP body cap, so every record fits,
+    ## and batches get ~12x headroom over the observed worst case. This is a
+    ## receive limit, not an allocation: Loki only buffers what actually arrives
+    ## (~5 MB observed) and the pod has ~1.6 Gi of headroom under its 2Gi limit
+    ## (RSS ~411 Mi), so no memory increase is required.
+    server:
+      grpc_server_max_recv_msg_size: 67108864
     ## History purge (supervisor.config.history.gc.*) calls POST /loki/api/v1/delete.
     ## Deletion is enabled by default: the Loki compactor runs with retention
     ## enabled and a delete_request_store configured, and deletion_mode is set to
@@ -1489,6 +1581,15 @@ loki:
     ## compactor.delete_request_store to the S3/GCS bucket used for delete requests.
     limits_config:
       deletion_mode: filter-and-delete
+      ## @param loki.limits_config.ingestion_rate_mb / ingestion_burst_size_mb Per-tenant log ingestion rate (MiB/s) and burst bucket (MiB). Loki 3.x defaults are 4/6: the burst bucket is a HARD CAP on the tokens available to a single push, so a push larger than 6 MiB is rejected with HTTP 429 forever (the collector retries for ~5 min, then drops the whole batch — same permanent-loss class as the gRPC 4 MiB error of the large-batch
+      ## incident, one threshold up; proven locally: a 33.6 MB push against default limits 429-retried for 5+ minutes with no token accrual). The incident's 5 127 162-byte batch was already within 20% of that cliff. 16/64 aligns the burst with the 64 MiB gRPC recv limit: no single push allowed by the gRPC limit can be permanently rate-rejected, and sustained chatty runs drain at 16 MiB/s instead of dropping. Rate/burst are token counters, not allocations — the transient ingest memory is bounded by the push size itself (≤ the collector's 512-item batch cap ≈ 32 MiB), well inside the 2Gi Loki limit (RSS ~411 Mi). A multi-tenant SaaS deployment should revisit these.
+      ingestion_rate_mb: 16
+      ingestion_burst_size_mb: 64
+      ## @param loki.limits_config.max_line_size Maximum size of a single log line (bytes). Loki 3.x defaults this to 256KB and rejects the whole push with HTTP 400 when one line exceeds it — a single oversized stdout record would silently drop its entire batch. 64 MiB aligns with the gRPC recv limit and the supervisor's 64 MiB OTLP body cap, so the ladder has ONE ceiling: any record the supervisor can relay is ingestible, and validation only fails loudly on data that could not have arrived through the collector anyway. (The read path keeps its own 4 MiB internal response limit by design — see ADR-074: a >4 MiB record is preserved in Loki but cannot be returned by a single query.)
+      max_line_size: 67108864
+      ## @param loki.limits_config.per_stream_rate_limit / per_stream_rate_limit_burst Per-stream ingestion rate and burst bucket. Loki 3.x defaults are 3MB/15MB: the burst is a HARD CAP on the tokens one stream can bank, so a single push adding more than 15 MiB to one stream (a very chatty trace — the collector keeps one stream per trace_id x level) is rejected with HTTP 429 forever and dropped after the retry budget. With the tenant burst at 64 MiB, a batch may legitimately add ~32 MiB to a single stream (512-item cap x 65 586 B records), so the per-stream bucket must scale with it: 16MB/64MB matches the tenant-level settings, keeping the 64 MiB gRPC limit the single real ceiling instead of a second silent one two thresholds down (proven locally: a 33.6 MB single-stream push 429-retried indefinitely against the 15MB default burst).
+      per_stream_rate_limit: 16MB
+      per_stream_rate_limit_burst: 64MB
       ## @param loki.limits_config.max_global_streams_per_user Maximum number of active Loki streams per user across the cluster. Loki 3.x defaults this to 5000, and a busy deployment (a few streams per pipeline trace, each active for hours until chunk flush + stream retention) can cross it — Loki then answers the OTel collector with HTTP 429 "maximum active stream limit exceeded" and drops every log line. The collector promotes `trace_id` only (one stream per trace x level, no per-span streams), so 100000 is generous headroom while keeping a safety net against runaway cardinality. Set to 0 to disable the limit entirely.
       max_global_streams_per_user: 100000
     compactor:
@@ -1544,8 +1645,8 @@ grafana:
 ## @section PodDisruptionBudget
 
 ## @param podDisruptionBudget.enabled Enable the supervisor PodDisruptionBudget. Defaults to the Raft quorum, so a voluntary eviction can never take the cluster below a majority.
-## @param podDisruptionBudget.minAvailable Explicit minimum available pods. Leave empty to render the computed quorum (replicaCount/2 + 1). An integer below the quorum fails the render (that PDB would permit a voluntary quorum loss); percentages are passed through unvalidated.
-## @param podDisruptionBudget.maxUnavailable Explicit maximum unavailable pods. Leave empty (recommended) to use the computed quorum. A value that would allow quorum loss at the configured supervisor.replicaCount fails the render.
+## @param podDisruptionBudget.minAvailable Explicit minimum available pods as an integer. Leave empty to render the computed quorum (replicaCount/2 + 1). An integer below the quorum fails the render (that PDB would permit a voluntary quorum loss). Percentage values (e.g. "50%") are rejected: they cannot be validated against the Raft quorum.
+## @param podDisruptionBudget.maxUnavailable Explicit maximum unavailable pods as an integer. Leave empty (recommended) to use the computed quorum. A value that would allow quorum loss at the configured supervisor.replicaCount fails the render. Percentage values (e.g. "50%") are rejected: they cannot be validated against the Raft quorum.
 podDisruptionBudget:
   enabled: true
   minAvailable: ""

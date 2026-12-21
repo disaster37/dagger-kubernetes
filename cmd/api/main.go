@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -469,6 +470,10 @@ func run(c *cli.Context) error {
 	}
 
 	traces := repository.NewSpanTreeReconstructor(cfg.Telemetry.TempoURL)
+	// Cache reconstructed templates of *finished* traces only. The reconstructor
+	// confirms a terminal status (success/failed/canceled) from trace_meta before
+	// it serves or stores a template; a nil repository keeps the uncached path.
+	traces.SetTraceMeta(traceMetaRepo)
 	logsClient := repository.NewLogsClient(cfg.Telemetry.LokiURL)
 
 	// --- History / status wiring ---
@@ -606,6 +611,9 @@ func run(c *cli.Context) error {
 	historyPurgeSvc.SetOTLPArchive(otlpArchive)
 	statusSvc := service.NewStatusService(cfg, fleetManager, logger, raftStore)
 	go startRaftDiagnosticsMetrics(ctx, raftStore, metrics, logger)
+	// Process-only liveness watchdog: a local Raft read that cannot complete
+	// means the raft goroutine/mutex is wedged and only a restart recovers.
+	progressWatchdog := startProgressWatchdog(ctx, cfg.Raft.LivezWatchdogInterval, raftStore.ProgressProbe, logger)
 	connectSvc := service.NewConnectService(cfg, versionResolver, tokensSvc, logger).WithOrgService(orgsSvc)
 
 	// Local image cache: admin list/prune of the configured Zot mirrors over
@@ -674,28 +682,32 @@ func run(c *cli.Context) error {
 	}
 
 	server := handler.NewServer(&handler.ServerConfig{
-		ControlAddr:           cfg.Server.ControlAddr,
-		DataAddr:              cfg.Server.DataAddr,
-		DataHost:              cfg.Server.DataHost,
-		CollectorURL:          cfg.Telemetry.CollectorURL,
-		VictoriaURL:           cfg.Telemetry.VictoriaURL,
-		CertPath:              controlTLSCertPath,
-		KeyPath:               controlTLSKeyPath,
-		PipelineURL:           cfg.Server.PublicURL,
-		OTelMaxBodyBytes:      cfg.OTel.IngestMaxBodySize,
-		OTelMaxInflightBytes:  cfg.OTel.MaxInflightBytes,
-		MaxDataConns:          cfg.Server.MaxDataConns,
-		CLIIncludePrereleases: cfg.CLI.IncludePrereleases,
-		InternalControlURL:    cfg.Server.InternalControlURL,
-		InternalDataHost:      cfg.Server.InternalDataHost,
-		FleetIsolation:        cfg.Fleet.Isolation,
-		ClusterDomain:         cfg.Raft.ClusterDomain,
-		GraphQLLogQueries:     cfg.GraphQL.LogQueries,
-		InternalTLSCert:       &internalTLS,
-		ControlTLSProvider:    controlTLSProvider,
-		DataTLSProvider:       dataTLSProvider,
-		InternalTLSProvider:   dynamicCA.InternalTLSProvider(),
-		ForwardTLSProvider:    dynamicCA.ForwardTLSProvider(),
+		ControlAddr:            cfg.Server.ControlAddr,
+		DataAddr:               cfg.Server.DataAddr,
+		DataHost:               cfg.Server.DataHost,
+		CollectorURL:           cfg.Telemetry.CollectorURL,
+		VictoriaURL:            cfg.Telemetry.VictoriaURL,
+		CertPath:               controlTLSCertPath,
+		KeyPath:                controlTLSKeyPath,
+		PipelineURL:            cfg.Server.PublicURL,
+		OTelMaxBodyBytes:       cfg.OTel.IngestMaxBodySize,
+		OTelMaxInflightBytes:   cfg.OTel.MaxInflightBytes,
+		MaxDataConns:           cfg.Server.MaxDataConns,
+		CLIIncludePrereleases:  cfg.CLI.IncludePrereleases,
+		InternalControlURL:     cfg.Server.InternalControlURL,
+		InternalDataHost:       cfg.Server.InternalDataHost,
+		FleetIsolation:         cfg.Fleet.Isolation,
+		ClusterDomain:          cfg.Raft.ClusterDomain,
+		GraphQLLogQueries:      cfg.GraphQL.LogQueries,
+		InternalTLSCert:        &internalTLS,
+		ControlTLSProvider:     controlTLSProvider,
+		DataTLSProvider:        dataTLSProvider,
+		InternalTLSProvider:    dynamicCA.InternalTLSProvider(),
+		ForwardTLSProvider:     dynamicCA.ForwardTLSProvider(),
+		ForwardRetry:           cfg.Server.ForwardRetry,
+		EngineWaitReadyTimeout: cfg.Fleet.EngineWaitReadyTimeout,
+		ProgressOK:             progressWatchdog.OK,
+		LivezWatchdogThreshold: cfg.Raft.LivezWatchdogThreshold,
 	}, &handler.Deps{
 		Logger:               logger,
 		Metrics:              metrics,
@@ -804,6 +816,7 @@ func run(c *cli.Context) error {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 	sig := <-sigCh
+	sigAt := time.Now()
 	logger.WithField("signal", sig.String()).Info("received signal, shutting down")
 
 	// Stop new application lifecycle work before draining membership. Raft and
@@ -812,23 +825,47 @@ func run(c *cli.Context) error {
 
 	// Bounded drain: ordinary restarts only transfer leadership; scale-down
 	// removals are committed leader-side. Never call LeaveCluster here.
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeoutForGrace(cfg.Raft.TerminationGracePeriod))
+	drainBudget := drainTimeoutForGrace(cfg.Raft.TerminationGracePeriod)
+	drainDeadline := sigAt.Add(drainBudget)
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainBudget)
 	votersBefore := raftStore.VoterCount()
 	mode, drainErr := raftStore.DrainForShutdown(drainCtx)
 	drainCancel()
+	// Verified handoff: go-raft v1.1.2's drain transfer is fire-and-forget
+	// (transferLeadershipToTarget logs and returns, so DrainForShutdown reports
+	// ShutdownRestart even when leadership never moved). A leader that exits
+	// without moving leadership stalls the cluster for a full election, which is
+	// exactly the lost-response window seen in the live write test. Retry the
+	// transfer within the remaining drain budget and surface a failure instead
+	// of silently treating the drain as successful.
+	if mode == goraft.ShutdownRestart && raftStore.IsLeader() {
+		if transferErr := retryLeadershipTransfer(drainDeadline, leadershipTransferRetryInterval, raftStore, logger); transferErr != nil {
+			metrics.RaftLeadershipTransferFailures.Inc()
+			logger.WithError(transferErr).
+				WithField("drain_mode", string(mode)).
+				Error("leadership did not transfer before the drain deadline; continuing shutdown")
+		}
+	}
 	if drainErr != nil {
 		metrics.RaftDrainTimeoutsTotal.Inc()
 		logger.WithError(drainErr).WithField("drain_mode", string(mode)).Warn("raft drain for shutdown did not complete cleanly; not retrying a membership operation")
 	} else {
-		logger.WithField("drain_mode", string(mode)).Info("raft drained for shutdown")
-		if mode == goraft.ShutdownRestart {
-			// Task 4: an ordinary restart must never change the voter set.
+		switch mode {
+		case goraft.ShutdownRestart:
+			logger.WithField("drain_mode", string(mode)).Info("raft drained for restart; this ordinal stays desired and membership is unchanged")
+			// An ordinary restart must never change the voter set.
 			if before, after := votersBefore, raftStore.VoterCount(); before >= 0 && before != after {
 				logger.WithFields(logrus.Fields{
 					"voters_before": before,
 					"voters_after":  after,
 				}).Error("ordinary restart drain changed the voter configuration")
 			}
+		case goraft.ShutdownScaleDown:
+			logger.WithField("drain_mode", string(mode)).Info("raft drained for scale-down; this ordinal is no longer desired and its removal is committed")
+		case goraft.ShutdownObservedRemoval:
+			logger.WithField("drain_mode", string(mode)).Info("raft drain observed a committed removal of this ordinal")
+		default:
+			logger.WithField("drain_mode", string(mode)).Info("raft drained for shutdown")
 		}
 	}
 
@@ -836,7 +873,11 @@ func run(c *cli.Context) error {
 	// late callbacks do not issue applies against a closed store.
 	pipelineLifecycle.Stop()
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The HTTP shutdown budget is what is actually left of the app-level grace
+	// after the drain, capped at 30s: kubelet SIGKILLs at pod grace = app grace
+	// + preStop delay (rendered in the chart's statefulset.yaml), so a fixed 30s
+	// shutdown after a long drain overshoots the grace and gets killed anyway.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownBudgetForGrace(cfg.Raft.TerminationGracePeriod, time.Since(sigAt)))
 	defer shutdownCancel()
 
 	if err := server.Shutdown(shutdownCtx); err != nil {
@@ -847,15 +888,72 @@ func run(c *cli.Context) error {
 	return nil
 }
 
-// drainTimeoutForGrace bounds the membership drain below the pod's termination
-// grace so kubelet never SIGKILLs the process mid-drain: at least 5 seconds
-// stay reserved for HTTP/server cleanup. The configured grace (never a
-// hardcoded constant) is the actual bound used by the signal handler.
+// progressWatchdog records the last successful process-progress probe so
+// /livez can report a wedged Raft goroutine. It is intentionally independent of
+// membership state: a draining, removed, or not-yet-joined pod is still making
+// progress and must never be restarted mid-transition.
+type progressWatchdog struct {
+	lastOK atomic.Int64 // unix nanoseconds; 0 = no successful probe yet
+}
+
+// OK returns the time of the last successful probe (zero when none).
+func (w *progressWatchdog) OK() time.Time {
+	ns := w.lastOK.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+// record marks a successful probe at now.
+func (w *progressWatchdog) record(now time.Time) { w.lastOK.Store(now.UnixNano()) }
+
+// probeInterval is the per-probe context ceiling: a bounded local read that a
+// wedged Raft mutex can never satisfy.
+const progressProbeTimeout = 5 * time.Second
+
+// startProgressWatchdog seeds the watchdog (the process is demonstrably alive
+// at start) and then probes on interval until ctx is cancelled.
+func startProgressWatchdog(ctx context.Context, interval time.Duration, probe func(context.Context) error, logger *logrus.Logger) *progressWatchdog {
+	watchdog := &progressWatchdog{}
+	watchdog.record(time.Now())
+	if interval <= 0 || probe == nil {
+		return watchdog
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				probeCtx, cancel := context.WithTimeout(ctx, progressProbeTimeout)
+				err := probe(probeCtx)
+				cancel()
+				if err != nil {
+					logger.WithError(err).Warn("raft progress probe did not complete; /livez reports wedged past the threshold")
+					continue
+				}
+				watchdog.record(time.Now())
+			}
+		}
+	}()
+	return watchdog
+}
+
+// drainTimeoutForGrace bounds the membership drain below the app-level grace
+// so kubelet never SIGKILLs the process mid-drain: at least 10 seconds stay
+// reserved for HTTP/server cleanup, so drainBudget = grace - 10s measured from
+// SIGTERM. The pod-level grace is app grace + preStopDelay (the chart renders
+// this), and the preStop delay elapses before SIGTERM is delivered, so it is
+// already excluded from the budget: only the app-level grace bounds this
+// process. 60s grace -> 50s drain, 15s -> 5s drain, 120s -> 110s drain.
 func drainTimeoutForGrace(grace time.Duration) time.Duration {
 	if grace <= 0 {
 		grace = 60 * time.Second
 	}
-	timeout := grace - 5*time.Second
+	timeout := grace - 10*time.Second
 	if timeout <= 0 {
 		timeout = grace / 2
 	}
@@ -863,6 +961,73 @@ func drainTimeoutForGrace(grace time.Duration) time.Duration {
 		timeout = 5 * time.Second
 	}
 	return timeout
+}
+
+// shutdownBudgetForGrace caps the HTTP shutdown timeout by the time actually
+// left of the app-level grace after the drain: cap 30s, floor 5s when the
+// budget is exhausted (kubelet SIGKILLs at pod grace = app grace + preStop
+// delay, rendered in deploy/helm/dagger-kubernetes/templates/statefulset.yaml).
+func shutdownBudgetForGrace(grace, elapsed time.Duration) time.Duration {
+	if grace <= 0 {
+		grace = 60 * time.Second
+	}
+	budget := grace - elapsed
+	if budget > 30*time.Second {
+		return 30 * time.Second
+	}
+	if budget <= 0 {
+		return 5 * time.Second
+	}
+	return budget
+}
+
+// leadershipTransferRetryInterval is the pause between leadership-transfer
+// attempts, mirroring go-raft's drainTransferRetryInterval (node_shutdown.go).
+const leadershipTransferRetryInterval = time.Second
+
+// leadershipTransferTimeout is the per-attempt ceiling, mirroring go-raft's
+// drainDefaultTransferTimeout (node_shutdown.go).
+const leadershipTransferTimeout = 10 * time.Second
+
+// leadershipTransferrer is the slice of *repository.RaftStore the verified
+// shutdown handoff needs. TransferLeadership delegates to go-raft's
+// TransferLeadership, which is not draining-gated, so it still works after
+// DrainForShutdown set draining=true.
+type leadershipTransferrer interface {
+	IsLeader() bool
+	TransferLeadership(ctx context.Context, timeout time.Duration) error
+}
+
+// retryLeadershipTransfer keeps retrying within the remaining drain budget so
+// the process exits only after leadership actually moved (or the budget is
+// spent, in which case the failure is surfaced, never silent).
+func retryLeadershipTransfer(deadline time.Time, retryInterval time.Duration, store leadershipTransferrer, logger *logrus.Logger) error {
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("%w: still leader at drain deadline", domain.ErrRaftTimeout)
+		}
+		attempt := remaining
+		if attempt > leadershipTransferTimeout {
+			attempt = leadershipTransferTimeout
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), attempt)
+		err := store.TransferLeadership(ctx, attempt)
+		cancel()
+		if !store.IsLeader() {
+			logger.Info("leadership transferred before shutdown")
+			return nil
+		}
+		if err != nil && !errors.Is(err, domain.ErrNotLeader) {
+			logger.WithError(err).Warn("leadership transfer attempt failed; retrying within the drain budget")
+		}
+		// Pause between attempts without overrunning the budget: recompute the
+		// remainder (the attempt above consumed part of it) so the loop can
+		// never sleep past the deadline by more than the retry interval.
+		if pause := min(retryInterval, time.Until(deadline)); pause > 0 {
+			time.Sleep(pause)
+		}
+	}
 }
 
 // initRaftStore validates the raft config, builds the peer resolver + TLS
@@ -953,6 +1118,7 @@ func initRaftStore(ctx context.Context, cfg *domain.Config, clientset kubernetes
 		AutopilotEnabled:         cfg.Raft.Autopilot.Enabled,
 		CleanupDeadServers:       cfg.Raft.Autopilot.CleanupDeadServers,
 		MinQuorum:                cfg.Raft.Autopilot.MinQuorum,
+		DesiredPeerReapAfter:     cfg.Raft.Autopilot.DesiredPeerReapAfter,
 		Clientset:                clientset,
 		MetaHook:                 metaHook,
 		// Bridge the go-raft rotation-gate-blocker signal into the downstream
@@ -1384,6 +1550,17 @@ func validateRaftConfig(cfg *domain.Config, clientset kubernetes.Interface) erro
 			return fmt.Errorf("raft TLS auto-mode for multi-node requires K8s or manual CA files")
 		}
 	}
+	if !cfg.Raft.TLS.Enabled && (cfg.Raft.StatefulSetName != "" || cfg.Raft.Replicas > 1 || len(cfg.Raft.Peers) > 1) {
+		return fmt.Errorf("raft.tls.enabled must be true for multi-node Raft deployments: plaintext Raft transport is not supported")
+	}
+	// Quorum guard: an even voter count has no failure tolerance beyond n/2-1 and
+	// a 2-voter cluster cannot survive any single failure. The chart refuses to
+	// render it by default; the loader mirrors the check so a hand-written
+	// ConfigMap cannot start a cluster that will lose quorum on one pod restart.
+	if cfg.Raft.StatefulSetName != "" && cfg.Raft.Replicas > 1 && !cfg.Raft.AllowUnsafeReplicas &&
+		(cfg.Raft.Replicas < 3 || cfg.Raft.Replicas%2 == 0) {
+		return fmt.Errorf("raft.replicas must be an odd number >= 3 for a quorum-safe cluster (got %d); set raft.allow_unsafe_replicas=true only as an explicit non-production exception", cfg.Raft.Replicas)
+	}
 	if cfg.Raft.Replicas > 1 && cfg.Raft.StatefulSetName == "" && len(cfg.Raft.Peers) == 0 {
 		return fmt.Errorf("raft multi-node requires statefulset_name or explicit peers")
 	}
@@ -1448,6 +1625,16 @@ func startRaftDiagnosticsMetrics(ctx context.Context, store *repository.RaftStor
 			metrics.RaftReadiness.Set(1)
 		} else {
 			metrics.RaftReadiness.Set(0)
+		}
+		// Committed-membership evidence and the effective reap threshold are
+		// authoritative upstream; project them rather than recomputing them.
+		if diag.CommittedAvailable {
+			metrics.RaftCommittedConfigurationAvailable.Set(1)
+		} else {
+			metrics.RaftCommittedConfigurationAvailable.Set(0)
+		}
+		if diag.ReapAfterSeconds > 0 {
+			metrics.RaftDesiredReaperThresholdSeconds.Set(diag.ReapAfterSeconds)
 		}
 
 		voters := 0
@@ -1848,6 +2035,7 @@ func createProvider(cfg *domain.Config, clientset kubernetes.Interface, logger *
 		MirrorHTTP:          cfg.Fleet.EngineRegistryMirrorsHTTP,
 		ImageCacheMirrors:   cfg.ImageCache.Mirrors,
 		PublicURL:           cfg.Server.PublicURL,
+		WaitReadyTimeout:    cfg.Fleet.EngineWaitReadyTimeout,
 	}
 
 	return repository.NewK8sProvider(clientset, k8sCfg), nil

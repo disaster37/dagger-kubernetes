@@ -7,7 +7,7 @@ require (
 	github.com/cloudwego/hertz v0.10.5
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/disaster37/go-auth v1.0.0
-	github.com/disaster37/go-raft v1.0.1
+	github.com/disaster37/go-raft v1.1.2
 	github.com/disaster37/go-secguard v1.0.0
 	github.com/expr-lang/expr v1.17.6
 	github.com/go-jose/go-jose/v4 v4.1.4

@@ -79,7 +79,7 @@ func (s *Server) startInternalControlListener() {
 		server.WithStreamBody(true),
 		server.WithTLS(tlsCfg),
 	)
-	s.registerRoutes(internal)
+	s.registerRoutes(internal, true)
 	s.internalHertz = internal
 
 	go func() {

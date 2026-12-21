@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -182,7 +183,7 @@ func (p *StubProvider) GetReadyReplicaIP(version, podName string) (string, error
 	return r.PodIP, nil
 }
 
-func (p *StubProvider) WaitForReady(version, podName string) error {
+func (p *StubProvider) WaitForReady(ctx context.Context, version, podName string) error {
 	return nil
 }
 

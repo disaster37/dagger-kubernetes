@@ -443,6 +443,28 @@ mark {
   color: #58a6ff;
 }
 
+.exec-entrypoint {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-family: monospace;
+  font-size: 13px;
+  color: #f0f6fc;
+  cursor: pointer;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.exec-entrypoint:hover {
+  color: #58a6ff;
+}
+
+.exec-entrypoint-label {
+  flex: 0 0 auto;
+  color: #8b949e;
+  font-size: 12px;
+}
+
 .exec-badges {
   display: flex;
   flex-wrap: wrap;
@@ -475,6 +497,49 @@ mark {
 .exec-env-value {
   color: #f0f6fc;
   overflow-wrap: anywhere;
+}
+
+.exec-mounts {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #c9d1d9;
+}
+
+.exec-mounts summary {
+  cursor: pointer;
+  color: #8b949e;
+}
+
+.exec-mount-row {
+  display: flex;
+  gap: 8px;
+  padding: 2px 0 2px 12px;
+  font-family: monospace;
+}
+
+.exec-mount-name {
+  color: #8b949e;
+}
+
+.exec-mount-path {
+  color: #f0f6fc;
+  overflow-wrap: anywhere;
+}
+
+.exec-mount-sharing {
+  color: #8b949e;
+}
+
+/* Cache mounts carried by folded (internal/collapsed) sub-spans: exposed in the
+   parent row's detail so the data is reachable without rendering those spans. */
+.hidden-mounts code {
+  color: #f0f6fc;
+  overflow-wrap: anywhere;
+}
+
+.hidden-mounts-more {
+  padding: 2px 0 2px 12px;
+  color: #8b949e;
 }
 
 .step-highlight .step-row {

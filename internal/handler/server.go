@@ -62,6 +62,37 @@ const (
 
 	defaultMaxDataConnections = 2048 // concurrent data-plane connections (M4).
 
+	// defaultMaxTraceViews bounds the number of trace-view requests (the
+	// detail and search endpoints) that may hold a reconstructed span tree at
+	// the same time, across the WHOLE request path: repository GetTrace
+	// (fetch+decode or template clone) + DeriveExec/DeriveTests + trace_meta
+	// enrichment + the JSON serialization of the tree. The repository's own
+	// weighted limiter only bounds the fetch+decode phase — it is released
+	// before the handler's derivation and serialization work runs, so without
+	// this semaphore the per-request retention (a ~66 MiB tree clone plus a
+	// response buffer of a similar size) is bounded by nothing but HTTP
+	// concurrency, which is exactly how a burst of large-trace views OOMs a
+	// 1 Gi supervisor pod.
+	//
+	// Worst-case accounting per in-flight view (measured on a 56 MiB witness
+	// fixture, ADR-074 §5): tree clone ~57 MiB + JSON response buffer ~60 MiB
+	// + derived exec/tests a few MiB ≈ ~130 MiB live, plus transient JSON
+	// marshal garbage of a few times the response size. With N=2 the soak
+	// (TestTraceDetailSearchSoakBoundedMemory, 10 concurrent detail + 10
+	// concurrent search on the same 56 MiB trace) peaks under the 900 MiB
+	// GOMEMLIMIT the chart sets by default; N=3 measurably overshot the soft
+	// limit under the same burst. A user's pipeline view polls detail+search
+	// together, which fits exactly in N=2 permits.
+	// Requests that cannot acquire a permit queue briefly (they hold nothing
+	// while queued) and fail honestly with 503 once the queue cap is reached,
+	// instead of piling trees onto the heap.
+	defaultMaxTraceViews = 2
+
+	// provisionContextSlack extends the leader-side provisioning context beyond
+	// engine_wait_ready_timeout so cleanup/registration after the wait can
+	// still finish (ADR-073 D4).
+	provisionContextSlack = 2 * time.Minute
+
 	// orgHeaderName is the request header a client uses to select the
 	// organization when the path is not org-scoped.
 	orgHeaderName = "X-Dagger-Org"
@@ -264,6 +295,21 @@ type ServerConfig struct {
 	DataTLSProvider     *rafttransport.DynamicTLSProvider
 	InternalTLSProvider *rafttransport.DynamicTLSProvider
 	ForwardTLSProvider  *rafttransport.DynamicTLSProvider
+
+	// ForwardRetry bounds the follower->leader forward retry policy. A
+	// zero-value config disables retries (single attempt), which is what tests
+	// and single-node dev deployments get.
+	ForwardRetry domain.ForwardRetryConfig
+	// EngineWaitReadyTimeout bounds waiting for a new engine pod to become
+	// Ready on the leader (fleet.engine_wait_ready_timeout). Zero applies the
+	// default (10m).
+	EngineWaitReadyTimeout time.Duration
+	// ProgressOK reports the last successful process-progress probe (the
+	// /livez watchdog). nil disables the watchdog.
+	ProgressOK func() time.Time
+	// LivezWatchdogThreshold is how stale ProgressOK may be before /livez
+	// answers 503. 0 disables the staleness check.
+	LivezWatchdogThreshold time.Duration
 }
 
 // Server is the control-plane HTTP server + mTLS data-plane listener.
@@ -288,12 +334,15 @@ type Server struct {
 	relayListener       net.Listener
 	relayInPort         int
 	dataConnSem         chan struct{}
+	traceViewSem        chan struct{}
 	otelSem             *semaphore.Weighted
 	leaderInfo          leaderInfo
 	forwardTLSProvider  *rafttransport.DynamicTLSProvider
 	forwarder           *httpext.Forwarder
 	forwarderPort       int
 	forwarderMu         sync.Mutex
+	// forwardFn overrides the forward primitive in tests. nil uses forwarder.
+	forwardFn forwardFunc
 
 	// Auth + RBAC collaborators.
 	auth                *service.AuthService
@@ -367,6 +416,7 @@ func NewServer(cfg *ServerConfig, deps *Deps) *Server {
 		traces:             deps.Traces,
 		logs:               deps.Logs,
 		dataConnSem:        make(chan struct{}, maxConns),
+		traceViewSem:       make(chan struct{}, defaultMaxTraceViews),
 		otelSem:            semaphore.NewWeighted(inflight),
 		leaderInfo:         deps.LeaderInfo,
 		forwardTLSProvider: deps.ForwardTLSProvider,
@@ -710,7 +760,7 @@ func (s *Server) configure() (*server.Hertz, error) {
 	}
 	h := server.Default(opts...)
 
-	s.registerRoutes(h)
+	s.registerRoutes(h, false)
 
 	return h, nil
 }
@@ -795,12 +845,21 @@ func (s *Server) controlTLSConfig() (*tls.Config, error) {
 // is shared by the public control listener and the internal-only control
 // listener (ADR-041), so both serve the identical stack (request log,
 // security headers, CORS, leaderForward, per-handler auth) with no drift.
-func (s *Server) registerRoutes(h *server.Hertz) {
+func (s *Server) registerRoutes(h *server.Hertz, internal bool) {
 	h.Use(s.requestLog())
 	h.Use(s.securityHeaders())
 	h.Use(s.corsMiddleware())
 	h.Use(s.secguardMiddleware())
-	h.Use(s.leaderForward())
+	if !internal {
+		// Public boundary: a client must never be able to impersonate the
+		// follower->leader hop (loop-prevention marker, original Host, client
+		// IP attribution). Only the internal mTLS listener may set them.
+		h.Use(func(ctx context.Context, c *app.RequestContext) {
+			stripForwardMarkers(c)
+			c.Next(ctx)
+		})
+	}
+	h.Use(s.leaderForward(internal))
 
 	// Data-plane + telemetry endpoints.
 	h.POST("/v1/engines", s.handleEngines)
@@ -969,6 +1028,7 @@ func (s *Server) registerRoutes(h *server.Hertz) {
 	h.GET("/api/v1/metrics", s.handleMetricsProxy)
 	h.Any("/api/v1/metrics/*s", s.handleMetricsProxy)
 
+	h.GET("/livez", s.handleLivez)
 	h.GET("/healthz", s.handleHealthz)
 	h.GET("/readyz", s.handleReadyz)
 	h.GET("/startup", s.handleStartup)
@@ -1120,13 +1180,20 @@ func (s *Server) handleEngines(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 
+	// Provisioning + lease registration are detached from the request context
+	// (bounded by the wait budget plus slack): once ScaleUp is accepted, a
+	// follower-hop timeout or client disconnect must not abort the wait or
+	// push the lease registration into the local-only fallback (ADR-073 D4).
+	provisionCtx, cancelProvision := context.WithTimeout(context.WithoutCancel(ctx), s.provisionContextBudget())
+	defer cancelProvision()
+
 	// Org admission is serialized per org so concurrent provision requests
 	// cannot overshoot the session/engine hard caps. The lock covers
 	// CheckEngineAccess -> AcquireForOrg -> SessionRegistry.Register (the
 	// concurrent-session counter is incremented only at registration).
 	unlock := s.quota.LockOrg(org.ID)
 	defer unlock()
-	if warning, qErr := s.quota.CheckEngineAccess(ctx, org.ID, id); qErr != nil {
+	if warning, qErr := s.quota.CheckEngineAccess(provisionCtx, org.ID, id); qErr != nil {
 		s.metrics.EngineAcquireTotal.WithLabelValues(org.ID, verStr, "rejected").Inc()
 		s.writeServiceError(c, qErr)
 		return
@@ -1134,10 +1201,10 @@ func (s *Server) handleEngines(ctx context.Context, c *app.RequestContext) {
 		setQuotaWarning(c, warning)
 	}
 	start := time.Now()
-	result, err := s.fleetManager.AcquireForOrg(ctx, org.ID, verStr)
+	result, err := s.fleetManager.AcquireForOrg(provisionCtx, org.ID, verStr)
 	if err != nil {
-		s.metrics.EngineAcquireTotal.WithLabelValues(org.ID, verStr, "error").Inc()
-		writeError(c, consts.StatusTooManyRequests, "no engine capacity")
+		s.metrics.EngineAcquireTotal.WithLabelValues(org.ID, verStr, engineAcquireErrorOutcome(err)).Inc()
+		s.writeEngineProvisionError(c, err)
 		return
 	}
 	s.metrics.EngineAcquireDuration.WithLabelValues(org.ID, verStr).Observe(time.Since(start).Seconds())
@@ -1161,7 +1228,7 @@ func (s *Server) handleEngines(ctx context.Context, c *app.RequestContext) {
 	if len(id.GroupIDs) == 1 {
 		groupID = id.GroupIDs[0]
 	}
-	if err := s.sessionRegistry.Register(ctx, org.ID, certFP, verStr, result.PodName, instanceID, req.TraceID, id.UserID, groupID); err != nil {
+	if err := s.sessionRegistry.Register(provisionCtx, org.ID, certFP, verStr, result.PodName, instanceID, req.TraceID, id.UserID, groupID); err != nil {
 		// Leader failover window (or a follower that still received this
 		// request before leader-routed Services converge): keep the lease in
 		// the local store so the tunnel is not lost outright.
@@ -1177,7 +1244,7 @@ func (s *Server) handleEngines(ctx context.Context, c *app.RequestContext) {
 	// Attribution: record trace_id -> user_id (best-effort; "" for synthetic
 	// identities that have no users-table row). The engine version is persisted
 	// here too because the Dagger CLI never emits dagger.io/engine.version.
-	s.attribution.Provision(ctx, org.ID, req.TraceID, attributionUserID(id), verStr)
+	s.attribution.Provision(provisionCtx, org.ID, req.TraceID, attributionUserID(id), verStr)
 
 	engineURL := s.cfg.DataHost
 	if s.cfg.InternalDataHost != "" && s.isInClusterRequest(c) {
@@ -1199,6 +1266,67 @@ func (s *Server) handleEngines(ctx context.Context, c *app.RequestContext) {
 	}
 
 	c.JSON(consts.StatusCreated, resp)
+}
+
+// provisionContextBudget bounds leader-side provisioning + registration: the
+// configured engine wait budget plus a cleanup slack, with the default wait
+// budget applied to zero-value configs.
+func (s *Server) provisionContextBudget() time.Duration {
+	wait := s.cfg.EngineWaitReadyTimeout
+	if wait <= 0 {
+		wait = 10 * time.Minute
+	}
+	return wait + provisionContextSlack
+}
+
+// engineAcquireErrorOutcome classifies an AcquireForOrg failure for the
+// EngineAcquireTotal status label.
+func engineAcquireErrorOutcome(err error) string {
+	switch {
+	case errors.Is(err, domain.ErrOrgQuotaExceeded), errors.Is(err, domain.ErrEngineCapacity):
+		return "capacity"
+	case errors.Is(err, domain.ErrEngineProvisionTimeout):
+		return "timeout"
+	case errors.Is(err, domain.ErrEngineImagePull):
+		return "image_pull"
+	default:
+		return "error"
+	}
+}
+
+// writeEngineProvisionError maps an AcquireForOrg failure to an honest HTTP
+// response (ADR-073 D7): 429 only for real capacity limits, 504 for a
+// provisioning timeout (retryable), and 500 with the pull reason when the
+// engine image cannot be pulled.
+func (s *Server) writeEngineProvisionError(c *app.RequestContext, err error) {
+	switch {
+	case errors.Is(err, domain.ErrOrgQuotaExceeded), errors.Is(err, domain.ErrEngineCapacity):
+		writeError(c, consts.StatusTooManyRequests, "no engine capacity")
+	case errors.Is(err, domain.ErrEngineProvisionTimeout):
+		seconds := s.forwardRetryPolicy().RetryAfterSeconds
+		if seconds <= 0 {
+			seconds = 1
+		}
+		c.Response.Header.Set("Retry-After", strconv.Itoa(seconds))
+		writeError(c, consts.StatusGatewayTimeout, "engine provisioning timed out; retry to attach to the starting engine")
+	case errors.Is(err, domain.ErrEngineImagePull):
+		var pullErr *domain.EngineImagePullError
+		if errors.As(err, &pullErr) {
+			// The raw Kubernetes waiting message can embed the internal
+			// registry address and registry auth errors: log it server-side
+			// and return only the safe reason token (CWE-209).
+			s.logger.WithFields(logrus.Fields{
+				"reason": pullErr.Reason,
+				"detail": pullErr.Detail,
+			}).Warn("engine image pull failed")
+			writeError(c, consts.StatusInternalServerError, fmt.Sprintf("engine image pull failed: %s", pullErr.Reason))
+		} else {
+			s.logger.WithError(err).Warn("engine image pull failed")
+			writeError(c, consts.StatusInternalServerError, "engine image pull failed")
+		}
+	default:
+		writeError(c, consts.StatusInternalServerError, "engine provisioning failed")
+	}
 }
 
 // isInClusterRequest reports whether the request was addressed to the internal

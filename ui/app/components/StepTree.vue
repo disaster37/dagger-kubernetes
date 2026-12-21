@@ -36,6 +36,10 @@
         <div v-if="focusCommand" class="exec-command" title="Click to copy" @click="copyCommand">
           <code>{{ focusCommand }}</code>
         </div>
+        <div v-if="focusEntrypoint" class="exec-entrypoint" title="Click to copy" @click="copyEntrypoint">
+          <span class="exec-entrypoint-label">entrypoint</span>
+          <code>{{ focusEntrypoint }}</code>
+        </div>
         <div class="exec-badges">
           <UBadge v-if="focusExec.cwd" color="neutral" variant="soft">cwd: {{ focusExec.cwd }}</UBadge>
           <UBadge v-if="focusExec.user" color="neutral" variant="soft">user: {{ focusExec.user }}</UBadge>
@@ -62,7 +66,25 @@
             <span class="exec-env-value">{{ e.is_secret ? '<secret>' : (e.value ?? '') }}</span>
           </div>
         </details>
+        <details v-if="focusExec.mounts && focusExec.mounts.length" class="exec-mounts">
+          <summary>Cache mounts ({{ focusExec.mounts.length }})</summary>
+          <div v-for="m in focusExec.mounts" :key="m.path + (m.name ?? '')" class="exec-mount-row">
+            <span class="exec-mount-name">{{ cacheMountName(m) }}</span>
+            <span class="exec-mount-path">{{ m.path }}</span>
+            <span v-if="m.sharing" class="exec-mount-sharing">{{ m.sharing }}</span>
+          </div>
+        </details>
       </div>
+
+      <details v-if="focusHiddenMounts.total > 0" class="exec-mounts hidden-mounts">
+        <summary :title="hiddenMountsTitle(focusHiddenMounts)">Hidden cache mounts ({{ focusHiddenMounts.total }})</summary>
+        <div v-for="label in focusHiddenMounts.labels" :key="label" class="exec-mount-row">
+          <code>{{ label }}</code>
+        </div>
+        <div v-if="focusHiddenMounts.total > focusHiddenMounts.labels.length" class="hidden-mounts-more">
+          +{{ focusHiddenMounts.total - focusHiddenMounts.labels.length }} more
+        </div>
+      </details>
 
       <LogPanel
         v-if="panelOpen"
@@ -136,7 +158,7 @@
           <UBadge v-if="row.hiddenCount > 0" color="neutral" variant="soft">{{ row.hiddenCount }} hidden</UBadge>
         </div>
         <div v-if="expanded.has(row.node.span_id)" class="step-detail">
-          <div v-if="row.children.length === 0" class="empty">No sub-spans</div>
+          <div v-if="row.children.length === 0 && row.hiddenMounts.total === 0" class="empty">No sub-spans</div>
           <div
             v-for="child in row.children"
             :key="child.node.span_id"
@@ -157,6 +179,15 @@
             >{{ exitLabel(child.node) }}</UBadge>
             <span class="subspan-duration">{{ formatDuration(liveSpanDuration(child.node, now, trace.status)) }}</span>
           </div>
+          <details v-if="row.hiddenMounts.total > 0" class="exec-mounts hidden-mounts">
+            <summary :title="hiddenMountsTitle(row.hiddenMounts)">Hidden cache mounts ({{ row.hiddenMounts.total }})</summary>
+            <div v-for="label in row.hiddenMounts.labels" :key="label" class="exec-mount-row">
+              <code>{{ label }}</code>
+            </div>
+            <div v-if="row.hiddenMounts.total > row.hiddenMounts.labels.length" class="hidden-mounts-more">
+              +{{ row.hiddenMounts.total - row.hiddenMounts.labels.length }} more
+            </div>
+          </details>
         </div>
       </div>
     </template>
@@ -165,10 +196,13 @@
 
 <script setup lang="ts">
 import { fetchTraceSearch } from '~/api/client'
+import type { HiddenCacheMounts } from '~/utils/spanTree'
 import type { LogSearchMode, LogSearchPage, LogSearchScan, SpanNode, TraceDetail, TraceLogEntry } from '~/api/types'
 import { useVerboseLogsPreference } from '~/composables/useVerboseLogsPreference'
 import {
   buildLogSearchParams,
+  cacheMountName,
+  collectHiddenCacheMounts,
   computeRowOwners,
   displayStatus,
   entryKey,
@@ -178,6 +212,7 @@ import {
   flattenVisibleChildren,
   formatArgv,
   formatDuration,
+  formatEntrypoint,
   formatEnvInline,
   formatMatchCount,
   hasMeaningfulExec,
@@ -204,6 +239,9 @@ const emptyMessage = computed(() => {
 })
 
 const PAGE_SIZE = 500
+
+// EMPTY_HIDDEN_MOUNTS is the shared empty result (no allocation per render).
+const EMPTY_HIDDEN_MOUNTS: HiddenCacheMounts = { labels: [], total: 0, truncated: false }
 
 const root = computed<SpanNode | null>(() => props.trace.root_span)
 const focusPath = ref<SpanNode[]>([])
@@ -258,6 +296,12 @@ const focusExec = computed(() => focus.value?.exec ?? null)
 // focusCommand is the formatted command line; empty for exec-like spans that
 // carry no argv (e.g. a publish operation), which hides the copy affordance.
 const focusCommand = computed(() => (focusExec.value ? formatArgv(focusExec.value) : ''))
+// focusEntrypoint is the entrypoint argv a withEntrypoint span declares (empty
+// when the span declares none), rendered next to the command line.
+const focusEntrypoint = computed(() => {
+  const entrypoint = focusExec.value?.entrypoint
+  return entrypoint && entrypoint.length > 0 ? formatEntrypoint(entrypoint) : ''
+})
 
 // The root row of a terminal trace renders the authoritative trace duration
 // (matches the header and the pipeline list), not a subtree maximum.
@@ -313,11 +357,28 @@ function inlineDetailTitle(node: SpanNode): string {
   return parts.join('  ')
 }
 
+// hiddenMountsTitle explains the block and marks a capped walk as a lower bound.
+function hiddenMountsTitle(m: HiddenCacheMounts): string {
+  const base = 'Cache mounts of folded sub-spans (internal or collapsed), shown without revealing those spans'
+  return m.truncated ? `${base} — the scan stopped at the traversal cap, so the count is a lower bound` : base
+}
+
 // copyCommand copies the focused step's command line to the clipboard.
 async function copyCommand() {
-  if (!focusCommand.value) return
+  await copyText(focusCommand.value)
+}
+
+// copyEntrypoint copies the focused step's declared entrypoint.
+async function copyEntrypoint() {
+  await copyText(focusEntrypoint.value)
+}
+
+// copyText writes text to the clipboard, ignoring an unavailable clipboard
+// (insecure context or a denied permission).
+async function copyText(text: string) {
+  if (!text) return
   try {
-    await navigator.clipboard.writeText(focusCommand.value)
+    await navigator.clipboard.writeText(text)
   } catch {
     // Clipboard unavailable (insecure context / denied); ignore.
   }
@@ -331,6 +392,7 @@ interface Row {
   node: SpanNode
   children: { node: SpanNode; depth: number }[]
   hiddenCount: number
+  hiddenMounts: HiddenCacheMounts
   hasChildren: boolean
 }
 
@@ -339,14 +401,25 @@ const rows = computed<Row[]>(() => {
   if (!f) return []
   return visibleChildren(f.children).map((node) => {
     const flat = flattenVisibleChildren(node)
+    const hiddenMounts = collectHiddenCacheMounts(node)
     return {
       node,
       children: flat.spans,
       hiddenCount: flat.hidden,
-      hasChildren: flat.spans.length > 0,
+      hiddenMounts,
+      // A row with no visible child but hidden mounts stays expandable: the
+      // detail is the only way to reach those mounts (the spans never render).
+      hasChildren: flat.spans.length > 0 || hiddenMounts.total > 0,
     }
   })
 })
+
+// focusHiddenMounts exposes the cache mounts of the focused step's folded
+// descendants (internal/passthrough/encapsulated/collapsed), so a mount-only
+// span stays invisible while its mount remains reachable from its parent.
+const focusHiddenMounts = computed<HiddenCacheMounts>(() =>
+  focus.value ? collectHiddenCacheMounts(focus.value) : EMPTY_HIDDEN_MOUNTS
+)
 
 // rowOwners maps every span in the focus subtree to the visible row that owns
 // its logs (see computeRowOwners).

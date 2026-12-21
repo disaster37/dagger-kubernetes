@@ -143,7 +143,30 @@ func (m *Manager) AcquireForOrg(ctx context.Context, orgID, version string) (*do
 	}
 	maxReplicas := m.maxReplicasPerVersion
 	if currentCount >= maxReplicas {
-		return nil, fmt.Errorf("at capacity for version %s (%d/%d replicas)", version, currentCount, maxReplicas)
+		return nil, fmt.Errorf("%w: at capacity for version %s (%d/%d replicas)", domain.ErrEngineCapacity, version, currentCount, maxReplicas)
+	}
+
+	// Attach to a pending replica instead of scaling another one up: a client
+	// retry after a lost response (or a serialized concurrent request) waits
+	// for the in-flight pod rather than multiplying replicas (ADR-073 D6).
+	if pending := oldestPendingReplica(replicas); pending != nil {
+		m.logger.WithFields(logrus.Fields{
+			"version": version,
+			"pod":     pending.Name,
+		}).Info("waiting for pending replica")
+		if err := provider.WaitForReady(ctx, version, pending.Name); err != nil {
+			return nil, fmt.Errorf("wait for ready: %w", err)
+		}
+		ip, err := provider.GetReadyReplicaIP(version, pending.Name)
+		if err != nil {
+			return nil, fmt.Errorf("get replica IP: %w", err)
+		}
+		return &domain.AcquireResult{
+			PodName: pending.Name,
+			PodIP:   ip,
+			Version: version,
+			Image:   image,
+		}, nil
 	}
 
 	targetReplicas := currentCount + 1
@@ -157,7 +180,7 @@ func (m *Manager) AcquireForOrg(ctx context.Context, orgID, version string) (*do
 	}
 
 	newPodName := domain.EnginePodName(effOrg, version, currentCount)
-	if err := provider.WaitForReady(version, newPodName); err != nil {
+	if err := provider.WaitForReady(ctx, version, newPodName); err != nil {
 		return nil, fmt.Errorf("wait for ready: %w", err)
 	}
 
@@ -172,6 +195,23 @@ func (m *Manager) AcquireForOrg(ctx context.Context, orgID, version string) (*do
 		Version: version,
 		Image:   image,
 	}, nil
+}
+
+// oldestPendingReplica returns the oldest not-ready replica (lowest ordinal on
+// ties), or nil when every replica is ready.
+func oldestPendingReplica(replicas []domain.Replica) *domain.Replica {
+	var pending *domain.Replica
+	for i := range replicas {
+		r := &replicas[i]
+		if r.Ready {
+			continue
+		}
+		if pending == nil || r.StartedAt.Before(pending.StartedAt) ||
+			(r.StartedAt.Equal(pending.StartedAt) && r.Ordinal < pending.Ordinal) {
+			pending = r
+		}
+	}
+	return pending
 }
 
 func (m *Manager) Unpin(certFP string) {

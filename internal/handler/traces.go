@@ -69,6 +69,16 @@ func (s *Server) handleTracesDetail(ctx context.Context, c *app.RequestContext) 
 	if !ok {
 		return
 	}
+	// Hold a trace-view permit for the WHOLE request path: GetTrace (fetch or
+	// template clone) + enrichment + DeriveExec/DeriveTests + the JSON
+	// serialization of the tree. The repository's weighted limiter is released
+	// as soon as GetTrace returns, so without this permit the tree clone and
+	// its response buffer would be bounded only by HTTP concurrency.
+	if !s.acquireTraceView(ctx, c) {
+		return
+	}
+	defer s.releaseTraceView()
+
 	trace, err := s.traces.GetTrace(ctx, traceID)
 	if err != nil {
 		s.writeTraceError(c, traceID, err)
@@ -182,10 +192,48 @@ func (s *Server) writeTraceError(c *app.RequestContext, traceID string, err erro
 	case errors.Is(err, domain.ErrTraceUpstreamUnavailable):
 		logger.Warn("trace storage unavailable")
 		writeError(c, consts.StatusBadGateway, "trace storage unavailable; retry shortly")
+	case errors.Is(err, domain.ErrTraceTooLarge):
+		logger.Warn("trace exceeds the reconstruction budget")
+		writeError(c, consts.StatusRequestEntityTooLarge, "trace is too large to render in the pipeline view; use the OTLP archive")
 	default:
 		logger.Error("trace lookup failed")
 		writeError(c, consts.StatusBadGateway, "trace lookup failed")
 	}
+}
+
+// traceViewQueueTimeout caps how long a trace-view request may wait for a
+// permit before failing honestly with 503. It sits above one worst-case
+// fetch+decode turnaround (tempoQueryTimeout + reconstruction of a 64 MiB
+// payload) so a permit is virtually always freed in time; a timeout means the
+// view capacity is genuinely saturated by other large-trace viewers. A var
+// (not const) only so tests can shorten the wait.
+var traceViewQueueTimeout = 15 * time.Second
+
+// acquireTraceView takes one of the server's trace-view permits (see
+// defaultMaxTraceViews). The permit must be acquired BEFORE GetTrace so the
+// singleflight owner always holds one: a flight can never be waiting for a
+// permit held by one of its own waiters, and a waiter queuing here holds no
+// trace data at all. On saturation the caller gets an honest 503 once
+// traceViewQueueTimeout elapses; a cancelled request (client gone) returns
+// false without writing a pointless response.
+func (s *Server) acquireTraceView(ctx context.Context, c *app.RequestContext) bool {
+	timer := time.NewTimer(traceViewQueueTimeout)
+	defer timer.Stop()
+	select {
+	case s.traceViewSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		s.logger.Warn("trace view capacity saturated")
+		writeError(c, consts.StatusServiceUnavailable, "trace view capacity is saturated; retry shortly")
+		return false
+	}
+}
+
+// releaseTraceView returns a trace-view permit taken by acquireTraceView.
+func (s *Server) releaseTraceView() {
+	<-s.traceViewSem
 }
 
 // handleTracesLogs returns a trace's logs (Loki). Gated by authorizeTrace.

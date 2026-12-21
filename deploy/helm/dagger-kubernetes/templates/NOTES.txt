@@ -1,0 +1,22 @@
+{{- if .Values.supervisor.enabled }}
+{{- if .Values.supervisor.config.raft.allowUnsafeVoterCount }}
+WARNING: supervisor.config.raft.allowUnsafeVoterCount=true
+=====================================================================
+supervisor.replicaCount is {{ .Values.supervisor.replicaCount }}, which is not an odd
+number >= 3. An even voter count adds no failure tolerance and a 2-voter cluster
+loses Raft quorum on any single pod failure (eviction, node drain, or restart
+that outlasts the election timeout). This setting is an explicit
+NON-PRODUCTION exception: set it back to false and use an odd replica count
+>= 3 before relying on this release.
+{{- end }}
+{{- if not .Values.supervisor.config.raft.secretCreateGuard.enabled }}
+WARNING: supervisor.config.raft.secretCreateGuard.enabled=false
+=====================================================================
+The managed Raft bootstrap Secret ({{ include "dagger-kubernetes.supervisorRaftCASecret" . }})
+is no longer guarded by a ValidatingAdmissionPolicy. This leaves the supervisor
+ServiceAccount's namespace-wide Secret create exposed: any workload able to act
+as that ServiceAccount could forge a bootstrap Secret and start a second Raft
+cluster. This is NOT production-supported; re-enable the guard (the default) on
+any cluster that supports admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy.
+{{- end }}
+{{- end }}

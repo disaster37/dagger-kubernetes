@@ -158,12 +158,14 @@ func isProcessRunSpan(node *domain.SpanNode) bool {
 // execSignals is the per-span exec signal gathered from attributes, dag.calls,
 // and events before the nil/suppression decision.
 type execSignals struct {
-	argv []string
-	cwd  string
-	user string
-	env  []domain.ExecEnvVar
-	kind string
-	exit *int
+	argv       []string
+	entrypoint []string
+	cwd        string
+	user       string
+	env        []domain.ExecEnvVar
+	mounts     []domain.MountInfo
+	kind       string
+	exit       *int
 }
 
 // execFromSpan builds the ExecInfo for a single span, or nil when the span
@@ -177,11 +179,13 @@ func execFromSpan(node *domain.SpanNode) *domain.ExecInfo {
 		return nil
 	}
 	info := &domain.ExecInfo{
-		Cwd:      sig.cwd,
-		User:     sig.user,
-		Env:      sig.env,
-		ExitCode: sig.exit,
-		Kind:     sig.kind,
+		Cwd:        sig.cwd,
+		User:       sig.user,
+		Env:        sig.env,
+		ExitCode:   sig.exit,
+		Kind:       sig.kind,
+		Entrypoint: sig.entrypoint,
+		Mounts:     sig.mounts,
 	}
 	if len(sig.argv) > 0 {
 		info.Command = sig.argv[0]
@@ -195,17 +199,19 @@ func execFromSpan(node *domain.SpanNode) *domain.ExecInfo {
 // real signal (env, container setup, or image source).
 func gatherExecSignals(node *domain.SpanNode) execSignals {
 	sig := execSignals{
-		argv: parseArgv(node.Attributes),
-		cwd:  firstAttr(node.Attributes, execAttrKeys.cwd),
-		user: firstAttr(node.Attributes, execAttrKeys.user),
-		env:  parseEnv(node.Attributes),
-		kind: classifyExecKind(node),
+		argv:   parseArgv(node.Attributes),
+		cwd:    firstAttr(node.Attributes, execAttrKeys.cwd),
+		user:   firstAttr(node.Attributes, execAttrKeys.user),
+		env:    parseEnv(node.Attributes),
+		mounts: callMounts(node.Attributes),
+		kind:   classifyExecKind(node),
 	}
 	if len(sig.argv) == 0 {
 		sig.argv = ioOperationArgv(node.Attributes)
 	}
 	sig.applyCallEnv(node.Attributes)
 	sig.applyCallSetup(node.Attributes)
+	sig.applyCallEntrypoint(node.Attributes)
 	if len(sig.argv) == 0 {
 		if imgArgv := imageSourceArgv(node.Attributes); len(imgArgv) > 0 {
 			sig.argv = imgArgv
@@ -246,6 +252,17 @@ func (s *execSignals) applyCallSetup(attrs map[string]string) {
 	s.refineKind("config")
 }
 
+// applyCallEntrypoint fills entrypoint from a withEntrypoint call. The engine
+// carries the declared entrypoint argv in the dagql call's "args" list, so a
+// withEntrypoint span exposes exactly what the pipeline set — nothing is
+// synthesized (an empty or absent args list yields no entrypoint).
+func (s *execSignals) applyCallEntrypoint(attrs map[string]string) {
+	if entrypoint := callEntrypoint(attrs); len(entrypoint) > 0 {
+		s.entrypoint = entrypoint
+		s.refineKind("entrypoint")
+	}
+}
+
 // refineKind promotes an unresolved kind ("other") to kind.
 func (s *execSignals) refineKind(kind string) {
 	if s.kind == "other" {
@@ -258,7 +275,8 @@ func (s *execSignals) refineKind(kind string) {
 // non-exec op kind (internal/lazy/exec_phase — engine bookkeeping spans such as
 // dagql.publishResult or exec.containerStart).
 func suppressExecInfo(node *domain.SpanNode, sig *execSignals) bool {
-	if len(sig.argv) > 0 || sig.cwd != "" || sig.user != "" || len(sig.env) > 0 || sig.exit != nil {
+	if len(sig.argv) > 0 || len(sig.entrypoint) > 0 || sig.cwd != "" || sig.user != "" ||
+		len(sig.env) > 0 || sig.exit != nil || len(sig.mounts) > 0 {
 		return false
 	}
 	return !isExecLikeName(node.Name) || sig.kind == "other"
@@ -462,6 +480,57 @@ func callEnv(attrs map[string]string) []domain.ExecEnvVar {
 		case "withsecretvariable":
 			return []domain.ExecEnvVar{{Name: name, IsSecret: true}}
 		}
+	}
+	return nil
+}
+
+// callEntrypoint derives the entrypoint argv from a withEntrypoint dagql call.
+// The declared program and its arguments ride the call's "args" list, exactly
+// like withExec, so the view-model shows the entrypoint the pipeline set. The
+// result is capped like an argv; no value is invented when the call carries
+// none.
+func callEntrypoint(attrs map[string]string) []string {
+	for _, key := range execAttrKeys.call {
+		raw := attrs[key]
+		if raw == "" {
+			continue
+		}
+		field, args, ok := parseDagCall(raw)
+		if !ok || !strings.EqualFold(field, "withEntrypoint") {
+			continue
+		}
+		if argv := args["args"]; len(argv) > 0 {
+			return capArgv(argv)
+		}
+	}
+	return nil
+}
+
+// callMounts derives cache mounts from a withMountedCache dagql call. The call
+// carries the mount point ("path") and the sharing mode as literals; the cache
+// itself is an object reference with no literal, and no span attribute names it,
+// so MountInfo.Name stays empty (see domain.MountInfo and ADR-074). Values are
+// capped like every other derived string.
+func callMounts(attrs map[string]string) []domain.MountInfo {
+	for _, key := range execAttrKeys.call {
+		raw := attrs[key]
+		if raw == "" {
+			continue
+		}
+		field, args, ok := parseDagCall(raw)
+		if !ok || !strings.EqualFold(field, "withmountedcache") {
+			continue
+		}
+		path := firstString(args["path"])
+		if path == "" {
+			continue
+		}
+		// A span carries one dag.call, so it declares at most one mount; the
+		// mount point and sharing mode are the dagql literals of that call.
+		return []domain.MountInfo{{
+			Path:    capValue(path),
+			Sharing: capValue(firstString(args["sharing"])),
+		}}
 	}
 	return nil
 }

@@ -109,14 +109,28 @@ export interface ExecEnvVar {
   is_secret?: boolean
 }
 
+// MountInfo is one cache mount declared by a Container.withMountedCache call.
+// The beta engine carries the mount point and sharing mode as dagql literals; the
+// cache *name* is an object reference with no literal, so `name` stays empty
+// until the engine emits an explicit marker (see ADR-074).
+export interface MountInfo {
+  path: string
+  sharing?: string
+  name?: string
+}
+
 export interface ExecInfo {
   command: string
   args?: string[]
+  // entrypoint is the argv declared by a withEntrypoint call (the container
+  // entrypoint as the pipeline set it); absent when the span declares none.
+  entrypoint?: string[]
   cwd?: string
   user?: string
   env?: ExecEnvVar[]
   exit_code?: number | null
   kind?: string
+  mounts?: MountInfo[]
 }
 
 export interface SpanEvent {

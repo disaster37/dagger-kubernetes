@@ -59,6 +59,20 @@ type RaftDiagnostics struct {
 	AppliedIndex  uint64 `json:"applied_index"`
 	CommitIndex   uint64 `json:"commit_index"`
 
+	// CommittedAvailable reports whether the committed membership could be
+	// proven from retained logs. False means "no evidence": removal, drain, and
+	// reaping all refuse to act on it.
+	CommittedAvailable          bool    `json:"committed_available"`
+	CommittedConfigurationIndex uint64  `json:"committed_configuration_index,omitempty"`
+	ReapAfterSeconds            float64 `json:"reap_after_seconds,omitempty"`
+
+	// LastSnapshotIndex/LastSnapshotTerm are the local Raft snapshot position
+	// (hashicorp raft's last_snapshot_* stats). A follower whose snapshot index
+	// trails KeyringIndex after a settled rotation has not yet persisted the new
+	// keyring locally; the runbook documents forcing a snapshot in that case.
+	LastSnapshotIndex uint64 `json:"last_snapshot_index,omitempty"`
+	LastSnapshotTerm  uint64 `json:"last_snapshot_term,omitempty"`
+
 	KeyringTerm         uint64 `json:"keyring_term,omitempty"`
 	KeyringIndex        uint64 `json:"keyring_index,omitempty"`
 	KeyringDigest       string `json:"keyring_digest,omitempty"`

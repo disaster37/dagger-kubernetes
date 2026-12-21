@@ -1,0 +1,1 @@
+import{b as e,ct as t,k as n,mt as r}from"./B8D2lM98.js";import{f as i,p as a}from"./DObLybJ0.js";var o={class:`text-sm text-muted`},s=n({__name:`[provider]`,setup(n){let s=i(),c=a();return t(()=>c.replace(`/orgs/${s.params.org}/integrations/${s.params.provider}`)),(t,n)=>(r(),e(`div`,o,`Redirecting…`))}});export{s as default};

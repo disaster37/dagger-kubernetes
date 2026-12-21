@@ -759,3 +759,212 @@ func TestFirstAttr(t *testing.T) {
 }
 
 func intPtr(n int) *int { return &n }
+
+// Verbatim dagger.io/dag.call emitted by the 1.0-beta.30 engine for
+// Container.withMountedCache(path: "/go/pkg/mod", cache: <object ref>), captured
+// from the live witness trace. The cache argument carries no literal: this is
+// the proof that only the MOUNT POINT (and the sharing mode) is derivable,
+// never the cache name.
+const dagCallBetaWithMountedCache = "ChV4eGgzOjMwZTEzNDg4MGNlMGM0NzgSDQoJQ29udGFpbmVyGAEaEHdpdGhNb3VudGVkQ2FjaGUiFQoEcGF0aBINOgsvZ28vcGtnL21vZCIgCgVjYWNoZRIXChV4eGgzOmNjMDVlNDg5MDNlOWJmYzYiIQoGc291cmNlEhcKFXh4aDM6YzcxMWFhNzg4ZTZhYmU1MyITCgdzaGFyaW5nEggiBlNIQVJFREoVeHhoMzo2NGNiMWIwMWVmMzA4NzMw"
+
+// Verbatim dagger.io/dag.call emitted by the 1.0-beta.30 engine for
+// Container.withMountedCache(path: "/cache", cache: <object ref>), captured from
+// the live canary trace. The call declares no sharing argument, so the derived
+// Sharing stays empty (LOCKED is the engine default and is not written into
+// the call).
+const dagCallBetaWithMountedCacheNoSharing = "ChV4eGgzOjJjYjM1YTZjZTFiYjYzMWISDQoJQ29udGFpbmVyGAEaEHdpdGhNb3VudGVkQ2FjaGUiEAoEcGF0aBIIOgYvY2FjaGUiIAoFY2FjaGUSFwoVeHhoMzphYzM4YTY0ZDgzMDNjNWFmShV4eGgzOjgyY2M2YWZhMDEwYmU5OTM="
+
+// Verbatim dagger.io/dag.call emitted by the 1.0-beta.30 engine for
+// Container.withEntrypoint(["/runtime"]), captured from the live witness trace.
+// The declared argv rides the call's "args" list, which is exactly what the
+// entrypoint view-model surfaces.
+const dagCallBetaWithEntrypoint = "ChV4eGgzOjVkNzFmMmY3OWNmNzg5MjISDQoJQ29udGFpbmVyGAEaDndpdGhFbnRyeXBvaW50IhYKBGFyZ3MSDkIMCgo6CC9ydW50aW1lShV4eGgzOjdiY2ZkYzI2Y2FiZmZkYjY="
+
+// Verbatim dagger.io/dag.call emitted by the 1.0-beta.30 engine for
+// Container.withSecretVariable(name: "CANARY_SECRET_ENV", secret: <object ref>),
+// captured from the canary trace. The secret VALUE is never in telemetry.
+const dagCallBetaWithSecretVariable = "ChV4eGgzOmU2ZWIzOTRhZmUwNzhhODUSDQoJQ29udGFpbmVyGAEaEndpdGhTZWNyZXRWYXJpYWJsZSIbCgRuYW1lEhM6EUNBTkFSWV9TRUNSRVRfRU5WIiEKBnNlY3JldBIXChV4eGgzOmJjYTkxMDY4NDgzNWRhOTFKFXh4aDM6MmNiMzVhNmNlMWJiNjMxYg=="
+
+func TestCallMounts(t *testing.T) {
+	tests := []struct {
+		name  string
+		attrs map[string]string
+		want  []domain.MountInfo
+	}{
+		{
+			name:  "real beta.30 withMountedCache yields the mount point and the SHARED enum",
+			attrs: map[string]string{"dagger.io/dag.call": dagCallBetaWithMountedCache},
+			want:  []domain.MountInfo{{Path: "/go/pkg/mod", Sharing: "SHARED"}},
+		},
+		{
+			name:  "a call without a sharing argument keeps the sharing empty",
+			attrs: map[string]string{"dagger.io/dag.call": dagCallBetaWithMountedCacheNoSharing},
+			want:  []domain.MountInfo{{Path: "/cache"}},
+		},
+		{name: "no call attribute", attrs: map[string]string{}},
+		{name: "invalid base64", attrs: map[string]string{"dagger.io/dag.call": "!!!not-base64!!!"}},
+		{
+			name:  "other call fields are not mounts",
+			attrs: map[string]string{"dagger.io/dag.call": dagCallWithEnvVariable},
+		},
+		{
+			name:  "withMountedCache without a path is skipped",
+			attrs: map[string]string{"dagger.io/dag.call": dagCallBetaWithWorkdir},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := callMounts(tc.attrs)
+			if len(got) != len(tc.want) {
+				t.Fatalf("callMounts = %+v, want %+v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("callMounts[%d] = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestExecFromSpanMounts(t *testing.T) {
+	// A span whose only signal is a cache mount still gets a view-model: the
+	// mount point is user-visible information (where the cache is mounted).
+	node := &domain.SpanNode{
+		SpanID:     "s",
+		Name:       "Container.withMountedCache",
+		Attributes: map[string]string{"dagger.io/dag.call": dagCallBetaWithMountedCache},
+	}
+	spec := execFromSpan(node)
+	if spec == nil {
+		t.Fatal("execFromSpan = nil, want a view-model carrying the mount")
+	}
+	if len(spec.Mounts) != 1 || spec.Mounts[0].Path != "/go/pkg/mod" {
+		t.Fatalf("mounts = %+v, want the /go/pkg/mod mount", spec.Mounts)
+	}
+	if spec.Mounts[0].Name != "" {
+		t.Fatalf("mount name = %q, want empty (not derivable from telemetry)", spec.Mounts[0].Name)
+	}
+}
+
+// TestCallEntrypoint pins the entrypoint derivation against the real beta.30
+// capture: the declared argv is carried by the dagql call, so the view-model
+// never has to guess it.
+func TestCallEntrypoint(t *testing.T) {
+	tests := []struct {
+		name  string
+		attrs map[string]string
+		want  []string
+	}{
+		{
+			name:  "real beta.30 withEntrypoint yields the declared argv",
+			attrs: map[string]string{"dagger.io/dag.call": dagCallBetaWithEntrypoint},
+			want:  []string{"/runtime"},
+		},
+		{name: "no call attribute", attrs: map[string]string{}},
+		{name: "invalid base64", attrs: map[string]string{"dagger.io/dag.call": "!!!not-base64!!!"}},
+		{
+			name:  "another call field is not an entrypoint",
+			attrs: map[string]string{"dagger.io/dag.call": dagCallBetaWithMountedCache},
+		},
+		{
+			name:  "withSecretVariable is not an entrypoint",
+			attrs: map[string]string{"dagger.io/dag.call": dagCallBetaWithSecretVariable},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := callEntrypoint(tc.attrs)
+			if len(got) != len(tc.want) {
+				t.Fatalf("callEntrypoint = %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("callEntrypoint[%d] = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+// TestExecFromSpanEntrypoint proves an internal Container.withEntrypoint span
+// still yields a view-model carrying the entrypoint (and the entrypoint kind),
+// which is what keeps it visible in the UI and inside LevelSpanIDs.
+func TestExecFromSpanEntrypoint(t *testing.T) {
+	node := &domain.SpanNode{
+		SpanID: "s",
+		Name:   "Container.withEntrypoint",
+		Attributes: map[string]string{
+			"dagger.io/dag.call":    dagCallBetaWithEntrypoint,
+			"dagger.io/ui.internal": "true",
+			"dagger.io/cache.type":  "Container",
+		},
+	}
+	spec := execFromSpan(node)
+	if spec == nil {
+		t.Fatal("execFromSpan = nil, want a view-model carrying the entrypoint")
+	}
+	if len(spec.Entrypoint) != 1 || spec.Entrypoint[0] != "/runtime" {
+		t.Fatalf("entrypoint = %v, want [/runtime]", spec.Entrypoint)
+	}
+	if spec.Kind != "entrypoint" {
+		t.Fatalf("kind = %q, want entrypoint", spec.Kind)
+	}
+	if len(spec.Args) != 0 || spec.Command != "" {
+		t.Fatalf("args = %v / command = %q, want an entrypoint-only view-model", spec.Args, spec.Command)
+	}
+	// HasMeaningfulExec reads the derived Exec, exactly like the handler after
+	// DeriveExec.
+	node.Exec = spec
+	if !HasMeaningfulExec(node) {
+		t.Fatal("HasMeaningfulExec = false, want true for a span with an entrypoint")
+	}
+}
+
+// TestExecEntrypointCap proves the entrypoint argv is bounded like every other
+// derived argv.
+func TestExecEntrypointCap(t *testing.T) {
+	long := make([]string, maxExecArgv+10)
+	for i := range long {
+		long[i] = "arg"
+	}
+	capped := capArgv(long)
+	if len(capped) != maxExecArgv {
+		t.Fatalf("len(capped) = %d, want %d", len(capped), maxExecArgv)
+	}
+	if capped[len(capped)-1] != "…" {
+		t.Fatalf("last capped arg = %q, want the truncation marker", capped[len(capped)-1])
+	}
+}
+
+// TestHasMeaningfulExec pins the Go side of the Go/TS parity contract: the same
+// vectors are asserted by ui/tests/span-tree.mjs, so a change on either side
+// breaks a test.
+func TestHasMeaningfulExec(t *testing.T) {
+	zero, one := 0, 1
+	tests := []struct {
+		name string
+		node *domain.SpanNode
+		want bool
+	}{
+		{name: "nil node", node: nil, want: false},
+		{name: "no exec", node: &domain.SpanNode{Status: "success"}, want: false},
+		{name: "empty exec", node: &domain.SpanNode{Exec: &domain.ExecInfo{}, Status: "success"}, want: false},
+		{name: "args", node: &domain.SpanNode{Exec: &domain.ExecInfo{Command: "go", Args: []string{"go", "build"}}}, want: true},
+		{name: "entrypoint", node: &domain.SpanNode{Exec: &domain.ExecInfo{Kind: "entrypoint", Entrypoint: []string{"/runtime"}}}, want: true},
+		{name: "mount only", node: &domain.SpanNode{Exec: &domain.ExecInfo{Mounts: []domain.MountInfo{{Path: "/cache"}}}}, want: false},
+		{name: "env", node: &domain.SpanNode{Exec: &domain.ExecInfo{Env: []domain.ExecEnvVar{{Name: "A", Value: "B"}}}}, want: true},
+		{name: "cwd", node: &domain.SpanNode{Exec: &domain.ExecInfo{Cwd: "/src"}}, want: true},
+		{name: "user", node: &domain.SpanNode{Exec: &domain.ExecInfo{User: "root"}}, want: true},
+		{name: "non-zero exit", node: &domain.SpanNode{Exec: &domain.ExecInfo{ExitCode: &one}, Status: "success"}, want: true},
+		{name: "zero exit on failed span", node: &domain.SpanNode{Exec: &domain.ExecInfo{ExitCode: &zero}, Status: "failed"}, want: true},
+		{name: "zero exit on success", node: &domain.SpanNode{Exec: &domain.ExecInfo{ExitCode: &zero}, Status: "success"}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasMeaningfulExec(tc.node); got != tc.want {
+				t.Fatalf("HasMeaningfulExec = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

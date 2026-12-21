@@ -101,6 +101,11 @@ func TestDrainForShutdownScaleDownTimesOutWithoutLeave(t *testing.T) {
 	store := newDrainStore(t, desired)
 	desired.setPeers([]discovery.Peer{other})
 
+	cfgBefore, cfgErr := store.GetConfiguration()
+	if cfgErr != nil {
+		t.Fatalf("GetConfiguration before: %v", cfgErr)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel()
 	mode, err := store.DrainForShutdown(ctx)
@@ -109,6 +114,20 @@ func TestDrainForShutdownScaleDownTimesOutWithoutLeave(t *testing.T) {
 	}
 	if !store.draining.Load() {
 		t.Fatal("drain state must stay terminal after an error")
+	}
+	// Upstream issue #4 regression guard: a scale-down never removes itself
+	// locally, so the voter set is byte-identical when the drain times out.
+	cfgAfter, cfgErr := store.GetConfiguration()
+	if cfgErr != nil {
+		t.Fatalf("GetConfiguration after: %v", cfgErr)
+	}
+	if len(cfgAfter.Servers) != len(cfgBefore.Servers) {
+		t.Fatalf("timed-out drain changed membership: before=%d after=%d", len(cfgBefore.Servers), len(cfgAfter.Servers))
+	}
+	for i := range cfgBefore.Servers {
+		if cfgBefore.Servers[i].ID != cfgAfter.Servers[i].ID || cfgBefore.Servers[i].Address != cfgAfter.Servers[i].Address {
+			t.Fatalf("timed-out drain changed server %d: before=%+v after=%+v", i, cfgBefore.Servers[i], cfgAfter.Servers[i])
+		}
 	}
 }
 

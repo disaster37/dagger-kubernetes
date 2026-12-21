@@ -48,6 +48,42 @@ func (s *Server) handleRemoteCacheWS(ctx context.Context, c *app.RequestContext)
 	}
 }
 
+type remoteCacheControlConn interface {
+	WriteControl(messageType int, data []byte, deadline time.Time) error
+	Close() error
+}
+
+func writeRemoteCacheControl(conn remoteCacheControlConn, writeMu *sync.Mutex, messageType int, data []byte) error {
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	return conn.WriteControl(messageType, data, time.Now().Add(5*time.Second))
+}
+
+func closeRemoteCacheConn(conn remoteCacheControlConn, writeMu *sync.Mutex, closeMessage []byte) {
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	if closeMessage != nil {
+		_ = conn.WriteControl(websocket.CloseMessage, closeMessage, time.Now().Add(5*time.Second))
+	}
+	_ = conn.Close()
+}
+
+func runRemoteCachePing(interval time.Duration, stop <-chan struct{}, done chan<- struct{}, beat func() bool) {
+	defer close(done)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if !beat() {
+				return
+			}
+		}
+	}
+}
+
 func (s *Server) serveRemoteCacheConn(ctx context.Context, conn *websocket.Conn, namespace, bearer string, readOnly bool) {
 	defer func() { _ = conn.Close() }()
 	conn.SetReadLimit(remoteCacheMaxMessageBytes)
@@ -68,33 +104,30 @@ func (s *Server) serveRemoteCacheConn(ctx context.Context, conn *websocket.Conn,
 	defer rc.Close()
 
 	stopPing := make(chan struct{})
-	defer close(stopPing)
-	go func() {
-		ticker := time.NewTicker(remoteCachePingInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopPing:
-				return
-			case <-ticker.C:
-				if bearer != "" {
-					id, err := s.auth.Resolve(ctx, bearer)
-					if err != nil {
-						if errors.Is(err, domain.ErrUnauthenticated) || errors.Is(err, domain.ErrSessionRevoked) {
-							_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(remoteCacheCloseRevoked, "token revoked"), time.Now().Add(5*time.Second))
-							_ = conn.Close()
-							return
-						}
-					} else if s.remoteCacheNamespaceFor(id.OrgID) != namespace {
-						_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(remoteCacheCloseRevoked, "org access revoked"), time.Now().Add(5*time.Second))
-						_ = conn.Close()
-						return
-					}
+	pingDone := make(chan struct{})
+	defer func() {
+		close(stopPing)
+		<-pingDone
+	}()
+	go runRemoteCachePing(remoteCachePingInterval, stopPing, pingDone, func() bool {
+		if bearer != "" {
+			id, err := s.auth.Resolve(ctx, bearer)
+			if err != nil {
+				if errors.Is(err, domain.ErrUnauthenticated) || errors.Is(err, domain.ErrSessionRevoked) {
+					closeRemoteCacheConn(conn, &writeMu, websocket.FormatCloseMessage(remoteCacheCloseRevoked, "token revoked"))
+					return false
 				}
-				_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+			} else if s.remoteCacheNamespaceFor(id.OrgID) != namespace {
+				closeRemoteCacheConn(conn, &writeMu, websocket.FormatCloseMessage(remoteCacheCloseRevoked, "org access revoked"))
+				return false
 			}
 		}
-	}()
+		if err := writeRemoteCacheControl(conn, &writeMu, websocket.PingMessage, nil); err != nil {
+			closeRemoteCacheConn(conn, &writeMu, nil)
+			return false
+		}
+		return true
+	})
 
 	for {
 		_, msg, err := conn.ReadMessage()

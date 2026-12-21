@@ -34,12 +34,16 @@ var supervisorValidations = []validation{
 	{wrap: "validate security config", fn: validateSecurityConfig},
 	{wrap: "validate ca config", fn: validateCAConfig},
 	{wrap: "validate raft tls config", fn: validateRaftTLSConfig},
+	{wrap: "validate raft autopilot config", fn: validateRaftAutopilotConfig},
+	{wrap: "validate raft performance multiplier", fn: validateRaftPerformanceMultiplier},
+	{wrap: "validate raft livez watchdog config", fn: validateRaftWatchdog},
 	{wrap: "validate oauth revalidation config", fn: validateOAuthRevalidation},
 	{wrap: "validate group mappings", fn: validateGroupMappings},
 	{wrap: "validate project mappings", fn: validateProjectMappings},
 	{wrap: "validate group mapping default limit", fn: validateOAuthGroupMappingDefaultLimit},
 	{wrap: "validate oauth admin_groups", fn: validateOAuthAdminGroups},
 	{wrap: "validate server config", fn: validateServerConfig},
+	{wrap: "validate forward retry config", fn: validateForwardRetry},
 	{wrap: "validate org config", fn: validateOrgConfig},
 	{wrap: "validate fleet config", fn: validateFleetConfig},
 	{wrap: "validate cli config", fn: validateCLIConfig},
@@ -91,6 +95,12 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("server.max_data_conns", 2048)
 	v.SetDefault("server.internal_control_url", "")
 	v.SetDefault("server.internal_data_host", "")
+	v.SetDefault("server.forward_retry.enabled", true)
+	v.SetDefault("server.forward_retry.max_attempts", 3)
+	v.SetDefault("server.forward_retry.per_attempt_timeout", "2s")
+	v.SetDefault("server.forward_retry.total_budget", "5s")
+	v.SetDefault("server.forward_retry.retry_after_seconds", 1)
+	v.SetDefault("server.forward_retry.response_header_timeout", "15m")
 
 	v.SetDefault("auth.internal.enabled", true)
 	v.SetDefault("auth.internal.tokens_file", "/etc/dagger-kubernetes/tokens")
@@ -210,16 +220,20 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("raft.tls.reload_poll_interval", 5*time.Second)
 	v.SetDefault("raft.tls.safety_margin", 168*time.Hour) // 7d
 
-	v.SetDefault("raft.performance_multiplier", 5.0)
+	v.SetDefault("raft.performance_multiplier", 2.0)
 	v.SetDefault("raft.raft_log_cache_size", 512)
 	v.SetDefault("raft.no_snapshot_restore_on_start", false)
 	v.SetDefault("raft.termination_grace_period", "60s")
+	v.SetDefault("raft.livez_watchdog_interval", "10s")
+	v.SetDefault("raft.livez_watchdog_threshold", "5m")
+	v.SetDefault("raft.allow_unsafe_replicas", false)
 	v.SetDefault("raft.recovery_mode", false)
 	v.SetDefault("raft.transport_max_pool", 1)
 
 	v.SetDefault("raft.autopilot.enabled", true)
 	v.SetDefault("raft.autopilot.cleanup_dead_servers", true)
 	v.SetDefault("raft.autopilot.dead_server_last_contact_threshold", "24h")
+	v.SetDefault("raft.autopilot.desired_peer_reap_after", "0s")
 	v.SetDefault("raft.autopilot.min_quorum", 2)
 	v.SetDefault("raft.autopilot.stabilization_time", "10s")
 	v.SetDefault("raft.autopilot.heartbeat_interval", "1s")
@@ -294,6 +308,7 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("fleet.max_sessions_per_replica", 8)
 	v.SetDefault("fleet.replica_idle_ttl", 5*time.Minute)
 	v.SetDefault("fleet.version_retention", 24*time.Hour)
+	v.SetDefault("fleet.engine_wait_ready_timeout", "10m")
 	v.SetDefault("fleet.engine_image_registry", "registry.dagger.io/engine")
 	v.SetDefault("fleet.engine_storage_class", "")
 	v.SetDefault("fleet.engine_storage_size", "50Gi")
@@ -633,6 +648,42 @@ func validateServerConfig(cfg *domain.Config) error {
 	return nil
 }
 
+// validateForwardRetry bounds the follower->leader forward retry policy. The
+// total budget must stay below typical client and ingress timeouts so a retried
+// request can never outlive the caller's patience.
+func validateForwardRetry(cfg *domain.Config) error {
+	r := cfg.Server.ForwardRetry
+	// The response-header timeout bounds the whole leader wait (transport
+	// level), so it is validated even when retries are disabled, and it must
+	// cover the leader's provisioning budget or a slow provision could never
+	// complete through a follower (ADR-073).
+	if r.ResponseHeaderTimeout <= 0 {
+		return fmt.Errorf("server.forward_retry.response_header_timeout must be > 0, got %s", r.ResponseHeaderTimeout)
+	}
+	if r.ResponseHeaderTimeout > time.Hour {
+		return fmt.Errorf("server.forward_retry.response_header_timeout must be <= 1h, got %s", r.ResponseHeaderTimeout)
+	}
+	if cfg.Fleet.EngineWaitReadyTimeout > 0 && r.ResponseHeaderTimeout < cfg.Fleet.EngineWaitReadyTimeout {
+		return fmt.Errorf("server.forward_retry.response_header_timeout (%s) must be >= fleet.engine_wait_ready_timeout (%s)", r.ResponseHeaderTimeout, cfg.Fleet.EngineWaitReadyTimeout)
+	}
+	if !r.Enabled {
+		return nil
+	}
+	if r.MaxAttempts < 1 {
+		return fmt.Errorf("server.forward_retry.max_attempts must be >= 1, got %d", r.MaxAttempts)
+	}
+	if r.PerAttemptTimeout <= 0 {
+		return fmt.Errorf("server.forward_retry.per_attempt_timeout must be > 0, got %s", r.PerAttemptTimeout)
+	}
+	if r.TotalBudget <= 0 || r.TotalBudget > 30*time.Second {
+		return fmt.Errorf("server.forward_retry.total_budget must be > 0 and <= 30s, got %s", r.TotalBudget)
+	}
+	if r.RetryAfterSeconds < 0 || r.RetryAfterSeconds > 60 {
+		return fmt.Errorf("server.forward_retry.retry_after_seconds must be between 0 and 60, got %d", r.RetryAfterSeconds)
+	}
+	return nil
+}
+
 // validateAuthConfig enforces the auth-provider gating rules:
 //   - auth is always required (no fully-disabled mode);
 //   - auth.internal.enabled: false is only allowed when OAuth is enabled and
@@ -731,12 +782,71 @@ var validRaftPKIModes = map[string]bool{
 // accepted and keeps the upstream shared-ca compatibility semantics for
 // existing installations.
 func validateRaftTLSConfig(cfg *domain.Config) error {
+	// A multi-node Raft deployment never runs plaintext: replication
+	// carries password hashes, token ciphertexts, the JWT secret and the
+	// token-encryption key. Static peers count as multi-node too (the
+	// non-StatefulSet fallback): the downstream check must catch them,
+	// because the store sets AllowInsecureMultiNode whenever TLS is off,
+	// which would otherwise neutralize upstream's own refusal.
+	if !cfg.Raft.TLS.Enabled && (cfg.Raft.StatefulSetName != "" || cfg.Raft.Replicas > 1 || len(cfg.Raft.Peers) > 1) {
+		return fmt.Errorf("raft.tls.enabled must be true for multi-node Raft deployments: plaintext Raft transport is not supported")
+	}
 	mode := cfg.Raft.TLS.PKIMode
 	if mode == "" {
 		return nil
 	}
 	if !validRaftPKIModes[mode] {
 		return fmt.Errorf("raft.tls.pki_mode %q must be \"self-signed\" or \"shared-ca\"", mode)
+	}
+	return nil
+}
+
+// validateRaftAutopilotConfig mirrors go-raft's config.Validate for the
+// desired-peer reap threshold so a bad value fails at startup instead of deep
+// inside the node. A positive value below 2x the termination grace period
+// would let reaping outrun a graceful drain; negative values are meaningless.
+func validateRaftAutopilotConfig(cfg *domain.Config) error {
+	reap := cfg.Raft.Autopilot.DesiredPeerReapAfter
+	if reap > 0 && cfg.Raft.TerminationGracePeriod > 0 {
+		minimum := 2 * cfg.Raft.TerminationGracePeriod
+		if reap < minimum {
+			return fmt.Errorf("autopilot.desired_peer_reap_after %s must be at least 2 * termination_grace_period (%s)", reap, minimum)
+		}
+	}
+	if reap < 0 {
+		return fmt.Errorf("autopilot.desired_peer_reap_after must be >= 0, got %s", reap)
+	}
+	return nil
+}
+
+// validateRaftPerformanceMultiplier bounds the election/heartbeat/lease
+// scaling factor. go-raft multiplies hashicorp raft's 1s/1s/500ms defaults by
+// this value, so 0 (or a negative) would disable the election timers and a huge
+// value would turn a pod restart into a multi-minute outage.
+func validateRaftPerformanceMultiplier(cfg *domain.Config) error {
+	m := cfg.Raft.PerformanceMultiplier
+	if m <= 0 || m > 10 {
+		return fmt.Errorf("raft.performance_multiplier must be > 0 and <= 10, got %v", m)
+	}
+	return nil
+}
+
+// validateRaftWatchdog bounds the process-only /livez progress watchdog. A
+// threshold of 0 disables it; otherwise it must leave room for at least three
+// probe intervals so a single slow probe cannot fail a healthy pod.
+func validateRaftWatchdog(cfg *domain.Config) error {
+	if cfg.Raft.LivezWatchdogInterval <= 0 {
+		return fmt.Errorf("raft.livez_watchdog_interval must be > 0, got %s", cfg.Raft.LivezWatchdogInterval)
+	}
+	if cfg.Raft.LivezWatchdogThreshold == 0 {
+		return nil
+	}
+	if cfg.Raft.LivezWatchdogThreshold < 0 {
+		return fmt.Errorf("raft.livez_watchdog_threshold must be 0 (disabled) or > 0, got %s", cfg.Raft.LivezWatchdogThreshold)
+	}
+	if cfg.Raft.LivezWatchdogThreshold < 3*cfg.Raft.LivezWatchdogInterval {
+		return fmt.Errorf("raft.livez_watchdog_threshold (%s) must be at least 3x raft.livez_watchdog_interval (%s)",
+			cfg.Raft.LivezWatchdogThreshold, cfg.Raft.LivezWatchdogInterval)
 	}
 	return nil
 }
@@ -902,6 +1012,9 @@ func validateFleetConfig(cfg *domain.Config) error {
 	}
 	if cfg.Fleet.VersionRetention > 0 && cfg.Fleet.VersionRetention < time.Minute {
 		return fmt.Errorf("fleet.version_retention = %v is too small; use a duration with an explicit unit of at least 1m (or <= 0 to disable GC)", cfg.Fleet.VersionRetention)
+	}
+	if cfg.Fleet.EngineWaitReadyTimeout <= 0 || cfg.Fleet.EngineWaitReadyTimeout > time.Hour {
+		return fmt.Errorf("fleet.engine_wait_ready_timeout must be > 0 and <= 1h, got %s", cfg.Fleet.EngineWaitReadyTimeout)
 	}
 	return nil
 }

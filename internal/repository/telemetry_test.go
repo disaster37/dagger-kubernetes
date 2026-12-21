@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,75 @@ import (
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
+
+// The reconstruction tests are written against Tempo's JSON shape, so they
+// build map-shaped fixtures and decode them through the typed payload the
+// production read path uses. Malformed fixtures decode to zero values, which is
+// what the pre-typed tests asserted (`nil`/empty results).
+func decodeTempoFixture(raw map[string]interface{}) *tempoTrace {
+	payload := &tempoTrace{}
+	if raw == nil {
+		return payload
+	}
+	blob, err := json.Marshal(raw)
+	if err != nil {
+		return payload
+	}
+	if err := json.Unmarshal(blob, payload); err != nil {
+		return &tempoTrace{}
+	}
+	return payload
+}
+
+func reconstructFixture(raw map[string]interface{}) *domain.TraceInfo {
+	info, err := reconstructTrace("test-trace", decodeTempoFixture(raw))
+	if err != nil {
+		return nil
+	}
+	return info
+}
+
+// extractSpansFixture mirrors the pre-typed helper's contract (spans only); the
+// error case is covered by TestExtractSpansEnforcesCaps.
+func extractSpansFixture(raw map[string]interface{}) []*domain.SpanNode {
+	spans, err := extractSpans(decodeTempoFixture(raw))
+	if err != nil {
+		return nil
+	}
+	return spans
+}
+
+func spanNodeFixture(raw map[string]interface{}) *domain.SpanNode {
+	if raw == nil {
+		return nil
+	}
+	payload := decodeTempoFixture(map[string]interface{}{"batches": []interface{}{
+		map[string]interface{}{"scopeSpans": []interface{}{
+			map[string]interface{}{"spans": []interface{}{raw}},
+		}},
+	}})
+	for i := range payload.Batches {
+		for j := range payload.Batches[i].ScopeSpans {
+			spans := payload.Batches[i].ScopeSpans[j].Spans
+			for k := range spans {
+				return spanToNode(&spans[k])
+			}
+		}
+	}
+	return nil
+}
+
+func parseSpanEventsFixture(raw interface{}) []domain.SpanEvent {
+	blob, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var events []tempoEvent
+	if err := json.Unmarshal(blob, &events); err != nil {
+		return nil
+	}
+	return parseSpanEvents(events)
+}
 
 func TestNewLogsClient(t *testing.T) {
 	client := NewLogsClient("http://loki:3100")
@@ -203,42 +273,42 @@ func TestLiveClientDone(t *testing.T) {
 }
 
 func TestExtractSpansNilInput(t *testing.T) {
-	spans := extractSpans(nil)
+	spans := extractSpansFixture(nil)
 	if spans != nil {
 		t.Fatalf("expected nil, got %v", spans)
 	}
 }
 
 func TestExtractSpansNoBatches(t *testing.T) {
-	spans := extractSpans(map[string]interface{}{})
+	spans := extractSpansFixture(map[string]interface{}{})
 	if spans != nil {
 		t.Fatalf("expected nil, got %v", spans)
 	}
 }
 
 func TestExtractSpansBatchesWrongType(t *testing.T) {
-	spans := extractSpans(map[string]interface{}{"batches": "not-a-slice"})
+	spans := extractSpansFixture(map[string]interface{}{"batches": "not-a-slice"})
 	if spans != nil {
 		t.Fatalf("expected nil, got %v", spans)
 	}
 }
 
 func TestMapToSpanNodeNil(t *testing.T) {
-	node := mapToSpanNode(nil)
+	node := spanNodeFixture(nil)
 	if node != nil {
 		t.Fatalf("expected nil, got %v", node)
 	}
 }
 
 func TestMapToSpanNodeEmptyID(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{"spanId": ""})
+	node := spanNodeFixture(map[string]interface{}{"spanId": ""})
 	if node != nil {
 		t.Fatalf("expected nil, got %v", node)
 	}
 }
 
 func TestMapToSpanNodeBasic(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{
+	node := spanNodeFixture(map[string]interface{}{
 		"spanId":  "abc123",
 		"traceId": "trace-1",
 		"name":    "test-operation",
@@ -255,7 +325,7 @@ func TestMapToSpanNodeBasic(t *testing.T) {
 }
 
 func TestMapToSpanNodeStatus(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{
+	node := spanNodeFixture(map[string]interface{}{
 		"spanId": "abc123",
 		"status": map[string]interface{}{"code": float64(2)},
 	})
@@ -277,7 +347,7 @@ func TestMapToSpanNodeStatusString(t *testing.T) {
 		{"STATUS_CODE_UNSET", "running"},
 	}
 	for _, tt := range tests {
-		node := mapToSpanNode(map[string]interface{}{
+		node := spanNodeFixture(map[string]interface{}{
 			"spanId": "abc123",
 			"status": map[string]interface{}{"code": tt.code},
 		})
@@ -291,7 +361,7 @@ func TestMapToSpanNodeStatusString(t *testing.T) {
 }
 
 func TestMapToSpanNodeStatusMissingDefaultsRunning(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{"spanId": "abc123"})
+	node := spanNodeFixture(map[string]interface{}{"spanId": "abc123"})
 	if node == nil {
 		t.Fatal("nil node")
 	}
@@ -301,7 +371,7 @@ func TestMapToSpanNodeStatusMissingDefaultsRunning(t *testing.T) {
 }
 
 func TestMapToSpanNodeTimestamps(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{
+	node := spanNodeFixture(map[string]interface{}{
 		"spanId":            "abc123",
 		"startTimeUnixNano": "1000000000",
 		"endTimeUnixNano":   "5000000000",
@@ -318,7 +388,7 @@ func TestMapToSpanNodeTimestamps(t *testing.T) {
 }
 
 func TestMapToSpanNodeAttributes(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{
+	node := spanNodeFixture(map[string]interface{}{
 		"spanId": "abc123",
 		"attributes": []interface{}{
 			map[string]interface{}{
@@ -338,7 +408,7 @@ func TestMapToSpanNodeAttributes(t *testing.T) {
 }
 
 func TestMapToSpanNodeBoolAttribute(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{
+	node := spanNodeFixture(map[string]interface{}{
 		"spanId": "abc123",
 		"attributes": []interface{}{
 			map[string]interface{}{
@@ -358,7 +428,7 @@ func TestMapToSpanNodeBoolAttribute(t *testing.T) {
 }
 
 func TestMapToSpanNodeArrayAttribute(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{
+	node := spanNodeFixture(map[string]interface{}{
 		"spanId": "abc123",
 		"attributes": []interface{}{
 			map[string]interface{}{
@@ -384,7 +454,7 @@ func TestMapToSpanNodeArrayAttribute(t *testing.T) {
 }
 
 func TestMapToSpanNodeArrayAttributeSkipsNonStrings(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{
+	node := spanNodeFixture(map[string]interface{}{
 		"spanId": "abc123",
 		"attributes": []interface{}{
 			map[string]interface{}{
@@ -392,7 +462,6 @@ func TestMapToSpanNodeArrayAttributeSkipsNonStrings(t *testing.T) {
 				"value": map[string]interface{}{
 					"arrayValue": map[string]interface{}{
 						"values": []interface{}{
-							"not-a-map",
 							map[string]interface{}{"intValue": "7"},
 							map[string]interface{}{"stringValue": "go"},
 						},
@@ -421,7 +490,7 @@ func TestMapToSpanNodeIntAttribute(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			node := mapToSpanNode(map[string]interface{}{
+			node := spanNodeFixture(map[string]interface{}{
 				"spanId": "abc123",
 				"attributes": []interface{}{
 					map[string]interface{}{"key": "exit.code", "value": tc.value},
@@ -438,7 +507,7 @@ func TestMapToSpanNodeIntAttribute(t *testing.T) {
 }
 
 func TestMapToSpanNodeUnrepresentableAttributeSkipped(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{
+	node := spanNodeFixture(map[string]interface{}{
 		"spanId": "abc123",
 		"attributes": []interface{}{
 			map[string]interface{}{"key": "empty.array", "value": map[string]interface{}{
@@ -459,7 +528,7 @@ func TestMapToSpanNodeUnrepresentableAttributeSkipped(t *testing.T) {
 }
 
 func TestParseSpanEvents(t *testing.T) {
-	node := mapToSpanNode(map[string]interface{}{
+	node := spanNodeFixture(map[string]interface{}{
 		"spanId": "abc123",
 		"events": []interface{}{
 			map[string]interface{}{
@@ -503,13 +572,13 @@ func TestParseSpanEventsMalformed(t *testing.T) {
 		{"bad timestamp", []interface{}{map[string]interface{}{"name": "x", "timeUnixNano": "not-a-number"}}},
 		{"bad attribute", []interface{}{map[string]interface{}{
 			"name":       "x",
-			"attributes": []interface{}{"nope", map[string]interface{}{"key": "k"}},
+			"attributes": []interface{}{map[string]interface{}{"key": "k"}},
 		}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// Must not panic.
-			got := parseSpanEvents(tc.raw)
+			got := parseSpanEventsFixture(tc.raw)
 			if tc.name == "bad timestamp" || tc.name == "bad attribute" {
 				if len(got) != 1 {
 					t.Fatalf("events = %d, want 1 (malformed fields skipped)", len(got))
@@ -524,8 +593,7 @@ func TestParseSpanEventsMalformed(t *testing.T) {
 }
 
 func TestReconstructEmptyTrace(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{})
+	info := reconstructFixture(map[string]interface{}{})
 	if info == nil {
 		t.Fatal("nil trace info")
 	}
@@ -535,8 +603,7 @@ func TestReconstructEmptyTrace(t *testing.T) {
 }
 
 func TestReconstructWithRoot(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -583,8 +650,7 @@ func TestReconstructWithRoot(t *testing.T) {
 }
 
 func TestReconstructMergesDuplicateSpans(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -689,8 +755,7 @@ func TestReconstructMergesDuplicateSpanEvents(t *testing.T) {
 			for _, s := range tc.order {
 				spans = append(spans, s)
 			}
-			r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-			info := r.reconstruct("test-trace", map[string]interface{}{
+			info := reconstructFixture(map[string]interface{}{
 				"batches": []interface{}{
 					map[string]interface{}{
 						"scopeSpans": []interface{}{
@@ -714,8 +779,7 @@ func TestReconstructMergesDuplicateSpanEvents(t *testing.T) {
 }
 
 func TestTraceDurationMSAcrossSpans(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -759,8 +823,7 @@ func TestTraceDurationMSAcrossSpans(t *testing.T) {
 // A failed child must not finalise the trace while the root span is still
 // running: sibling steps may still be in flight, so the trace stays "running".
 func TestTraceStatusRunningWithFailedChild(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -797,8 +860,7 @@ func TestTraceStatusRunningWithFailedChild(t *testing.T) {
 
 // When the root span itself finishes with an error the trace is failed.
 func TestTraceStatusFailedRoot(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -827,8 +889,7 @@ func TestTraceStatusFailedRoot(t *testing.T) {
 }
 
 func TestReconstructPicksEarliestParentlessAsRoot(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -867,8 +928,7 @@ func TestReconstructPicksEarliestParentlessAsRoot(t *testing.T) {
 }
 
 func TestReconstructTieBreakByChildCount(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -915,8 +975,7 @@ func TestReconstructTieBreakByChildCount(t *testing.T) {
 }
 
 func TestReconstructMergesParentPresentButEmpty(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -1249,7 +1308,7 @@ func TestMapToSpanNodeEndTimeStatus(t *testing.T) {
 			if tc.endNano != "" {
 				m["endTimeUnixNano"] = tc.endNano
 			}
-			node := mapToSpanNode(m)
+			node := spanNodeFixture(m)
 			if node == nil {
 				t.Fatal("nil node")
 			}
@@ -1268,8 +1327,7 @@ func TestMapToSpanNodeEndTimeStatus(t *testing.T) {
 // in a later batch). The child must nest under its parent in the tree, and the
 // trace root must stay the outer span (changelog 1.0, entry 30; ADR-061 G5).
 func TestOrphanAdoptionNestedPipeline(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{
@@ -1335,8 +1393,7 @@ func TestAttachDeferredReparentsLateParent(t *testing.T) {
 // cache hits (dagger.io/dag.cached) survives reconstruction as "true" — the
 // evidence the shared-cache proofs (entries 1, 9, 38) assert against.
 func TestCachedAttributeIngest(t *testing.T) {
-	r := &SpanTreeReconstructor{tempoURL: "http://tempo:3200"}
-	info := r.reconstruct("test-trace", map[string]interface{}{
+	info := reconstructFixture(map[string]interface{}{
 		"batches": []interface{}{
 			map[string]interface{}{
 				"scopeSpans": []interface{}{

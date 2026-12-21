@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +23,21 @@ const (
 	// the slowest plausible steps without approaching the job timeout.
 	scenarioTimeout = 20 * time.Minute
 	podWaitTimeout  = 10 * time.Minute
+
+	// bootstrapOrg is the slug of the bootstrap organization created by
+	// EnsureBootstrap (domain.DefaultOrgName).
+	bootstrapOrg = "default"
+	// writeInterval is the cadence of one group create+delete pair in the
+	// E2E-10/E2E-11 write loops, matching the 250ms live rollout write loop
+	// (plan §6).
+	writeInterval = 250 * time.Millisecond
+	// electionFailoverBound is the E2E-11 budget for observing a new leader
+	// after a hard leader kill: 3x the 2s election timeout at the default
+	// performanceMultiplier 2.0 (hashicorp raft base 1s x 2). Followers start
+	// an election 2-4s after the last heartbeat (randomized heartbeat timer
+	// in [HeartbeatTimeout, 2xHeartbeatTimeout]), so 6s leaves roughly 2s of
+	// margin for the election RTT and status observation latency.
+	electionFailoverBound = 6 * time.Second
 )
 
 // TestRaftStatefulSetLifecycle is the real-Kubernetes gate. It runs only when
@@ -49,6 +66,12 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 	if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {
 		t.Fatalf("initial install: %v", err)
 	}
+
+	// E2E-10/E2E-11 authenticate as the first-boot admin. The generated
+	// password exists only on the pod that created the user, and a later PVC
+	// replacement (E2E-3) wipes that pod's volume, so read it now while every
+	// pod still shares the fresh install.
+	adminPassword, adminPasswordErr := c.BootstrapAdminPassword(ctx)
 
 	t.Run("E2E-1 fresh install", func(t *testing.T) {
 		runWithTimeout(t, func(ctx context.Context) {
@@ -96,6 +119,12 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 				}
 				assertClusterIDStable(t, ctx, c)
 			}
+		})
+	})
+
+	t.Run("E2E-12 ValidatingAdmissionPolicy server dry-run", func(t *testing.T) {
+		runWithTimeout(t, func(ctx context.Context) {
+			assertVAPServerDryRun(t, ctx, c)
 		})
 	})
 
@@ -185,6 +214,193 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 		})
 	})
 
+	t.Run("E2E-8 scale-down reaping and retained-PVC rejoin", func(t *testing.T) {
+		runWithTimeoutBudget(t, 30*time.Minute, func(ctx context.Context) {
+			// 3 -> 1: the survivor must observe each removed ordinal leave the
+			// committed configuration (never a local self-removal), and the
+			// retained PVCs must clean-rejoin from their tombstones on the way
+			// back up.
+			if err := c.Scale(ctx, 1); err != nil {
+				t.Fatalf("scale to 1: %v", err)
+			}
+			if err := c.WaitReady(ctx, 1, podWaitTimeout); err != nil {
+				t.Fatalf("ready at replicas=1: %v", err)
+			}
+			// The survivor must prove committed absence of the removed voters,
+			// never shrink the configuration optimistically.
+			assertVoterCount(t, ctx, c, 1)
+			if err := c.Scale(ctx, 3); err != nil {
+				t.Fatalf("scale back to 3: %v", err)
+			}
+			if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {
+				t.Fatalf("ready after retained-PVC rejoin: %v", err)
+			}
+			assertVoterCount(t, ctx, c, 3)
+			assertClusterIDStable(t, ctx, c)
+		})
+	})
+
+	t.Run("E2E-9 removal catch-up and committed membership metrics", func(t *testing.T) {
+		runWithTimeout(t, func(ctx context.Context) {
+			// The leader must expose committed membership evidence and the
+			// effective reap threshold. Both are authoritative upstream; a zero
+			// committed evidence value would freeze removal/drain/reaping.
+			out, err := c.Run(ctx, "kubectl", "get", "pods", "-n", c.Namespace,
+				"-l", "app.kubernetes.io/component=supervisor",
+				"-o", "jsonpath={.items[*].metadata.name}")
+			if err != nil {
+				t.Fatalf("list supervisor pods: %v", err)
+			}
+			pods := strings.Fields(out)
+			if len(pods) == 0 {
+				t.Fatal("no supervisor pods found")
+			}
+			sawCommitted := false
+			for _, pod := range pods {
+				metrics, err := c.Run(ctx, "kubectl", "exec", "-n", c.Namespace, pod, "--",
+					"wget", "--no-check-certificate", "-qO-", "https://127.0.0.1:8080/metrics")
+				if err != nil {
+					t.Logf("scrape %s skipped: %v", pod, err)
+					continue
+				}
+				if strings.Contains(metrics, "dagger_kubernetes_raft_committed_configuration_available 1") {
+					sawCommitted = true
+				}
+				if strings.Contains(metrics, "dagger_kubernetes_raft_removal_target_not_caught_up_total") {
+					// Present means the counter exists; a rising value during a
+					// healthy rollout would be investigated separately.
+					continue
+				}
+			}
+			if !sawCommitted {
+				t.Fatal("no supervisor pod reports dagger_kubernetes_raft_committed_configuration_available 1")
+			}
+		})
+	})
+
+	t.Run("E2E-10 zero-outage write loop across a rollout restart", func(t *testing.T) {
+		if adminPasswordErr != nil {
+			t.Skipf("E2E-10 requires the bootstrap admin password: %v", adminPasswordErr)
+		}
+		runWithTimeoutBudget(t, 30*time.Minute, func(ctx context.Context) {
+			access := setupControlAccess(t, ctx, c, adminPassword)
+			loop := rafthelpers.StartWriteLoop(ctx, access, bootstrapOrg, "e2e-write-rollout", writeInterval)
+			defer loop.Stop()
+			if !loop.WaitFirstSuccess(ctx, 30*time.Second) {
+				t.Fatal("write loop produced no successful create+delete pair before the rollout; the scenario would measure nothing")
+			}
+			t.Logf("write loop warm; running rollout restart under continuous %s create+delete load", writeInterval)
+			if _, err := c.Run(ctx, "kubectl", "rollout", "restart", "statefulset/e2e-dagger-kubernetes", "-n", c.Namespace); err != nil {
+				t.Fatalf("rollout restart: %v", err)
+			}
+			if _, err := c.Run(ctx, "kubectl", "rollout", "status", "statefulset/e2e-dagger-kubernetes",
+				"-n", c.Namespace, "--timeout=15m"); err != nil {
+				t.Fatalf("rollout status: %v", err)
+			}
+			if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {
+				t.Fatalf("ready after rollout restart: %v", err)
+			}
+			// Quiesce: keep writing while endpoint propagation and FSM apply
+			// settle, so the loop is stopped only once the cluster is back to
+			// the steady state a client would see.
+			if !sleepContext(ctx, 5*time.Second) {
+				t.Fatalf("scenario context expired during quiesce: %v", ctx.Err())
+			}
+			records := loop.Stop()
+
+			// No election window in this scenario: every failed write counts.
+			var failures []rafthelpers.WriteRecord
+			for i := range records {
+				if !records[i].OK() {
+					failures = append(failures, records[i])
+				}
+			}
+			t.Logf("E2E-10 write loop: %d attempts, %d failed", len(records), len(failures))
+			for i := range failures {
+				t.Errorf("write failed during rollout restart: %s", formatWriteFailure(&failures[i]))
+			}
+			assertNoLeftoverWriteGroups(t, ctx, access, records, time.Time{}, time.Time{})
+		})
+	})
+
+	t.Run("E2E-11 leader-kill failover", func(t *testing.T) {
+		if adminPasswordErr != nil {
+			t.Skipf("E2E-11 requires the bootstrap admin password: %v", adminPasswordErr)
+		}
+		runWithTimeoutBudget(t, 30*time.Minute, func(ctx context.Context) {
+			access := setupControlAccess(t, ctx, c, adminPassword)
+
+			// Identify the leader through the real status API. The
+			// dagger-kubernetes.io/raft-leader pod label is intentionally
+			// absent, so raft.leader_id (the StatefulSet pod name) is the
+			// authoritative source.
+			leader, err := waitForLeader(ctx, access, 30*time.Second)
+			if err != nil {
+				t.Fatalf("identify current leader: %v", err)
+			}
+			t.Logf("current leader: %s", leader)
+
+			loop := rafthelpers.StartWriteLoop(ctx, access, bootstrapOrg, "e2e-write-failover", writeInterval)
+			defer loop.Stop()
+			if !loop.WaitFirstSuccess(ctx, 30*time.Second) {
+				t.Fatal("write loop produced no successful create+delete pair before the kill; the scenario would measure nothing")
+			}
+
+			// Force-kill without grace: a graceful delete would exercise the
+			// drain handoff (already covered by E2E-10's rollout restart, which
+			// recycles every pod including the leader); only a hard kill proves
+			// the election path and the performanceMultiplier failover budget.
+			killAt := time.Now()
+			if _, err := c.Run(ctx, "kubectl", "delete", "pod", leader, "-n", c.Namespace,
+				"--force", "--grace-period=0", "--wait=false"); err != nil {
+				t.Fatalf("delete leader pod %s: %v", leader, err)
+			}
+
+			newLeader, observedAt, err := waitForNewLeader(ctx, access, leader, 45*time.Second)
+			if err != nil {
+				t.Fatalf("no new leader observed after killing %s: %v", leader, err)
+			}
+			failover := observedAt.Sub(killAt)
+			t.Logf("new leader %s observed %.2fs after the kill", newLeader, failover.Seconds())
+
+			// Keep writing through the rejoin so post-window recovery is
+			// measured, then require full cluster health before judging.
+			if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {
+				t.Fatalf("cluster not healthy after leader kill: %v", err)
+			}
+			if !sleepContext(ctx, 5*time.Second) {
+				t.Fatalf("scenario context expired during quiesce: %v", ctx.Err())
+			}
+			records := loop.Stop()
+
+			inside, outside := classifyFailures(records, killAt, observedAt)
+			windowAttempts := 0
+			for i := range records {
+				if records[i].Overlaps(killAt, observedAt) {
+					windowAttempts++
+				}
+			}
+			t.Logf("E2E-11 write loop: %d attempts (%d overlapping the election window); window (kill -> new leader observed) %.2fs; %d failed inside (tolerated), %d outside",
+				len(records), windowAttempts, failover.Seconds(), len(inside), len(outside))
+			for i := range inside {
+				t.Logf("write failed inside the election window (tolerated): %s", formatWriteFailure(&inside[i]))
+			}
+			for i := range outside {
+				t.Errorf("write failed outside the election window: %s", formatWriteFailure(&outside[i]))
+			}
+			if failover > electionFailoverBound {
+				t.Errorf("new leader observed %.2fs after the kill, exceeding the %s bound (3x election timeout at performanceMultiplier 2.0)",
+					failover.Seconds(), electionFailoverBound)
+			}
+			if !hasSuccessfulWriteAfter(records, observedAt) {
+				t.Errorf("no successful write after the new leader was observed; writes did not resume")
+			}
+			assertNoLeftoverWriteGroups(t, ctx, access, records, killAt, observedAt)
+			assertVoterCount(t, ctx, c, 3)
+			assertClusterIDStable(t, ctx, c)
+		})
+	})
+
 	t.Run("E2E-7 previous chart upgrade fixture", func(t *testing.T) {
 		previous := os.Getenv("E2E_PREVIOUS_CHART_DIR")
 		if previous == "" {
@@ -192,15 +408,16 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 		}
 		runWithTimeout(t, func(ctx context.Context) {
 			// Install the previous chart first, establish a healthy settled
-			// SharedCA keyring, then upgrade to this build SharedCA-first.
-			args := []string{
-				"upgrade", "--install", c.Release, previous,
-				"--namespace", c.Namespace,
-				"--set", "supervisor.replicaCount=3",
-				"--set", "supervisor.config.raft.tls.pkiMode=shared-ca",
-			}
-			if _, err := c.Helm(ctx, args...); err != nil {
-				t.Fatalf("install previous chart: %v", err)
+			// SharedCA keyring, then upgrade to this build SharedCA-first. Use
+			// the same local image, DNS and install settings on both sides:
+			// the previous chart's defaults point at a released GHCR image and
+			// k3s DNS, which are not valid inside the disposable kind cluster.
+			currentChartDir := c.ChartDir
+			c.ChartDir = previous
+			previousInstallErr := c.Install(ctx, image, "--set", "supervisor.config.raft.tls.pkiMode=shared-ca")
+			c.ChartDir = currentChartDir
+			if previousInstallErr != nil {
+				t.Fatalf("install previous chart: %v", previousInstallErr)
 			}
 			if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {
 				t.Fatalf("previous chart not healthy: %v", err)
@@ -214,6 +431,128 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 			assertClusterIDStable(t, ctx, c)
 		})
 	})
+}
+
+// raftChartGuardContract proves the chart refuses to render deployments the
+// StatefulSet lifecycle cannot survive, and that the Raft bootstrap-Secret
+// admission guard is on by default. It runs without a cluster: the contract is
+// enforced at render time, before anything reaches the API server.
+func TestRaftChartGuardContract(t *testing.T) {
+	chartDir := filepath.Join("..", "..", "deploy", "helm", "dagger-kubernetes")
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not installed; skipping the chart render contract")
+	}
+	const apiVersions = "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy"
+	render := func(t *testing.T, args ...string) (string, error) {
+		t.Helper()
+		base := make([]string, 0, 5+len(args))
+		base = append(base, "template", "e2e", chartDir, "--namespace", "e2e")
+		cmd := exec.Command(helm, append(base, args...)...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	t.Run("admission guard and TLS mandatory render", func(t *testing.T) {
+		out, err := render(t, "--api-versions", apiVersions)
+		if err != nil {
+			t.Fatalf("guarded render failed: %v\n%s", err, out)
+		}
+		for _, want := range []string{
+			"kind: ValidatingAdmissionPolicy",
+			"kind: ValidatingAdmissionPolicyBinding",
+			"e2e-dagger-kubernetes-e2e-raft-secret-create",
+			"e2e-dagger-kubernetes-raft-ca",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("guarded render missing %q", want)
+			}
+		}
+	})
+
+	t.Run("guard fails closed without its API", func(t *testing.T) {
+		out, err := render(t)
+		if err == nil {
+			t.Fatalf("render without the admission API must fail:\n%s", out)
+		}
+		if !strings.Contains(out, "ValidatingAdmissionPolicy") {
+			t.Fatalf("render error should name the missing admission API: %s", out)
+		}
+	})
+
+	t.Run("plaintext Raft is rejected", func(t *testing.T) {
+		out, err := render(t, "--api-versions", apiVersions, "--set", "supervisor.config.raft.tls.enabled=false")
+		if err == nil {
+			t.Fatalf("plaintext Raft must not render:\n%s", out)
+		}
+		if !strings.Contains(out, "raft.tls.enabled must be true") {
+			t.Fatalf("render error = %s, want the TLS-mandatory message", out)
+		}
+	})
+
+	t.Run("reap threshold must not outrun the grace period", func(t *testing.T) {
+		out, err := render(t, "--api-versions", apiVersions, "--set", "supervisor.config.raft.autopilot.desiredPeerReapAfter=30s")
+		if err == nil {
+			t.Fatalf("a 30s reap threshold at 60s grace must not render:\n%s", out)
+		}
+		if !strings.Contains(out, "must be at least 2x") {
+			t.Fatalf("render error = %s, want the 2x-grace message", out)
+		}
+	})
+}
+
+// assertVAPServerDryRun applies the chart-rendered ValidatingAdmissionPolicy and
+// its binding with --dry-run=server, i.e. through the API server's real CEL
+// compiler. A render-only check cannot catch a CEL rejection (the rev-200
+// regression used the has() macro, which the API server refuses while Helm
+// happily renders it): only server-side dry-run exercises compilation.
+func assertVAPServerDryRun(t *testing.T, ctx context.Context, c *rafthelpers.Cluster) {
+	t.Helper()
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not installed; skipping the admission server dry-run")
+	}
+	const apiVersions = "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy"
+	rendered, err := exec.Command(helm, "template", c.Release, c.ChartDir,
+		"--namespace", c.Namespace, "--api-versions", apiVersions).CombinedOutput()
+	if err != nil {
+		t.Fatalf("render chart for the admission dry-run: %v\n%s", err, rendered)
+	}
+
+	var docs []string
+	var current strings.Builder
+	for _, line := range strings.Split(string(rendered), "\n") {
+		if strings.HasPrefix(line, "---") {
+			if current.Len() > 0 {
+				docs = append(docs, current.String())
+				current.Reset()
+			}
+			continue
+		}
+		current.WriteString(line)
+		current.WriteString("\n")
+	}
+	if current.Len() > 0 {
+		docs = append(docs, current.String())
+	}
+
+	var admission []string
+	for _, doc := range docs {
+		if strings.Contains(doc, "kind: ValidatingAdmissionPolicy") {
+			admission = append(admission, doc)
+		}
+	}
+	if len(admission) != 2 {
+		t.Fatalf("rendered %d ValidatingAdmissionPolicy/Binding documents, want 2", len(admission))
+	}
+
+	path := filepath.Join(t.TempDir(), "raft-admission.yaml")
+	if err := os.WriteFile(path, []byte(strings.Join(admission, "\n---\n")), 0o600); err != nil {
+		t.Fatalf("write rendered admission manifest: %v", err)
+	}
+	if out, err := c.Run(ctx, "kubectl", "apply", "--dry-run=server", "-f", path); err != nil {
+		t.Fatalf("the API server rejected the rendered ValidatingAdmissionPolicy (CEL compile failed): %v\n%s", err, out)
+	}
 }
 
 // installLogLine is the subset of the supervisor's JSON log line emitted on
@@ -316,5 +655,175 @@ func assertClusterIDStable(t *testing.T, ctx context.Context, c *rafthelpers.Clu
 	}
 	if strings.TrimSpace(out) == "" {
 		t.Fatal("cluster-id is missing from the Raft Secret")
+	}
+}
+
+// setupControlAccess exposes the control Service on a NodePort and returns an
+// authenticated path to it, restoring the Service to ClusterIP when the
+// subtest ends.
+func setupControlAccess(t *testing.T, ctx context.Context, c *rafthelpers.Cluster, adminPassword string) *rafthelpers.ControlAccess {
+	t.Helper()
+	baseURL, restore, err := c.ExposeControlService(ctx)
+	if err != nil {
+		t.Fatalf("expose control service: %v", err)
+	}
+	t.Cleanup(func() { restore(context.Background()) })
+	access, err := rafthelpers.NewControlAccess(ctx, baseURL, "admin", adminPassword)
+	if err != nil {
+		t.Fatalf("authenticate as bootstrap admin: %v", err)
+	}
+	return access
+}
+
+// waitForLeader polls the real status API until it reports a leader. The
+// status route is served locally by any pod, so polls stay fast even while
+// the cluster has no leader.
+func waitForLeader(ctx context.Context, access *rafthelpers.ControlAccess, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		st, err := access.RaftStatus(pollCtx)
+		cancel()
+		if err == nil && st.LeaderID != "" {
+			return st.LeaderID, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return "", fmt.Errorf("no leader reported within %s", timeout)
+}
+
+// waitForNewLeader polls the status API until it reports a leader different
+// from oldLeader, returning the new leader ID and the observation time.
+func waitForNewLeader(ctx context.Context, access *rafthelpers.ControlAccess, oldLeader string, timeout time.Duration) (string, time.Time, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		st, err := access.RaftStatus(pollCtx)
+		cancel()
+		if err == nil && st.LeaderID != "" && st.LeaderID != oldLeader {
+			return st.LeaderID, time.Now(), nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", time.Time{}, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return "", time.Time{}, fmt.Errorf("no new leader within %s of killing %s", timeout, oldLeader)
+}
+
+// classifyFailures splits failed writes into those overlapping the election
+// window [winStart, winEnd] (tolerated and reported separately) and those
+// outside it (assertion failures). A zero winStart means "no window": every
+// failure is outside. A write in flight when the window opened counts as
+// inside even when it finished after the window closed.
+func classifyFailures(records []rafthelpers.WriteRecord, winStart, winEnd time.Time) (inside, outside []rafthelpers.WriteRecord) {
+	for i := range records {
+		if records[i].OK() {
+			continue
+		}
+		if !winStart.IsZero() && records[i].Overlaps(winStart, winEnd) {
+			inside = append(inside, records[i])
+		} else {
+			outside = append(outside, records[i])
+		}
+	}
+	return inside, outside
+}
+
+func formatWriteFailure(r *rafthelpers.WriteRecord) string {
+	return fmt.Sprintf("seq=%d op=%s group=%s start=%s duration=%s status=%d err=%q body=%q",
+		r.Seq, r.Op, r.Group, r.Start.Format("15:04:05.000"),
+		r.End.Sub(r.Start).Round(time.Millisecond), r.Status, r.Err, r.Body)
+}
+
+// hasSuccessfulWriteAfter reports whether any write completed successfully
+// after ts, proving the write path recovered.
+func hasSuccessfulWriteAfter(records []rafthelpers.WriteRecord, ts time.Time) bool {
+	for i := range records {
+		if records[i].OK() && records[i].End.After(ts) {
+			return true
+		}
+	}
+	return false
+}
+
+// assertNoLeftoverWriteGroups verifies that no e2e-write-* group outlives the
+// write loop. The list is polled for up to 30s because a delete that returned
+// 204 has already committed on the leader, but a follower serving the list may
+// not have applied it yet (FSM apply is asynchronous and the Service routes
+// each list to a random pod); a genuine orphan — a create that committed while
+// its response was lost, or whose delete failed — never disappears, so polling
+// waits out apply lag without retrying away real orphans. Every remaining
+// leftover is classified from the write records and deleted (404-tolerant) so
+// later scenarios start clean.
+func assertNoLeftoverWriteGroups(t *testing.T, ctx context.Context, access *rafthelpers.ControlAccess, records []rafthelpers.WriteRecord, winStart, winEnd time.Time) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	var leftovers []rafthelpers.GroupRow
+	for {
+		groups, err := access.ListGroups(ctx, bootstrapOrg)
+		if err != nil {
+			t.Errorf("list groups for the leftover check: %v", err)
+			return
+		}
+		leftovers = leftovers[:0]
+		for _, g := range groups {
+			if strings.HasPrefix(g.Name, "e2e-write-") {
+				leftovers = append(leftovers, g)
+			}
+		}
+		if len(leftovers) == 0 || time.Now().After(deadline) {
+			break
+		}
+		if !sleepContext(ctx, time.Second) {
+			t.Errorf("scenario context expired during the leftover settle window: %v", ctx.Err())
+			return
+		}
+	}
+
+	creates := make(map[string]rafthelpers.WriteRecord)
+	deletes := make(map[string]rafthelpers.WriteRecord)
+	for i := range records {
+		switch records[i].Op {
+		case "create":
+			creates[records[i].Group] = records[i]
+		case "delete":
+			deletes[records[i].Group] = records[i]
+		}
+	}
+	for _, g := range leftovers {
+		create, created := creates[g.Name]
+		del, deleted := deletes[g.Name]
+		switch {
+		case !created:
+			t.Errorf("leftover group %s (%s) has no create record in this scenario's write loop", g.Name, g.ID)
+		case deleted && del.OK():
+			t.Errorf("leftover group %s (%s) is still listed after its delete returned 204: a follower read lagged past the 30s settle window", g.Name, g.ID)
+		case !winStart.IsZero() && create.Overlaps(winStart, winEnd):
+			t.Logf("leftover group %s (%s): create overlapped the election window and its delete did not succeed; tolerated orphan inside the window", g.Name, g.ID)
+		default:
+			t.Errorf("leftover group %s (%s) outside the election window: orphan commit (create response lost) or failed delete", g.Name, g.ID)
+		}
+		delCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := access.DeleteGroup(delCtx, bootstrapOrg, g.ID)
+		cancel()
+		if err != nil && !strings.Contains(err.Error(), "returned 404") {
+			t.Errorf("cleanup delete of leftover group %s: %v", g.Name, err)
+		}
+	}
+}
+
+// sleepContext sleeps for d, returning false when ctx expires first.
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
 	}
 }

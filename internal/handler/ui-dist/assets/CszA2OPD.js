@@ -1,0 +1,1 @@
+import{g as e,vn as t}from"./B8D2lM98.js";import{i as n}from"./CeYKV_b_.js";function r(){let r=t();return{primitiveElement:r,currentElement:e(()=>[`#text`,`#comment`].includes(r.value?.$el.nodeName)?r.value?.$el.nextElementSibling:n(r))}}export{r as t};

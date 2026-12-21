@@ -78,3 +78,7 @@ the decision.
 | 068  | [Trace-scoped log window, sliced Loki scans, and timeout ordering](ADR-068-trace-scoped-log-window-and-timeout-ordering.md) |
 | 069  | [Bounded fill and honest counts for trace log search](ADR-069-bounded-trace-log-search-fill.md) |
 | 070  | [Tempo per-trace size bound and duration truth for oversized traces](ADR-070-tempo-trace-size-and-duration-policy.md) |
+| 071  | [go-raft v1.1.2 lifecycle integration (bootstrap, rolling update, self-managed TLS rotation)](ADR-071-go-raft-v1-1-2-lifecycle-integration.md) |
+| 072  | [Raft production hardening (verified handoff, forward idempotency, liveness watchdog, quorum guard)](ADR-072-raft-production-hardening.md) |
+| 073  | [HA follower→leader forward must not cut slow leader-pinned writes](ADR-073-ha-forward-slow-leader-writes.md) |
+| 074  | [Telemetry attribute filtering, bounded trace read path, and honest user signal (exec entrypoint + cache-mount sharing view-model)](ADR-074-telemetry-filtering-and-bounded-read-path.md) |
