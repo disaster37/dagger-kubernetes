@@ -52,7 +52,7 @@ The full 62-row matrix is maintained in the plan document
 | WS-3 | 13 | S2 | Smart checks (`--since`) unreachable from the platform | **Implemented.** `checks.affected_only` (default false); `WebhookEvent.BeforeSHA` + `CheckRunRecord.BeforeSHA`; forge parsers populate before-SHA; dispatch appends `since=<sha>` filter; runner passes filters to both `check -l` and `check <name>`. |
 | WS-4 | 18 | S2 | Cache-volume carry-over protocol unknown until captured | **Partially implemented.** Unknown-type robustness test added (conn already tolerates unknown types via error-reply). Protocol capture (step 0) requires a live v1.0.0 engine pair — pending. |
 | WS-5 | 37 | S3 | New `dag://#Provider.marker` link form rejected by descriptor parsing | **No code change needed.** `artifactFromFilters` already accepts any `dag://` prefix. Tests added proving both forms pass through verbatim. |
-| WS-6 | 62 | S1 | Adopting v1.0.0 without verification risks silent connect-path break | **V1 capture PASSED** (2026-12-22). Pin bump ready but not executed (requires live engine connection for codegen regen + dep resolution). |
+| WS-6 | 62 | S1 | Adopting v1.0.0 without verification risks silent connect-path break | **Local CLI inspection only** (2026-12-22, v1.0.0 binary fdc58037): commands/flags confirmed present. Live env-continuity capture NOT performed — no valid `DAGGER_CLOUD_TOKEN` was available at implementation time. Pin bump not executed. |
 
 ### WS-1 — Engine pod termination grace (row 47)
 
@@ -88,9 +88,10 @@ preserved). When enabled and a push webhook carries a before-SHA:
 `CheckRunFilters.Since` maps to the canonical `since=<sha>` filter via
 `NormalizeCheckFilters`; `since=<40-hex-sha>` passes `checkFilterRe` unchanged.
 
-**V1 capture finding:** `--since REV` is a global OPTION on `dagger check`,
-applying to both run and `-l`. Help text: "Only the checks affected by the
-changes since the merge base of REV and HEAD, and by your uncommitted changes."
+**Local help-text finding** (v1.0.0 binary, `dagger check --help`, no engine
+session): `--since REV` is a global OPTION on `dagger check`, applying to both
+run and `-l`. Help text: "Only the checks affected by the changes since the
+merge base of REV and HEAD, and by your uncommitted changes."
 
 **Edge cases:** branch creation (all-zero before) → full run; force-push →
 upstream plans "before and with the change" (trusted); PR events (no before) →
@@ -117,28 +118,34 @@ canonical `dag://#Provider.marker` forms pass through verbatim. Table tests
 
 ### WS-6 — v1.0.0 adoption (row 62)
 
-**V1 env-continuity capture PASSED (2026-12-22).** The v1.0.0 CLI
-(commit fdc58037, linux/amd64) was verified against the live instance:
+**V1 env-continuity capture: NOT performed against the live instance.** No
+valid `DAGGER_CLOUD_TOKEN` was available during the implementation session
+(2026-12-22), so no live session could be opened and none of the env vars
+could be proven honored end-to-end against a running platform. What was
+actually done, and is claimed here as such, is a **local CLI inspection** of
+the v1.0.0 binary (commit fdc58037, linux/amd64, no engine session):
 
-- `_EXPERIMENTAL_DAGGER_RUNNER_HOST` — **honored** (shown in `dagger version`
-  output as `runner-host: dagger-cloud://self`)
-- `DAGGER_CLOUD_URL` — **accepted**
-- `DAGGER_CLOUD_TOKEN` — **accepted**
-- `OTEL_EXPORTER_OTLP_TRACES_LIVE=1` — **accepted**
+- `dagger version` prints a `runner-host:` line — this is a **local echo of
+  the env/config value**, not evidence the live instance honors it (verified:
+  the line tracks `_EXPERIMENTAL_DAGGER_RUNNER_HOST` and defaults to
+  `image://registry.dagger.io/engine:v1.0.0` when unset)
 - `dagger check` — **exists** with `--since REV`, `--changed PATH`,
-  `--uncommitted`, `--stop-timeout DURATION`
+  `--uncommitted`, `--stop-timeout DURATION` (from `--help`)
 - `dagger check -l` — **exists**, same options
-- `dagger call` — **exists** (dynamic command)
-- `dagger trace` — **exists**
-- `dagger cloud` — **exists** with subcommands
-- `dagger shell` — **exists**
+- `dagger call`, `dagger trace`, `dagger cloud`, `dagger shell` — **exist**
+  (from `--help`)
+- `DAGGER_CLOUD_URL` / `DAGGER_CLOUD_TOKEN` / `OTEL_EXPORTER_OTLP_TRACES_LIVE`
+  — the CLI accepts these vars locally; acceptance is not live verification
 
-**Pin bump status:** ready but not executed. The pin bump
-(`dagger/dagger.json` engineVersion → v1.0.0, codegen regen, go directive,
-`.github/workflows/ci.yml` DAGGER_VERSION, DAGGER.md) requires a live engine
-connection with valid credentials for `dagger generate` codegen regen and
-`disaster37/dagger-library-go` dep resolution against the v1.0.0 schema. This
-was not available during the implementation session.
+**Live capture status: pending.** The blocking V1 capture (v1.0.0 CLI against
+a live instance with a valid token: env vars honored, `check`/`check -l`/
+`call`/`trace`/`shell` exercised end-to-end, recorded in `AGENTS.local.md` §3)
+must run before any pin bump. **Pin bump status: not executed and still
+gated on the live V1 capture.** The pin bump (`dagger/dagger.json`
+engineVersion → v1.0.0, codegen regen, go directive, `.github/workflows/ci.yml`
+DAGGER_VERSION, DAGGER.md) additionally requires a live engine connection for
+`dagger generate` codegen regen and `disaster37/dagger-library-go` dep
+resolution against the v1.0.0 schema.
 
 ### Cold-cache rollout note (rows 8/18/33)
 
@@ -152,8 +159,9 @@ versions back to recover a warm cache. Deploy notes must record this so
 ### Unobservable list
 
 - Rows 2, 10, 11, 25–32, 38–46, 48–53, 56–61: engine/CLI-internal changes with
-  no platform-visible surface. Verified by the V1 capture (commands exist,
-  env vars honored) and existing test coverage.
+  no platform-visible surface. Commands/flags confirmed present by local v1.0.0
+  CLI inspection (2026-12-22); env-var honoring against the live instance is
+  NOT yet verified (live V1 capture pending); existing test coverage unchanged.
 - Rows 3–7, 12, 15, 19, 36, 54, 55: NO-OP-BY-DESIGN (SDK publishing,
   alternative engine drivers, Doppler, catwalk, CLI UX).
 
@@ -162,8 +170,11 @@ versions back to recover a warm cache. Deploy notes must record this so
 - Fleet scale-down no longer cuts engine cache saves (WS-1).
 - Runner cancellation allows the CLI's graceful interrupt (WS-2).
 - Smart checks reduce wasted compute on no-op pushes (WS-3, opt-in).
-- The platform is verified compatible with the v1.0.0 CLI (WS-6 V1 capture).
-- The v1.0.0 pin bump is unblocked from the V1-capture gate; execution pending
-  live engine access for codegen.
+- The v1.0.0 CLI's local surface (commands and flags our runners use) was
+  inspected and matches expectations (WS-6, local inspection only). Live
+  compatibility of the connect path (env vars honored end-to-end) is **not
+  yet verified** — the V1 capture requires a valid token and remains pending.
+- The v1.0.0 pin bump remains **blocked on the live V1 capture** plus live
+  engine access for codegen; it was not executed in this changeset.
 - WS-4 protocol capture and V2–V6 live proofs remain pending live-cluster
   verification with valid credentials.

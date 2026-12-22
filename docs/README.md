@@ -3801,7 +3801,7 @@ v1.0.0-beta.20) and
 | v0.19.0 – v0.21.7 | admitted | version gate; runner/env plumbing unchanged |
 | v0.21.8 – v0.21.10 | admitted, fully supported | version gate, silent sessions, `--x-release` host preservation, multi-column `check -l`, idle scale-down guard |
 | v1.0.0-beta.1 – v1.0.0-beta.20 | admitted, supported with documented NO-OPs | per-test results, typed filters, nested traces, progress spans, workspace discovery, Cloud GraphQL parity |
-| v1.0.0-beta.30 – v1.0.0 | admitted, supported | V1 env-continuity capture passed (2026-12-22): `_EXPERIMENTAL_DAGGER_RUNNER_HOST`, `DAGGER_CLOUD_URL`, `DAGGER_CLOUD_TOKEN` honored; `check`, `check -l`, `call`, `trace`, `cloud`, `shell` commands exist; `--since` on both `check` and `check -l`. WS-1–WS-5 implemented (see ADR-078). |
+| v1.0.0-beta.30 – v1.0.0 | admitted; local CLI inspection only, live capture pending | Local inspection of the v1.0.0 CLI (2026-12-22, no engine session): `check`, `check -l`, `call`, `trace`, `cloud`, `shell` commands exist; `--since`/`--changed`/`--uncommitted`/`--stop-timeout` on `check` (run and `-l`). Env-var honoring against the live instance (`_EXPERIMENTAL_DAGGER_RUNNER_HOST`, `DAGGER_CLOUD_URL`, `DAGGER_CLOUD_TOKEN`) is **not yet verified** — the V1 live capture needs a valid token. WS-1–WS-5 implemented (see ADR-078). |
 | later betas / 0.21.11+ | admitted | the live fleet serves them; they are outside ADR-061/ADR-078's matrices |
 
 What the platform does **not** do (by design): set `disableDaggerInDagger`
