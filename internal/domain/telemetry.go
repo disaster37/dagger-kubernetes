@@ -113,6 +113,12 @@ type LogEntry struct {
 	// attributes["dagger.io/logs.verbose"] == "true" (Dagger -v output); such
 	// records are hidden from search results unless IncludeVerbose is set.
 	Verbose bool `json:"verbose,omitempty"`
+	// Internal is true for an engine-internal record that carries no readable
+	// log line: a dagger call/progress payload (attributes["dagger.io/content.type"])
+	// or an empty/whitespace-only body. It is hidden from search results unless
+	// IncludeVerbose is set, so proto payloads and progress ticks never flood
+	// the pipeline log panel.
+	Internal bool `json:"internal,omitempty"`
 }
 
 type MetricResult struct {
@@ -236,8 +242,9 @@ type LogSearchRequest struct {
 	Limit         int   // max matching entries to return this page
 	Cursor        int64 // unix nanos; return entries strictly after this timestamp
 	IncludeCounts bool  // compute per-span matching counts (first page only)
-	// IncludeVerbose keeps dagger.io/logs.verbose=true records; default false
-	// hides them (opt-in via ?verbose=1 on GET /api/v1/traces/:id/search).
+	// IncludeVerbose keeps dagger.io/logs.verbose=true records and
+	// engine-internal records (LogEntry.Internal); default false hides both
+	// (opt-in via ?verbose=1 on GET /api/v1/traces/:id/search).
 	IncludeVerbose bool
 }
 

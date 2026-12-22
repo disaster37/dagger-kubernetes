@@ -289,6 +289,12 @@ const now = ref<number>(Date.now())
 let nowTimer: number | undefined
 
 const focus = computed<SpanNode | null>(() => focusPath.value[focusPath.value.length - 1] ?? null)
+// focusParent is the breadcrumb span directly above the focus, when any: used
+// to attribute the paired Container.withExec logs of an exec.run focus.
+const focusParent = computed<SpanNode | null>(() => {
+  const path = focusPath.value
+  return path.length >= 2 ? path[path.length - 2] ?? null : null
+})
 // focusStatus is the focus's rendered status: a finished trace never shows a
 // stale "running" step (the CLI exports no finish record for in-flight spans).
 const focusStatus = computed(() => (focus.value ? displayStatus(focus.value, props.trace.status) : 'unset'))
@@ -422,8 +428,11 @@ const focusHiddenMounts = computed<HiddenCacheMounts>(() =>
 )
 
 // rowOwners maps every span in the focus subtree to the visible row that owns
-// its logs (see computeRowOwners).
-const rowOwners = computed(() => (focus.value ? computeRowOwners(focus.value) : new Map<string, string>()))
+// its logs (see computeRowOwners), including the paired withExec parent of an
+// exec.run focus.
+const rowOwners = computed(() =>
+  focus.value ? computeRowOwners(focus.value, focusParent.value) : new Map<string, string>()
+)
 
 // rowCounts rolls the raw per-span counts up to the visible rows.
 const rowCounts = computed<Map<string, number>>(() => {

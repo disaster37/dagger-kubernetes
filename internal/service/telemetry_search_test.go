@@ -438,6 +438,26 @@ func TestLevelSpanIDsKeepsInternalUserSignal(t *testing.T) {
 			}(),
 			want: []string{"internal"},
 		},
+		{
+			name: "internal config-only span (workdir cwd) is excluded",
+			node: &domain.SpanNode{
+				SpanID:     "internal",
+				Status:     "success",
+				Attributes: map[string]string{"dagger.io/ui.internal": "true"},
+				Exec:       &domain.ExecInfo{Kind: "config", Cwd: "/scratch"},
+			},
+			want: []string{},
+		},
+		{
+			name: "internal config-only span (user) is excluded",
+			node: &domain.SpanNode{
+				SpanID:     "internal",
+				Status:     "success",
+				Attributes: map[string]string{"dagger.io/ui.internal": "true"},
+				Exec:       &domain.ExecInfo{Kind: "config", User: "root"},
+			},
+			want: []string{},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -455,4 +475,93 @@ func TestLevelSpanIDsKeepsInternalUserSignal(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestExecLogPairParent pins the pairing rule that keeps an exec.run focus
+// connected to the enclosing Container.withExec span that carries stdout/stderr
+// in the 1.0-beta engine.
+func TestExecLogPairParent(t *testing.T) {
+	withExec := func(digest string) *domain.SpanNode {
+		return &domain.SpanNode{
+			SpanID:     "with",
+			Name:       "Container.withExec",
+			Attributes: map[string]string{"dagger.io/dag.digest": digest},
+		}
+	}
+	execRun := func(digest string) *domain.SpanNode {
+		return &domain.SpanNode{
+			SpanID:     "run",
+			Name:       "exec.run",
+			Attributes: map[string]string{"dagger.io/dag.digest": digest, "dagger.io/ui.passthrough": "true"},
+		}
+	}
+	tests := []struct {
+		name   string
+		focus  *domain.SpanNode
+		parent *domain.SpanNode
+		want   bool
+	}{
+		{name: "nil focus", focus: nil, parent: withExec("xxh3:a"), want: false},
+		{name: "nil parent", focus: execRun("xxh3:a"), parent: nil, want: false},
+		{name: "matching digest", focus: execRun("xxh3:a"), parent: withExec("xxh3:a"), want: true},
+		{name: "different digest", focus: execRun("xxh3:a"), parent: withExec("xxh3:b"), want: false},
+		{name: "parent is not withExec", focus: execRun("xxh3:a"), parent: &domain.SpanNode{Name: "E2E.envVar"}, want: false},
+		{name: "resume withExec is not a pairing parent", focus: execRun("xxh3:a"), parent: &domain.SpanNode{Name: "resume withExec (metadata)"}, want: false},
+		{name: "focus is not exec.run", focus: &domain.SpanNode{Name: "exec.processRun"}, parent: withExec("xxh3:a"), want: false},
+		{
+			name:   "same command fallback when no digest",
+			focus:  &domain.SpanNode{Name: "exec.run", Exec: &domain.ExecInfo{Command: "go", Args: []string{"go", "test"}}},
+			parent: &domain.SpanNode{Name: "Container.withExec", Exec: &domain.ExecInfo{Command: "go", Args: []string{"go", "test"}}},
+			want:   true,
+		},
+		{
+			name:   "different command without digest",
+			focus:  &domain.SpanNode{Name: "exec.run", Exec: &domain.ExecInfo{Command: "go", Args: []string{"go", "test"}}},
+			parent: &domain.SpanNode{Name: "Container.withExec", Exec: &domain.ExecInfo{Command: "go", Args: []string{"go", "build"}}},
+			want:   false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := execLogPairParent(tc.focus, tc.parent)
+			if (got != nil) != tc.want {
+				t.Fatalf("execLogPairParent = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestLevelSpanIDsExecRunIncludesWithExecParent proves that focusing exec.run
+// also scopes the paired Container.withExec span, where the engine emits the
+// exec's stdout/stderr, while leaving unrelated parents alone.
+func TestLevelSpanIDsExecRunIncludesWithExecParent(t *testing.T) {
+	execRun := span("run", "with", "exec.run", "failed", map[string]string{
+		"dagger.io/ui.passthrough": "true",
+		"dagger.io/dag.digest":     "xxh3:same",
+	})
+	withExec := span("with", "root", "Container.withExec", "success", map[string]string{
+		"dagger.io/dag.digest": "xxh3:same",
+	}, execRun)
+	root := span("root", "", "ci export --path out", "failed", nil, withExec)
+
+	ids, found := LevelSpanIDs(root, "run")
+	if !found {
+		t.Fatal("found = false for exec.run, want true")
+	}
+	assertIDs(t, ids, []string{"run", "with"})
+
+	// A sibling/different op must not be dragged in by the pairing.
+	otherRun := span("run2", "with2", "exec.run", "failed", map[string]string{
+		"dagger.io/ui.passthrough": "true",
+		"dagger.io/dag.digest":     "xxh3:other",
+	})
+	withExec2 := span("with2", "root2", "Container.withExec", "success", map[string]string{
+		"dagger.io/dag.digest": "xxh3:different",
+	}, otherRun)
+	root2 := span("root2", "", "ci export --path out", "failed", nil, withExec2)
+	ids, found = LevelSpanIDs(root2, "run2")
+	if !found {
+		t.Fatal("found = false for exec.run (mismatched digest), want true")
+	}
+	assertIDs(t, ids, []string{"run2"})
 }

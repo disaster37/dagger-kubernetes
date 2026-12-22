@@ -47,7 +47,7 @@ func TestWebhookApprovalTag(t *testing.T) {
 
 	// holdFork holds a fork PR in waiting_approval, the state the approval tag
 	// transitions.
-	holdFork := func(t *testing.T, sha string, prNumber int) *domain.CheckRunRecord {
+	holdFork := func(t *testing.T, sha string, prNumber int) {
 		t.Helper()
 		resp, body := env.post(t, "pull_request", forkPullRequestPayload(repoName, sha, prNumber)) //nolint:bodyclose // postTo closes the body before returning
 		if resp.StatusCode != http.StatusOK {
@@ -60,7 +60,6 @@ func TestWebhookApprovalTag(t *testing.T) {
 		if record.Status != "waiting_approval" {
 			t.Fatalf("fork PR status = %q, want waiting_approval", record.Status)
 		}
-		return record
 	}
 
 	t.Run("include-secrets requires github admin and dagger org admin", func(t *testing.T) {

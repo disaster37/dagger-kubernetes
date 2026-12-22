@@ -356,6 +356,8 @@ check(
     ['env only', span({ command: 'exec', env: [{ name: 'FOO', value: 'bar', is_secret: false }] }), true],
     ['cwd only', span({ command: 'exec', cwd: '/src' }), true],
     ['user only', span({ command: 'exec', user: 'root' }), true],
+    ['internal cwd only (withWorkdir config)', { span_id: 's', parent_span_id: '', trace_id: 't', name: 'Container.withWorkdir', status: 'success', attributes: { 'dagger.io/ui.internal': 'true' }, children: [], exec: { command: '', kind: 'config', cwd: '/scratch' } }, false],
+    ['internal user only (withUser config)', { span_id: 's', parent_span_id: '', trace_id: 't', name: 'Container.withUser', status: 'success', attributes: { 'dagger.io/ui.internal': 'true' }, children: [], exec: { command: '', kind: 'config', user: 'root' } }, false],
     ['zero exit on a successful span', span({ command: 'exec', exit_code: 0 }), false],
     ['zero exit on a failed span', span({ command: 'exec', exit_code: 0 }, 'failed'), true],
     ['non-zero exit', span({ command: 'exec', exit_code: 1 }), true],
@@ -363,6 +365,70 @@ check(
   for (const [name, node, want] of cases) {
     const got = st.hasMeaningfulExec(node)
     check(`hasMeaningfulExec(${name})`, got === want, String(got))
+  }
+}
+
+// --- exec.run -> Container.withExec log pairing ---------------------------
+
+{
+  const withExec = {
+    span_id: 'with', parent_span_id: '', trace_id: 't', name: 'Container.withExec', status: 'success',
+    attributes: { 'dagger.io/dag.digest': 'xxh3:same' }, children: [],
+    exec: { command: 'golangci-lint', args: ['golangci-lint', 'run'] },
+  }
+  const execRun = {
+    span_id: 'run', parent_span_id: 'with', trace_id: 't', name: 'exec.run', status: 'failed',
+    attributes: { 'dagger.io/dag.digest': 'xxh3:same', 'dagger.io/ui.passthrough': 'true' }, children: [],
+    exec: { command: 'golangci-lint', args: ['golangci-lint', 'run'], exit_code: 1 },
+  }
+  const otherParent = { ...withExec, span_id: 'other', attributes: { 'dagger.io/dag.digest': 'xxh3:other' } }
+  check('execLogPairParent matches digest', st.execLogPairParent(execRun, withExec)?.span_id === 'with')
+  check('execLogPairParent rejects differing digest', st.execLogPairParent(execRun, otherParent) === null)
+  check('execLogPairParent ignores non-exec.run focus', st.execLogPairParent(withExec, otherParent) === null)
+
+  const owners = st.computeRowOwners(execRun, withExec)
+  check('computeRowOwners maps paired parent span to exec.run focus', owners.get('with') === 'run', [...owners.entries()].join(','))
+  check('computeRowOwners keeps focus owned by itself', owners.get('run') === 'run', String(owners.get('run')))
+  const noPair = st.computeRowOwners(execRun, otherParent)
+  check('computeRowOwners omits unpaired parent', !noPair.has('other'), [...noPair.keys()].join(','))
+}
+
+// --- logText rendering (binary payloads, ANSI, empty records) -------------
+
+{
+  const protoBody = 'ChV4eGgzOjJlYTcyOTA3NDQ2N2UxMGYSDQoJQ29udGFpbmVyGAEaDHdpdGhvdXRNb3VudCIVCgRwYXRoEg06Cy9nby9wa2cvbW9kShV4eGgzOmRkN2YzNDJjMDIyNjg2ZTY='
+  const cases = [
+    ['empty body is skipped', JSON.stringify({ body: '' }), null],
+    [
+      'real stderr keeps text and strips ANSI',
+      JSON.stringify({ body: '\u001b[31merror:\u001b[0m unparam line', attributes: { 'stdio.stream': 1 } }),
+      'error: unparam line',
+    ],
+    [
+      'Stdout/Stderr prefix is stripped',
+      JSON.stringify({ body: 'Stderr: tests/foo.go:1: boom' }),
+      'tests/foo.go:1: boom',
+    ],
+    [
+      'base64 protobuf bytes become binary placeholder',
+      JSON.stringify({ body: protoBody, attributes: { 'dagger.io/content.type': 'application/vnd.dagger.call+proto' } }),
+      '[binary log data]',
+    ],
+    [
+      'JSON-quoted base64 protobuf becomes binary placeholder',
+      JSON.stringify({ body: JSON.stringify(protoBody) }),
+      '[binary log data]',
+    ],
+    [
+      'base64 of printable text still decodes',
+      JSON.stringify({ body: 'aGVsbG8gd29ybGQ=' }),
+      'hello world',
+    ],
+    ['non-JSON raw line passes through', 'plain log line', 'plain log line'],
+  ]
+  for (const [name, line, want] of cases) {
+    const got = st.logText(line)
+    check(`logText(${name})`, got === want, JSON.stringify(got))
   }
 }
 

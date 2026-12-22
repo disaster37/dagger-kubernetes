@@ -642,6 +642,138 @@ func TestSearchTraceLogsVerboseFilter(t *testing.T) {
 	}
 }
 
+// TestEngineInternalRecord proves the engine-internal classification on the
+// JSON line shapes emitted by the collector: content-type payload records and
+// empty/whitespace bodies are internal, while real text, records without a
+// body field and non-JSON lines stay user logs.
+func TestEngineInternalRecord(t *testing.T) {
+	tests := []struct {
+		name string
+		line string
+		want bool
+	}{
+		{
+			name: "content type proto payload",
+			line: `{"body":"ChV4eGgzOjJlYTcyOTA3NDQ2N2UxMGY=","attributes":{"dagger.io/content.type":"application/vnd.dagger.call+proto"}}`,
+			want: true,
+		},
+		{
+			name: "content type anyvalue",
+			line: `{"body":"x","attributes":{"dagger.io/content.type":{"stringValue":"application/vnd.dagger.call+proto"}}}`,
+			want: true,
+		},
+		{
+			name: "empty body progress record",
+			line: `{"body":"","attributes":{"dagger.io/progress.current":107}}`,
+			want: true,
+		},
+		{
+			name: "whitespace body",
+			line: `{"body":"  \n\t","attributes":{}}`,
+			want: true,
+		},
+		{
+			name: "real text body",
+			line: `{"body":"tests/integration/foo_test.go:1: error","attributes":{"stdio.stream":1}}`,
+			want: false,
+		},
+		{
+			name: "json object without body field",
+			line: `{"attributes":{"foo":"bar"}}`,
+			want: false,
+		},
+		{
+			name: "non-json line stays a user log",
+			line: `plain text line`,
+			want: false,
+		},
+		{
+			name: "json non-object line stays a user log",
+			line: `true`,
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := decodeLogLine(tc.line)
+			if got := engineInternalRecord(rec); got != tc.want {
+				t.Fatalf("engineInternalRecord(%q) = %v, want %v", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSearchTraceLogsInternalFilter proves engine-internal records are hidden
+// unless the request opts in, and never count toward per-span counts; real
+// stdout/stderr lines and non-JSON lines remain visible.
+func TestSearchTraceLogsInternalFilter(t *testing.T) {
+	base := time.Now().Add(-time.Hour).UnixNano()
+	records := []searchRecord{
+		{ts: base + 100, spanID: "span-a", line: `{"body":"real error line","attributes":{"stdio.stream":1}}`},
+		{ts: base + 200, spanID: "span-a", line: `{"body":"ChV4eGgzOjJlYTcyOTA3NDQ2N2UxMGY=","attributes":{"dagger.io/content.type":"application/vnd.dagger.call+proto"}}`},
+		{ts: base + 300, spanID: "span-b", line: `{"body":"","attributes":{"dagger.io/progress.current":107}}`},
+		{ts: base + 400, spanID: "span-b", line: `{"body":"   ","attributes":{}}`},
+		{ts: base + 500, spanID: "span-b", line: `raw non-json stdout error`},
+	}
+	srv := lokiSearchServer(t, records)
+	defer srv.Close()
+
+	tests := []struct {
+		name        string
+		include     bool
+		wantEntries int
+		wantCounts  map[string]int64
+	}{
+		{
+			name:        "internal records hidden by default",
+			include:     false,
+			wantEntries: 2,
+			wantCounts:  map[string]int64{"span-a": 1, "span-b": 1},
+		},
+		{
+			name:        "IncludeVerbose returns every record",
+			include:     true,
+			wantEntries: 5,
+			wantCounts:  map[string]int64{"span-a": 2, "span-b": 3},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			page, err := NewLogsClient(srv.URL).SearchTraceLogs(context.Background(), searchTraceID, domain.LogSearchRequest{
+				SpanIDs:        []string{"span-a", "span-b"},
+				Start:          time.Unix(0, base),
+				End:            time.Unix(0, base+1000),
+				Limit:          10,
+				IncludeCounts:  true,
+				IncludeVerbose: tc.include,
+			})
+			if err != nil {
+				t.Fatalf("SearchTraceLogs: %v", err)
+			}
+			if len(page.Entries) != tc.wantEntries {
+				t.Fatalf("entries = %d, want %d (%+v)", len(page.Entries), tc.wantEntries, page.Entries)
+			}
+			for spanID, want := range tc.wantCounts {
+				if page.Counts[spanID] != want {
+					t.Fatalf("counts[%q] = %d, want %d (all=%v)", spanID, page.Counts[spanID], want, page.Counts)
+				}
+			}
+			internalSeen := 0
+			for _, e := range page.Entries {
+				if e.Internal {
+					internalSeen++
+				}
+			}
+			if tc.include && internalSeen != 3 {
+				t.Fatalf("internal entries = %d, want 3 when IncludeVerbose", internalSeen)
+			}
+			if !tc.include && internalSeen != 0 {
+				t.Fatalf("internal entries = %d, want 0 by default", internalSeen)
+			}
+		})
+	}
+}
+
 // TestSearchTraceLogsEmptySpanSet pins the nil-vs-empty contract: a non-nil
 // empty span set filters everything out (an all-internal trace at root focus),
 // while a nil set means "no span filter".

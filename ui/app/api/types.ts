@@ -181,6 +181,7 @@ export interface TraceLogEntry {
   line: string
   span_id?: string
   verbose?: boolean // dagger.io/logs.verbose=true record (hidden unless requested)
+  internal?: boolean // engine-internal payload/empty record (hidden unless requested)
 }
 
 // --- Subtree-scoped log search (GET /api/v1/traces/:id/search) ---
@@ -193,7 +194,7 @@ export interface LogSearchRequest {
   mode?: LogSearchMode
   limit?: number
   cursor?: number
-  verbose?: boolean // ?verbose=1 — include verbose records (server default: hidden)
+  verbose?: boolean // ?verbose=1 — include verbose and engine-internal records (server default: hidden)
   // Unix-nanos window overrides; omitted = the trace's own window (server-side).
   start?: number
   end?: number

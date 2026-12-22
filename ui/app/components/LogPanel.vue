@@ -25,7 +25,7 @@
       <div class="mode-toggle">
         <button
           :class="['mode-btn', verbose ? 'mode-active' : '']"
-          title="Show Dagger verbose (-v) log records"
+          title="Show Dagger verbose (-v) and engine-internal log records"
           @click="$emit('update:verbose', !verbose)"
         >
           verbose

@@ -1605,7 +1605,9 @@ with a bounded traversal so a pathological tree cannot stall a render. A
 mount-only `withMountedCache` span therefore stays invisible — no new tree row
 and no new log scope — while its mount remains reachable from its parent. The
 folding rules (`hasMeaningfulExec`, `visibleChildren`/`flattenVisible`, the log
-scope `LevelSpanIDs`) are unchanged by that block.
+scope `LevelSpanIDs`) are unchanged by that block; a hidden config-only span
+(internal `Container.withWorkdir`/`withUser`) is not meaningful for `cwd`/`user`
+alone and stays folded.
 
 ### Pipeline disconnect detection
 
@@ -3094,10 +3096,20 @@ Features:
   returns only non-internal spans' logs (previously only non-root focus was
   filtered, which leaked engine-internal log lines into the panel as
   `unattributed` rows — see
-  [ADR-067](design/ADR-067-trace-log-leak-encapsulate-duration.md)). Dagger
-  verbose records (`dagger.io/logs.verbose=true`, i.e. `-v` output) are hidden
-  by default; the panel's **verbose** toggle
-  (`?verbose=1` on the search endpoint) reveals them. The panel is
+  [ADR-067](design/ADR-067-trace-log-leak-encapsulate-duration.md)). Internal
+  spans carrying only `cwd`/`user` config (e.g. `Container.withWorkdir`) are
+  not treated as user steps and stay folded, while a failing internal span, an
+  entrypoint/env/exit signal or a real command keeps its logs in scope. Dagger
+  verbose records (`dagger.io/logs.verbose=true`, i.e. `-v` output) and
+  engine-internal records are hidden by default: payload records carrying
+  `dagger.io/content.type` (base64 protobuf call data) and empty/whitespace-body
+  progress ticks never appear as log lines; the panel's **verbose** toggle
+  (`?verbose=1` on the search endpoint) reveals them, with binary payloads
+  rendered as `[binary log data]` (decoded base64 containing control bytes is
+  never printed raw). Focusing an `exec.run` sub-span also scopes its paired
+  `Container.withExec` parent (matched by `dagger.io/dag.digest` or command),
+  because the 1.0-beta engine emits that exec's stdout/stderr on the parent
+  span; the parent's lines are attributed to the `exec.run` step. The panel is
   dedicated to the focus: it sits directly under a focused-step header (status
   dot, name, live duration, "logs for this step and its descendants" subtitle)
   and above the child rows, and the header's chevron collapses it. The panel
@@ -3136,7 +3148,8 @@ Features:
   a large trace finds matches without unbounded Loki load
   (see [ADR-069](design/ADR-069-bounded-trace-log-search-fill.md)). An invalid
   regex is reported inline without calling the API. The `verbose` query param
-  includes `dagger.io/logs.verbose=true` records, hidden by default — the server
+  includes `dagger.io/logs.verbose=true` and engine-internal records (payload
+  content-type or empty body), hidden by default — the server
   accepts `1|true|yes|on`, and the UI additionally honours `0|false` to force
   them off. The panel exposes the same switch as a **verbose** toggle, and the
   choice is **persistent**: an explicit `?verbose=` wins, else the browser

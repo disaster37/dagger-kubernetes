@@ -55,7 +55,7 @@ type ChecksService struct {
 	publicURL     string
 	webhookSecret string
 	approvalTag   string
-	rateLimiter   *WebhookRateLimiter
+	rateLimiter   atomic.Pointer[WebhookRateLimiter]
 	enabled       atomic.Bool
 	silent        atomic.Bool
 	logger        *logrus.Logger
@@ -139,9 +139,11 @@ func (s *ChecksService) WithTraceMeta(tm domain.TraceMetaRepository) *ChecksServ
 	return s
 }
 
-// WithRateLimiter sets the webhook rate limiter (issue #91, D10).
+// WithRateLimiter sets the webhook rate limiter (issue #91, D10). The pointer
+// is stored atomically so an in-flight webhook handler (and tests swapping the
+// limiter between deliveries) never races with the setter.
 func (s *ChecksService) WithRateLimiter(rl *WebhookRateLimiter) *ChecksService {
-	s.rateLimiter = rl
+	s.rateLimiter.Store(rl)
 	return s
 }
 
@@ -221,7 +223,7 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 	}
 	// Issue #91 D10: application-level rate limiting (after HMAC verify, before
 	// any classification or dispatch work).
-	if s.rateLimiter != nil && !s.rateLimiter.Allow(sourceID, src.OrgID) {
+	if rl := s.rateLimiter.Load(); rl != nil && !rl.Allow(sourceID, src.OrgID) {
 		return nil, domain.ErrRateLimited
 	}
 	disposition, err := domain.ClassifyAndParseForgeWebhook(provider, rawEvent, body)
