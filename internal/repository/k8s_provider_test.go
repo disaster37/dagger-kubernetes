@@ -996,8 +996,8 @@ func TestK8sProviderDefaults(t *testing.T) {
 	if p.cfg.MemoryLimit != "8Gi" {
 		t.Errorf("expected default memory limit '8Gi', got %q", p.cfg.MemoryLimit)
 	}
-	if p.cfg.TerminationGraceSec != 120 {
-		t.Errorf("expected default termination grace 120, got %d", p.cfg.TerminationGraceSec)
+	if p.cfg.TerminationGraceSec != 420 {
+		t.Errorf("expected default termination grace 420, got %d", p.cfg.TerminationGraceSec)
 	}
 	if p.cfg.PullPolicy != corev1.PullIfNotPresent {
 		t.Errorf("expected default pull policy IfNotPresent, got %v", p.cfg.PullPolicy)

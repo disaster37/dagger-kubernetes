@@ -317,7 +317,7 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("fleet.engine_cpu_limit", "2000m")
 	v.SetDefault("fleet.engine_memory_request", "1Gi")
 	v.SetDefault("fleet.engine_memory_limit", "8Gi")
-	v.SetDefault("fleet.engine_termination_grace_seconds", 120)
+	v.SetDefault("fleet.engine_termination_grace_seconds", 420)
 	v.SetDefault("fleet.engine_node_selector", map[string]string{})
 	v.SetDefault("fleet.engine_tolerations", []string{})
 	v.SetDefault("fleet.engine_extra_args", []string{})
@@ -391,6 +391,7 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("checks.gitlab_oidc_issuer", "https://gitlab.com")
 	v.SetDefault("checks.oidc_audience", "dagger-kubernetes")
 	v.SetDefault("checks.silent", false)
+	v.SetDefault("checks.affected_only", false)
 
 	v.SetDefault("workflows.enabled", false)
 	v.SetDefault("workflows.namespace", "")
@@ -1023,6 +1024,63 @@ func validateFleetConfig(cfg *domain.Config) error {
 		return fmt.Errorf("fleet.engine_wait_ready_timeout must be > 0 and <= 1h, got %s", cfg.Fleet.EngineWaitReadyTimeout)
 	}
 	return nil
+}
+
+// fleetGraceMinSeconds is the minimum engine pod termination grace that
+// covers the engine's graceful-stop budget (300s default --graceful-stop-timeout
+// on >= v1.0.0-beta.33) plus margin. Below this, a scale-down SIGKILLs the
+// engine mid-cache-save and the next replica starts cold.
+const fleetGraceMinSeconds = 360
+
+// engineStopBudgetVersion is the first engine version whose graceful stop
+// saves the cache (beta.33, row 47 of the v1.0.0 compatibility matrix).
+const engineStopBudgetVersion = "v1.0.0-beta.33"
+
+// FleetGraceWarning returns a startup warning when the configured engine pod
+// termination grace is below the engine's graceful-stop budget and the
+// version gate admits an engine that saves its cache on stop. Empty string
+// means no warning. The caller logs the result; this function never fails
+// startup — operators who deliberately want fast scale-down keep working.
+func FleetGraceWarning(cfg *domain.Config) string {
+	grace := cfg.Fleet.EngineTerminationGrace
+	if grace <= 0 || grace >= fleetGraceMinSeconds {
+		return ""
+	}
+	if !versionGateAdmitsStopBudget(cfg.Version) {
+		return ""
+	}
+	return fmt.Sprintf("fleet.engine_termination_grace_seconds=%d is below the engine's graceful-stop budget (300s default --graceful-stop-timeout on >= %s) plus margin; scale-down will SIGKILL the engine mid-cache-save and the next replica starts cold. Raise the grace or set fleet.engine_extra_args: [\"--graceful-stop-timeout=60s\"] to accept cold starts", grace, engineStopBudgetVersion)
+}
+
+// versionGateAdmitsStopBudget reports whether the version gate (floor +
+// allowlist) admits an engine version >= engineStopBudgetVersion. An empty
+// allowlist admits every version at or above the floor, so the gate admits
+// the stop-budget version whenever the floor is at or below it (or the floor
+// itself is newer). A non-empty allowlist is checked entry by entry.
+func versionGateAdmitsStopBudget(vc domain.VersionConfig) bool {
+	budget, err := domain.Parse(engineStopBudgetVersion)
+	if err != nil {
+		return false
+	}
+	if len(vc.Allowlist) == 0 {
+		// Empty allowlist admits every version >= floor, which always includes
+		// some version >= the stop-budget version (either beta.33 itself when
+		// floor <= beta.33, or newer versions when floor > beta.33).
+		if _, err := domain.Parse(vc.Floor); err != nil {
+			return false
+		}
+		return true
+	}
+	for _, raw := range vc.Allowlist {
+		v, err := domain.Parse(raw)
+		if err != nil {
+			continue
+		}
+		if v.Compare(budget) >= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // anyEmpty reports whether any of the supplied strings is empty.

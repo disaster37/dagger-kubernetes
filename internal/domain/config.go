@@ -559,15 +559,19 @@ type FleetConfig struct {
 	VersionRetention      time.Duration `mapstructure:"version_retention"`
 	// EngineWaitReadyTimeout bounds how long a provision request waits for a
 	// newly scaled (or pending) engine pod to become Ready. Default: 10m.
-	EngineWaitReadyTimeout time.Duration           `mapstructure:"engine_wait_ready_timeout"`
-	EngineImageRegistry    string                  `mapstructure:"engine_image_registry"`
-	EngineStorageClass     string                  `mapstructure:"engine_storage_class"`
-	EngineStorageSize      string                  `mapstructure:"engine_storage_size"`
-	EnginePVCLabels        map[string]string       `mapstructure:"engine_pvc_labels"`
-	EngineCPURequest       string                  `mapstructure:"engine_cpu_request"`
-	EngineCPULimit         string                  `mapstructure:"engine_cpu_limit"`
-	EngineMemoryRequest    string                  `mapstructure:"engine_memory_request"`
-	EngineMemoryLimit      string                  `mapstructure:"engine_memory_limit"`
+	EngineWaitReadyTimeout time.Duration     `mapstructure:"engine_wait_ready_timeout"`
+	EngineImageRegistry    string            `mapstructure:"engine_image_registry"`
+	EngineStorageClass     string            `mapstructure:"engine_storage_class"`
+	EngineStorageSize      string            `mapstructure:"engine_storage_size"`
+	EnginePVCLabels        map[string]string `mapstructure:"engine_pvc_labels"`
+	EngineCPURequest       string            `mapstructure:"engine_cpu_request"`
+	EngineCPULimit         string            `mapstructure:"engine_cpu_limit"`
+	EngineMemoryRequest    string            `mapstructure:"engine_memory_request"`
+	EngineMemoryLimit      string            `mapstructure:"engine_memory_limit"`
+	// EngineTerminationGrace is the Kubernetes TerminationGracePeriodSeconds
+	// for engine pods. It must exceed the engine's --graceful-stop-timeout
+	// (300s default on >= v1.0.0-beta.33) plus margin, or cache saves on stop
+	// are cut and scaled-down replicas restart cold. Default: 420.
 	EngineTerminationGrace int                     `mapstructure:"engine_termination_grace_seconds"`
 	EngineNodeSelector     map[string]string       `mapstructure:"engine_node_selector"`
 	EngineTolerations      []string                `mapstructure:"engine_tolerations"`
@@ -716,6 +720,11 @@ type ChecksConfig struct {
 	// memory for concurrent runs). Older CLIs still get the flag, which they
 	// always supported.
 	Silent bool `mapstructure:"silent"`
+	// AffectedOnly enables smart-checks dispatch (dagger check --since=<before>,
+	// beta.33+): when a push webhook carries a before-SHA, only the checks the
+	// change affects are dispatched instead of the full check list. Default
+	// false (full dispatch, today's behavior).
+	AffectedOnly bool `mapstructure:"affected_only"`
 }
 
 // WorkflowConfig configures Dagger-native CD workflows (ADR-057).

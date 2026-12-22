@@ -2449,3 +2449,51 @@ workflows:
 		t.Fatalf("workflows.job_image_pull_secrets = %v", cfg.Workflows.JobImagePullSecrets)
 	}
 }
+
+func TestFleetGraceDefault(t *testing.T) {
+	cfg, err := Load(filepath.Join(t.TempDir(), "config.app.yaml"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Fleet.EngineTerminationGrace != 420 {
+		t.Fatalf("fleet.engine_termination_grace_seconds default = %d, want 420", cfg.Fleet.EngineTerminationGrace)
+	}
+}
+
+func TestFleetGraceWarning(t *testing.T) {
+	cases := []struct {
+		name      string
+		grace     int
+		floor     string
+		allowlist []string
+		wantWarn  bool
+	}{
+		{name: "default 420 no warning", grace: 420, floor: "v0.19.0", wantWarn: false},
+		{name: "above threshold no warning", grace: 500, floor: "v0.19.0", wantWarn: false},
+		{name: "at threshold no warning", grace: 360, floor: "v0.19.0", wantWarn: false},
+		{name: "below threshold warns with default floor", grace: 120, floor: "v0.19.0", wantWarn: true},
+		{name: "below threshold warns with beta.33 floor", grace: 200, floor: "v1.0.0-beta.33", wantWarn: true},
+		{name: "below threshold no warning when floor above beta.33 and allowlist pins old", grace: 120, floor: "v0.19.0", allowlist: []string{"v0.21.8"}, wantWarn: false},
+		{name: "below threshold warns when allowlist includes beta.33+", grace: 120, floor: "v0.19.0", allowlist: []string{"v0.21.8", "v1.0.0-beta.33"}, wantWarn: true},
+		{name: "zero grace no warning", grace: 0, floor: "v0.19.0", wantWarn: false},
+		{name: "negative grace no warning", grace: -1, floor: "v0.19.0", wantWarn: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &domain.Config{
+				Fleet: domain.FleetConfig{EngineTerminationGrace: tc.grace},
+				Version: domain.VersionConfig{
+					Floor:     tc.floor,
+					Allowlist: tc.allowlist,
+				},
+			}
+			warn := FleetGraceWarning(cfg)
+			if tc.wantWarn && warn == "" {
+				t.Fatal("expected warning, got empty")
+			}
+			if !tc.wantWarn && warn != "" {
+				t.Fatalf("expected no warning, got %q", warn)
+			}
+		})
+	}
+}

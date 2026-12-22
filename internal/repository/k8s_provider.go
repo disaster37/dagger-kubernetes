@@ -131,7 +131,7 @@ func NewK8sProvider(clientset kubernetes.Interface, cfg K8sProviderConfig) *K8sP
 		cfg.MemoryLimit = "8Gi"
 	}
 	if cfg.TerminationGraceSec == 0 {
-		cfg.TerminationGraceSec = 120
+		cfg.TerminationGraceSec = 420
 	}
 	if cfg.PullPolicy == "" {
 		cfg.PullPolicy = corev1.PullIfNotPresent
