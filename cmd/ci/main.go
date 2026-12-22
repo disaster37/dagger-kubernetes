@@ -208,6 +208,8 @@ func run(c *cli.Context) error {
 	defer cmdCancel()
 	//nolint:gosec // intentional: shell out to dagger CLI with user-supplied args
 	cmd := exec.CommandContext(cmdCtx, "dagger", cmdArgs...)
+	cmd.Cancel = cancelGraceful(cmd, cancelGracefulGrace)
+	cmd.WaitDelay = cancelGracefulGrace + 5*time.Second
 	cmd.Stdin = os.Stdin
 	// In --steps mode stdout is reserved for the NDJSON event protocol, so the
 	// dagger command's own stdout is redirected to stderr (alongside its

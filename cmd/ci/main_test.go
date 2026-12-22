@@ -12,10 +12,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1899,4 +1903,109 @@ func TestWorkflowPaths(t *testing.T) {
 	if got := workflowPaths([]string{"a", "b"}); len(got) != 2 || got[0] != "a" {
 		t.Fatalf("configured workflow paths = %v", got)
 	}
+}
+
+// TestCancelGracefulSIGTERMFirst verifies that cancelGraceful sends SIGTERM
+// before SIGKILL: a helper process that traps SIGTERM and exits 0 must exit
+// cleanly (no SIGKILL escalation).
+func TestCancelGracefulSIGTERMFirst(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signal semantics differ on windows")
+	}
+	// Helper process: trap SIGTERM, exit 0. If SIGKILL arrives first the
+	// exit code is 137 (128+9); a clean SIGTERM trap exits 0.
+	cmd := exec.Command(os.Args[0], "-test.run=TestCancelGracefulHelperProcess")
+	cmd.Env = append(os.Environ(), "GO_WANT_CANCEL_HELPER=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	cancel := cancelGraceful(cmd, 2*time.Second)
+	// Give the helper time to install its signal handler.
+	time.Sleep(200 * time.Millisecond)
+	if err := cancel(); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	err := cmd.Wait()
+	if err != nil {
+		t.Fatalf("helper exited with error (SIGKILL escalated?): %v", err)
+	}
+}
+
+// TestCancelGracefulEscalates verifies that a process ignoring SIGTERM is
+// SIGKILLed after the grace period.
+func TestCancelGracefulEscalates(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signal semantics differ on windows")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestCancelGracefulHelperProcess")
+	cmd.Env = append(os.Environ(), "GO_WANT_CANCEL_HELPER=ignore")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	cancel := cancelGraceful(cmd, 500*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	if err := cancel(); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	err := cmd.Wait()
+	if err == nil {
+		t.Fatal("expected SIGKILL escalation, helper exited cleanly")
+	}
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signal() != syscall.SIGKILL {
+			t.Fatalf("expected SIGKILL, got signal %v", status.Signal())
+		}
+	}
+}
+
+// TestCancelGracefulDoubleCancel verifies that calling cancel twice is safe.
+func TestCancelGracefulDoubleCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signal semantics differ on windows")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestCancelGracefulHelperProcess")
+	cmd.Env = append(os.Environ(), "GO_WANT_CANCEL_HELPER=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	cancel := cancelGraceful(cmd, 2*time.Second)
+	time.Sleep(200 * time.Millisecond)
+	_ = cancel()
+	// Second call must not panic or error.
+	if err := cancel(); err != nil {
+		t.Fatalf("second cancel: %v", err)
+	}
+	_ = cmd.Wait()
+}
+
+// TestCancelGracefulNilProcess verifies that cancelling a cmd that was never
+// started (nil Process) is a no-op.
+func TestCancelGracefulNilProcess(t *testing.T) {
+	cmd := exec.Command("true")
+	cancel := cancelGraceful(cmd, time.Second)
+	if err := cancel(); err != nil {
+		t.Fatalf("nil-process cancel: %v", err)
+	}
+}
+
+// TestCancelGracefulHelperProcess is the helper process entry point. It is
+// never run directly; the cancel tests above spawn it via -test.run.
+func TestCancelGracefulHelperProcess(_ *testing.T) {
+	mode := os.Getenv("GO_WANT_CANCEL_HELPER")
+	if mode == "" {
+		return
+	}
+	if mode == "ignore" {
+		signal.Ignore(syscall.SIGTERM)
+	} else {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGTERM)
+		go func() {
+			<-ch
+			os.Exit(0)
+		}()
+	}
+	// Sleep long enough for the parent to cancel us.
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
 }
