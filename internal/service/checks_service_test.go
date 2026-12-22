@@ -197,6 +197,60 @@ func TestChecksServiceNonForkWebhookDispatches(t *testing.T) {
 	}
 }
 
+// TestDispatchAffectedOnly verifies that smart-checks affected-only dispatch
+// (WS-3) appends the since=<before> filter when enabled and a before-SHA is
+// present, and omits it otherwise.
+func TestDispatchAffectedOnly(t *testing.T) {
+	cases := []struct {
+		name         string
+		affectedOnly bool
+		beforeSHA    string
+		wantSince    bool
+	}{
+		{name: "enabled + before present → since filter", affectedOnly: true, beforeSHA: "abc123def456", wantSince: true},
+		{name: "enabled + no before → no filter", affectedOnly: true, beforeSHA: "", wantSince: false},
+		{name: "disabled + before present → no filter", affectedOnly: false, beforeSHA: "abc123def456", wantSince: false},
+		{name: "disabled + no before → no filter", affectedOnly: false, beforeSHA: "", wantSince: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, runner, store := newChecksServiceForTest(t)
+			svc.WithAffectedOnly(tc.affectedOnly)
+			secretSvc := NewSecretService(repository.NewSecretRepo(store), []byte("0123456789abcdef0123456789abcdef"), logrus.New())
+			seedForgeSource(t, store, secretSvc)
+			body := []byte(`{"ref":"refs/heads/main","before":"` + tc.beforeSHA + `","after":"def789","repository":{"full_name":"acme/repo","default_branch":"main"}}`)
+			if tc.beforeSHA == "" {
+				body = []byte(`{"ref":"refs/heads/main","after":"def789","repository":{"full_name":"acme/repo","default_branch":"main"}}`)
+			}
+			_, err := svc.HandleWebhook(context.Background(), domain.ForgeGitHub, "src-1", map[string]string{"X-GitHub-Event": "push"}, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(runner.runs) != 1 {
+				t.Fatalf("runner runs = %d", len(runner.runs))
+			}
+			filters := runner.runs[0].Filters
+			hasSince := false
+			for _, f := range filters {
+				if f == "--since="+tc.beforeSHA {
+					hasSince = true
+				}
+			}
+			if hasSince != tc.wantSince {
+				t.Fatalf("filters = %v, wantSince=%v", filters, tc.wantSince)
+			}
+			// The record must persist before_sha.
+			record, err := svc.Get(context.Background(), runner.runs[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if record.BeforeSHA != tc.beforeSHA {
+				t.Fatalf("record.BeforeSHA = %q, want %q", record.BeforeSHA, tc.beforeSHA)
+			}
+		})
+	}
+}
+
 func TestChecksServiceForkHoldsUntilApproval(t *testing.T) {
 	svc, _, runner, store := newChecksServiceForTest(t)
 	secretSvc := NewSecretService(repository.NewSecretRepo(store), []byte("0123456789abcdef0123456789abcdef"), logrus.New())
@@ -890,6 +944,51 @@ func TestRecordLoadDescriptors(t *testing.T) {
 	}
 	if len(legacy.Checks) != 1 || len(legacy.Artifacts) != 0 {
 		t.Fatalf("legacy load = %+v", legacy)
+	}
+}
+
+// TestArtifactFromFiltersLinkForms verifies that both the legacy
+// (dag://provider/marker) and the beta.33+ canonical (dag://#Provider.marker)
+// link forms are accepted and passed through verbatim (WS-5, row 37).
+func TestArtifactFromFiltersLinkForms(t *testing.T) {
+	cases := []struct {
+		name     string
+		filters  map[string]string
+		wantLink string
+	}{
+		{
+			name:     "legacy dag://provider/marker",
+			filters:  map[string]string{"MODULE": "go", "LINK": "dag://go/test/TestGet"},
+			wantLink: "dag://go/test/TestGet",
+		},
+		{
+			name:     "beta.33+ dag://#Provider.marker",
+			filters:  map[string]string{"MODULE": "go", "LINK": "dag://#Go.test.TestGet"},
+			wantLink: "dag://#Go.test.TestGet",
+		},
+		{
+			name:     "DAG-LINK column with new form",
+			filters:  map[string]string{"MODULE": "vitest", "DAG-LINK": "dag://#Vitest.run.app"},
+			wantLink: "dag://#Vitest.run.app",
+		},
+		{
+			name:     "non-dag link ignored",
+			filters:  map[string]string{"MODULE": "go", "LINK": "https://example.com/x"},
+			wantLink: "",
+		},
+		{
+			name:     "no link column",
+			filters:  map[string]string{"MODULE": "go"},
+			wantLink: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := artifactFromFilters("check-name", tc.filters)
+			if ref.Link != tc.wantLink {
+				t.Fatalf("Link = %q, want %q", ref.Link, tc.wantLink)
+			}
+		})
 	}
 }
 

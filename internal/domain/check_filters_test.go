@@ -97,3 +97,41 @@ func TestMergeCheckFilters(t *testing.T) {
 		t.Fatal("invalid stored filter must fail validation")
 	}
 }
+
+// TestNormalizeCheckFiltersSince verifies that the Since field maps to the
+// canonical "--since=<sha>" filter (WS-3, smart checks) and that a 40-hex SHA
+// passes checkFilterRe validation unchanged.
+func TestNormalizeCheckFiltersSince(t *testing.T) {
+	sha := "abcdef0123456789abcdef0123456789abcdef01"
+	got, err := NormalizeCheckFilters(CheckRunFilters{Since: sha})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "--since=" + sha
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("NormalizeCheckFilters(Since) = %v, want [%s]", got, want)
+	}
+
+	// Since combines with other filters; since comes first.
+	combined, err := NormalizeCheckFilters(CheckRunFilters{
+		Since: sha,
+		Tests: []string{"TestGet"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(combined) != 2 || combined[0] != want || combined[1] != "--go-test=TestGet" {
+		t.Fatalf("combined = %v", combined)
+	}
+
+	// Empty Since produces no filter.
+	empty, err := NormalizeCheckFilters(CheckRunFilters{Since: ""})
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty Since = %v, %v", empty, err)
+	}
+
+	// An invalid Since (shell metacharacters) is rejected.
+	if _, err := NormalizeCheckFilters(CheckRunFilters{Since: "abc;rm -rf"}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("invalid Since err = %v, want ErrValidation", err)
+	}
+}

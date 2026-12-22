@@ -382,7 +382,7 @@ fleet:
   engine_cpu_limit: "2000m"                           # CPU limit per engine pod.
   engine_memory_request: "1Gi"                        # memory request per engine pod.
   engine_memory_limit: "8Gi"                          # memory limit per engine pod.
-  engine_termination_grace_seconds: 120               # termination grace period for engine pods.
+  engine_termination_grace_seconds: 420               # termination grace period for engine pods. Must exceed the engine's --graceful-stop-timeout (300s default on >= v1.0.0-beta.33) plus margin, or cache saves on stop are cut and scaled-down replicas restart cold.
   engine_pull_policy: "IfNotPresent"                   # engine image pull policy.
   engine_privileged: false                        # run engine container as privileged (set to true only if a BuildKit feature requires it).
   isolation: "per_org"                            # "per_org" (default) or "shared" engine/cache namespaces.
@@ -578,6 +578,10 @@ checks:
   oidc_audience: "dagger-kubernetes"
   # pass --silent to check-runner CLI calls (0.21.8+: lower per-session memory)
   silent: false
+  # smart-checks affected-only dispatch (dagger check --since=<before>, beta.33+):
+  # when a push webhook carries a before-SHA, only the checks the change affects
+  # are dispatched instead of the full check list. Default false (full dispatch).
+  affected_only: false
 
 # --- Dagger-native workflows (ADR-057) --------------------------------------
 workflows:

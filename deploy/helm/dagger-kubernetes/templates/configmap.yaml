@@ -308,6 +308,7 @@ data:
       gitlab_oidc_issuer: {{ .Values.supervisor.config.checks.gitlabOidcIssuer | quote }}
       oidc_audience: {{ .Values.supervisor.config.checks.oidcAudience | quote }}
       silent: {{ .Values.supervisor.config.checks.silent }}
+      affected_only: {{ .Values.supervisor.config.checks.affectedOnly }}
     workflows:
       enabled: {{ .Values.supervisor.config.workflows.enabled }}
       namespace: {{ default (include "dagger-kubernetes.namespace" .) .Values.supervisor.config.workflows.namespace | quote }}

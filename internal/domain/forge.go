@@ -134,11 +134,16 @@ func CanonicalForgeRepo(provider ForgeKind, baseURL, repo string) string {
 
 // WebhookEvent is the normalized forge webhook payload.
 type WebhookEvent struct {
-	Provider      ForgeKind
-	Event         string // push | tag | pull_request | release | issue_comment
-	Action        string
-	Repo          string
-	SHA           string
+	Provider ForgeKind
+	Event    string // push | tag | pull_request | release | issue_comment
+	Action   string
+	Repo     string
+	SHA      string
+	// BeforeSHA is the push payload's "before" field: the commit the pushed
+	// ref pointed at before this push. Empty for non-push events, tag pushes,
+	// branch creations (all-zero before), and PR events. Used by smart-checks
+	// affected-only dispatch (dagger check --since=<BeforeSHA>).
+	BeforeSHA     string
 	Ref           string
 	DefaultBranch string
 	TargetBranch  string
@@ -214,6 +219,7 @@ type CheckRunRecord struct {
 	Repo           string     `json:"repo"`
 	Event          string     `json:"event"`
 	SHA            string     `json:"sha"`
+	BeforeSHA      string     `json:"before_sha,omitempty"`
 	Ref            string     `json:"ref"`
 	DefaultBranch  string     `json:"default_branch,omitempty"`
 	TargetBranch   string     `json:"target_branch,omitempty"`
@@ -347,6 +353,9 @@ type CheckRunFilters struct {
 	Tests  []string `json:"tests,omitempty"`
 	Files  []string `json:"files,omitempty"`
 	Checks []string `json:"checks,omitempty"`
+	// Since is a commit SHA; NormalizeCheckFilters maps it to the canonical
+	// "since=<sha>" filter (dagger check --since, beta.33+ smart checks).
+	Since string `json:"since,omitempty"`
 }
 
 // ArtifactRef names one typed artifact a check covers. Typed artifacts
@@ -401,14 +410,24 @@ func invalidCheckFilter(raw string) error {
 
 // NormalizeCheckFilters converts a semantic filter request into canonical
 // "--key=value" argv entries, de-duplicated in request order.
+//
+//nolint:gocritic // CheckRunFilters is value-semantic; the Since field pushed it over the hugeParam threshold
 func NormalizeCheckFilters(f CheckRunFilters) ([]string, error) {
 	values := map[string][]string{
 		"tests":  f.Tests,
 		"files":  f.Files,
 		"checks": f.Checks,
 	}
-	out := make([]string, 0, len(f.Tests)+len(f.Files)+len(f.Checks))
+	out := make([]string, 0, len(f.Tests)+len(f.Files)+len(f.Checks)+1)
 	seen := make(map[string]bool, cap(out))
+	if f.Since != "" {
+		argv, err := CheckFilterArgv(fmt.Sprintf("since=%s", strings.TrimSpace(f.Since)))
+		if err != nil {
+			return nil, err
+		}
+		seen[argv] = true
+		out = append(out, argv)
+	}
 	for _, p := range checkFilterPrefixes {
 		for _, value := range values[p.category] {
 			value = strings.TrimSpace(value)
@@ -436,6 +455,8 @@ func NormalizeCheckFilters(f CheckRunFilters) ([]string, error) {
 // new semantic request. Stored filters keep their order; new entries are
 // appended once. Validation happens before any mutation so a bad request never
 // alters a record.
+//
+//nolint:gocritic // CheckRunFilters is value-semantic; the Since field pushed it over the hugeParam threshold
 func MergeCheckFilters(stored []string, f CheckRunFilters) ([]string, error) {
 	out := make([]string, 0, len(stored)+len(f.Tests)+len(f.Files)+len(f.Checks))
 	seen := make(map[string]bool, cap(out))

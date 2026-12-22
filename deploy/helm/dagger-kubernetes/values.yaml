@@ -381,7 +381,7 @@ supervisor:
 ## @param supervisor.config.fleet.engineCPULimit Engine CPU limit.
 ## @param supervisor.config.fleet.engineMemoryRequest Engine memory request.
 ## @param supervisor.config.fleet.engineMemoryLimit Engine memory limit.
-## @param supervisor.config.fleet.engineTerminationGraceSeconds Engine pod termination grace period.
+## @param supervisor.config.fleet.engineTerminationGraceSeconds Engine pod termination grace period (seconds). Must exceed the engine's --graceful-stop-timeout (300s default on >= v1.0.0-beta.33) plus margin, or cache saves on stop are cut.
 ## @param supervisor.config.fleet.enginePullPolicy Engine image pull policy.
 ## @param supervisor.config.fleet.enginePrivileged Run engine container in privileged mode.
 ##   Required by BuildKit/Dagger engine for mount/overlay operations that need
@@ -421,7 +421,7 @@ supervisor:
       engineCPULimit: "2000m"
       engineMemoryRequest: "1Gi"
       engineMemoryLimit: "8Gi"
-      engineTerminationGraceSeconds: 120
+      engineTerminationGraceSeconds: 420
       enginePullPolicy: "IfNotPresent"
       enginePrivileged: true
       engineNodeSelector: {}
@@ -546,6 +546,8 @@ supervisor:
       oidcAudience: "dagger-kubernetes"
 ## @param supervisor.config.checks.silent Run check-runner CLI calls with --silent (0.21.8+ skips the per-session frontend telemetry DB, lowering memory for concurrent runs).
       silent: false
+## @param supervisor.config.checks.affectedOnly Enable smart-checks affected-only dispatch (dagger check --since=<before>, beta.33+): only checks the push affects are dispatched. Default false (full dispatch).
+      affectedOnly: false
     workflows:
 ## @param supervisor.config.workflows.enabled Enable Dagger-native CD workflows (ADR-057).
       enabled: false

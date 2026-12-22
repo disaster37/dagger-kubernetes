@@ -58,6 +58,7 @@ type ChecksService struct {
 	rateLimiter   atomic.Pointer[WebhookRateLimiter]
 	enabled       atomic.Bool
 	silent        atomic.Bool
+	affectedOnly  atomic.Bool
 	logger        *logrus.Logger
 
 	// pendingApprovals holds out-of-order issue_comment approvals keyed by
@@ -123,6 +124,15 @@ func (s *ChecksService) WithEnabled(enabled bool) *ChecksService {
 // so dispatch logs state the effective mode.
 func (s *ChecksService) WithSilent(silent bool) *ChecksService {
 	s.silent.Store(silent)
+	return s
+}
+
+// WithAffectedOnly records whether smart-checks affected-only dispatch is
+// enabled (checks.affected_only). When true and a push webhook carried a
+// before-SHA, dispatch appends the since=<before> filter so only affected
+// checks run (dagger check --since, beta.33+).
+func (s *ChecksService) WithAffectedOnly(affectedOnly bool) *ChecksService {
+	s.affectedOnly.Store(affectedOnly)
 	return s
 }
 
@@ -321,6 +331,7 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 		Repo:          ev.Repo,
 		Event:         ev.Event,
 		SHA:           ev.SHA,
+		BeforeSHA:     ev.BeforeSHA,
 		Ref:           ev.Ref,
 		DefaultBranch: ev.DefaultBranch,
 		TargetBranch:  ev.TargetBranch,
@@ -500,13 +511,26 @@ func (s *ChecksService) dispatchCheckJob(ctx context.Context, src *domain.ForgeS
 		"check_run_id": record.ID,
 		"silent":       s.silent.Load(),
 	}).Info("dispatching check run")
+	filters := record.Filters
+	if s.affectedOnly.Load() && record.BeforeSHA != "" {
+		// Smart checks (beta.33+): dispatch only the checks the push affects.
+		// The since=<sha> filter passes domain.CheckFilterArgv validation
+		// unchanged; the runner appends it to both `dagger check -l` and each
+		// `dagger check <name>` invocation.
+		sinceFilter := fmt.Sprintf("--since=%s", record.BeforeSHA)
+		filters = append(append([]string(nil), filters...), sinceFilter)
+		s.logger.WithFields(logrus.Fields{
+			"check_run_id": record.ID,
+			"before_sha":   record.BeforeSHA,
+		}).Info("affected-only dispatch: since filter appended")
+	}
 	spec := &domain.CheckRunSpec{
 		ID: record.ID, OrgID: record.OrgID, ProjectID: record.ProjectID, SourceID: record.SourceID,
 		Provider: record.Provider, Repo: record.Repo, SHA: record.SHA, Ref: record.Ref,
 		DefaultBranch: record.DefaultBranch, TargetBranch: record.TargetBranch, Tag: record.Tag,
 		PRNumber: record.PRNumber, IsFork: record.IsFork, IsRelease: record.IsRelease,
 		Event: record.Event, Token: token, RunToken: runToken, CloneToken: cloneToken, Secrets: secrets,
-		CloneURL: domain.ForgeCloneURL(src.Provider, src.BaseURL, record.Repo), Filters: record.Filters,
+		CloneURL: domain.ForgeCloneURL(src.Provider, src.BaseURL, record.Repo), Filters: filters,
 	}
 	return s.runner.Run(ctx, spec)
 }
@@ -965,6 +989,8 @@ func (s *ChecksService) Rerun(ctx context.Context, runID string) (*domain.CheckR
 // RerunWithFilters resets a run, merges the requested typed filters into the
 // record, re-validates them, and re-dispatches. Invalid filters fail with
 // ErrValidation before the record is mutated. Fork runs still require approval.
+//
+//nolint:gocritic // CheckRunFilters is value-semantic; the Since field pushed it over the hugeParam threshold
 func (s *ChecksService) RerunWithFilters(ctx context.Context, runID string, f domain.CheckRunFilters) (*domain.CheckRunRecord, error) {
 	if !s.enabled.Load() {
 		return nil, fmt.Errorf("%w: cloud checks are disabled (checks.enabled is false)", domain.ErrValidation)
@@ -1235,6 +1261,7 @@ func (s *ChecksService) holdForkForApproval(ctx context.Context, src *domain.For
 		Repo:          ev.Repo,
 		Event:         ev.Event,
 		SHA:           ev.SHA,
+		BeforeSHA:     ev.BeforeSHA,
 		Ref:           ev.Ref,
 		DefaultBranch: ev.DefaultBranch,
 		TargetBranch:  ev.TargetBranch,

@@ -942,7 +942,7 @@ subchart values.
 | `supervisor.config.fleet.engineCPULimit` | string | `"2000m"` | Engine CPU limit. |
 | `supervisor.config.fleet.engineMemoryRequest` | string | `"1Gi"` | Engine memory request. |
 | `supervisor.config.fleet.engineMemoryLimit` | string | `"8Gi"` | Engine memory limit. |
-| `supervisor.config.fleet.engineTerminationGraceSeconds` | int | `120` | Engine pod termination grace period. |
+| `supervisor.config.fleet.engineTerminationGraceSeconds` | int | `420` | Engine pod termination grace period (seconds). Must exceed the engine's `--graceful-stop-timeout` (300s default on >= v1.0.0-beta.33) plus margin, or cache saves on stop are cut. |
 | `supervisor.config.fleet.enginePullPolicy` | string | `"IfNotPresent"` | Engine image pull policy. |
 | `supervisor.config.fleet.enginePrivileged` | bool | `true` | Run engine container in privileged mode (required by BuildKit/Dagger engine). |
 | `supervisor.config.fleet.engineNodeSelector` | object | `{}` | Node selector for engine pods. |
@@ -988,6 +988,7 @@ subchart values.
 | `supervisor.config.checks.gitlabOidcIssuer` | string | `"https://gitlab.com"` | Default GitLab CI OIDC issuer URL. |
 | `supervisor.config.checks.oidcAudience` | string | `"dagger-kubernetes"` | Expected audience of CI OIDC ID tokens. |
 | `supervisor.config.checks.silent` | bool | `false` | Run check-runner CLI calls with `--silent` (0.21.8+ skips the per-session frontend telemetry DB, lowering memory for concurrent runs). |
+| `supervisor.config.checks.affectedOnly` | bool | `false` | Enable smart-checks affected-only dispatch (`dagger check --since=<before>`, beta.33+): only checks the push affects are dispatched. Default false (full dispatch). |
 | `supervisor.config.workflows.enabled` | bool | `false` | Enable Dagger-native CD workflows (ADR-057). |
 | `supervisor.config.workflows.namespace` | string | `""` | Namespace for workflow Jobs (empty = release namespace). |
 | `supervisor.config.workflows.jobImage` | string | `""` | Runner image for workflow Jobs (empty = supervisor image `<repo>:<tag>`). |
