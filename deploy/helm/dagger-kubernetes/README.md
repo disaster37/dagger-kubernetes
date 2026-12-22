@@ -996,6 +996,12 @@ subchart values.
 | `supervisor.config.workflows.maxParallel` | int | `8` | Max concurrently running jobs in one workflow run. |
 | `supervisor.config.workflows.silent` | bool | `false` | Run workflow-runner CLI calls with `--silent` (same semantics as `checks.silent`). |
 | `supervisor.config.workflows.discoveryPaths` | array | `[]` | Workdir-relative directories scanned for workflow files. Empty = the supervisor default (`.dagger/workflows`); the chart omits the key so future defaults apply. |
+| `supervisor.config.forge.github.approvalTag` | string | `"/dagger-approve"` | PR comment tag that approves fork-PR runs (issue #91). Must match ^/[a-z0-9-]{1,64}$. |
+| `supervisor.config.forge.github.telemetryProvisioningEnabled` | bool | `false` | Kill switch for issue #91 use case 3 (GitHub Actions secrets/variables provisioning on telemetry-mode repos). |
+| `supervisor.config.forge.webhookRateLimit.enabled` | bool | `true` | Enable application-level webhook rate limiting (issue #91, in-memory leader-local fixed 1-minute window). |
+| `supervisor.config.forge.webhookRateLimit.perSourcePerMinute` | int | `60` | Max webhooks per repo source per minute. |
+| `supervisor.config.forge.webhookRateLimit.perOrgPerMinute` | int | `300` | Max webhooks per org per minute. |
+| `supervisor.config.forge.webhookRateLimit.burst` | int | `10` | Burst allowance above the per-minute rate. |
 | `supervisor.config.forge.github.oauth.enabled` | bool | `false` | Enable the GitHub OAuth App redirect flow for credential linking (independent of `auth.oauth`). Requires `clientId` and `clientSecret` (or `clientSecretRef`). Leave false for a device-flow-only or PAT-only setup. |
 | `supervisor.config.forge.github.oauth.clientId` | string | `""` | GitHub OAuth App client ID (public; safe in the ConfigMap). With `deviceFlowEnabled=true` it enables device-flow-only linking without a secret or callback URL; required when `enabled=true`. |
 | `supervisor.config.forge.github.oauth.clientSecret` | string | `""` | GitHub OAuth App client secret (rendered into the `<release>-github-integration-oauth` Secret). Required only for the redirect flow (`enabled=true`); leave empty for device-flow-only. |

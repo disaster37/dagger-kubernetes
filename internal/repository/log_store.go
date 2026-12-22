@@ -87,6 +87,10 @@ var logsFetchDeadline = 25 * time.Second
 // logVerboseAttr is the Loki record attribute Dagger sets on -v output.
 const logVerboseAttr = "dagger.io/logs.verbose"
 
+// logContentTypeAttr marks a Loki record whose body is a serialized Dagger
+// payload (e.g. application/vnd.dagger.call+proto) rather than a log line.
+const logContentTypeAttr = "dagger.io/content.type"
+
 type LogsClient struct {
 	lokiURL    string
 	httpClient *http.Client
@@ -501,6 +505,11 @@ func (st *searchScanState) scanBatch(raw []domain.LogEntry, spanSet map[string]s
 			// Dagger -v output: hidden unless the caller opted in (?verbose=1).
 			continue
 		}
+		if entry.Internal && !req.IncludeVerbose {
+			// Engine-internal payload (content.type proto) or empty-body record:
+			// hidden unless the caller opted in (?verbose=1).
+			continue
+		}
 		if !matchLogLine(entry.Line, req.Query, req.Mode, re) {
 			continue
 		}
@@ -608,7 +617,8 @@ func isDeadlineErr(err error) bool {
 // entryFromValue decodes one Loki value into a LogEntry; ok=false when the
 // timestamp is unparseable (the entry is skipped, as before). The log line is
 // decoded once per entry: a wide scan parses thousands of lines, and the span
-// id and the verbose marker both live in the same JSON record.
+// id, verbose marker and internal-record classification all live in the same
+// JSON record.
 func entryFromValue(stream map[string]string, v lokiLogValue) (domain.LogEntry, bool) {
 	ts, err := parseNanos(v.Timestamp)
 	if err != nil {
@@ -620,23 +630,61 @@ func entryFromValue(stream map[string]string, v lokiLogValue) (domain.LogEntry, 
 		Line:      v.Line,
 		SpanID:    spanIDFromRecord(stream, v, rec),
 		Verbose:   attrBoolValue(rec.Attributes[logVerboseAttr]),
+		Internal:  engineInternalRecord(rec),
 	}, true
 }
 
 // logLineRecord is the subset of a lokiexporter JSON log line the repository
-// reads: the record-level span id and the record attributes that carry the
-// verbose marker.
+// reads: the record-level span id, the body (to spot empty progress records)
+// and the record attributes that carry the verbose/content-type markers.
 type logLineRecord struct {
 	SpanID     string                 `json:"spanid"`
+	Body       *string                `json:"body"`
 	Attributes map[string]interface{} `json:"attributes"`
+	// Parsed is true only when the line was a JSON object. A non-JSON line
+	// stays a valid user log and is never classified as engine-internal.
+	Parsed bool `json:"-"`
 }
 
 // decodeLogLine decodes a log line into a logLineRecord in a single pass. A
-// non-JSON line decodes to the zero record: no span id, not verbose.
+// non-JSON line decodes to the zero record: no span id, not parsed, not
+// verbose/internal.
 func decodeLogLine(line string) logLineRecord {
 	var rec logLineRecord
-	_ = json.Unmarshal([]byte(line), &rec)
+	if err := json.Unmarshal([]byte(line), &rec); err != nil {
+		return logLineRecord{}
+	}
+	rec.Parsed = true
 	return rec
+}
+
+// engineInternalRecord reports whether a decoded Loki record carries no
+// readable user log: it is a Dagger payload record (dagger.io/content.type, e.g.
+// application/vnd.dagger.call+proto) or its body is empty/whitespace-only
+// (stdio.eof markers, engine progress ticks). Non-JSON lines and JSON records
+// with real text bodies stay user logs.
+func engineInternalRecord(rec logLineRecord) bool {
+	if !rec.Parsed {
+		return false
+	}
+	if attrStringValue(rec.Attributes[logContentTypeAttr]) != "" {
+		return true
+	}
+	return rec.Body != nil && strings.TrimSpace(*rec.Body) == ""
+}
+
+// attrStringValue reads a flat string attribute or an OTLP AnyValue object
+// ({stringValue: "..."}); anything else is empty.
+func attrStringValue(v interface{}) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case map[string]interface{}:
+		if sv, ok := t["stringValue"].(string); ok {
+			return sv
+		}
+	}
+	return ""
 }
 
 // lokiResult mirrors the Loki query_range / query response payload.

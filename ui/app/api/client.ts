@@ -45,6 +45,7 @@ import type {
   RemoteCacheStats,
   SecretMeta,
   Providers,
+  TelemetryProvisioningStatus,
   TokenMeta,
   TraceDetail,
   TraceFilterParams,
@@ -242,12 +243,19 @@ export async function revokeMyToken(): Promise<void> {
 
 // --- Traces / fleet / cache ---
 export async function fetchTraces(filter: TraceFilterParams = {}): Promise<TraceRow[]> {
-  const params: Record<string, string> = {}
+  const params: Record<string, string | string[]> = {}
   if (filter.groupId) params.group_id = filter.groupId
   if (filter.ciRepo) params.ci_repo = filter.ciRepo
   if (filter.user) params.user = filter.user
   if (filter.org) params.org = filter.org
-  const { data } = await api.get('/api/v1/traces', { params })
+  // Issue #91 D8: repeatable origin/run_kind + mine. Axios serializes array
+  // values as repeatable query params (origin=a&origin=b) only with
+  // `indexes: null`; the default emits origin[]=a which the Hertz backend
+  // (PeekAll("origin")) would not match.
+  if (filter.origins && filter.origins.length > 0) params.origin = filter.origins
+  if (filter.runKinds && filter.runKinds.length > 0) params.run_kind = filter.runKinds
+  if (filter.mine !== undefined) params.mine = String(filter.mine)
+  const { data } = await api.get('/api/v1/traces', { params, paramsSerializer: { indexes: null } })
   return (data as TraceRow[] | null) ?? []
 }
 export async function fetchTrace(id: string): Promise<TraceDetail> {
@@ -543,7 +551,7 @@ export async function deleteOrgGitHubAccount(org: string, accountId: string, cas
 }
 export async function fetchOrgRepoSettings(org: string): Promise<OrgRepoSettings[]> {
   const { data } = await api.post('/query', {
-    query: `query($org: String!) { org(name: $org) { repoSettings { repo isPublic effectiveRunChecksOnDefaultBranch effectiveRunChecksOnPullRequest effectiveRunChecksOnBranchPush } } }`,
+    query: `query($org: String!) { org(name: $org) { repoSettings { repo isPublic effectiveRunChecksOnDefaultBranch effectiveRunChecksOnPullRequest effectiveRunChecksOnBranchPush enrollmentMode } } }`,
     variables: { org },
   }, { authRecovery: 'local' } as AuthRequestConfig)
   return (data?.data?.org?.repoSettings as OrgRepoSettings[] | null) ?? []
@@ -556,12 +564,36 @@ export async function enableOrgGitHubSources(org: string, accountId: string, rep
   const { data } = await api.post(`/api/v1/orgs/${org}/github/sources`, { account_id: accountId, repos }, { authRecovery: 'local' } as AuthRequestConfig)
   return data
 }
-export async function updateOrgGitHubRepoSettings(org: string, owner: string, repo: string, payload: { run_checks_on_default_branch?: boolean; run_checks_on_pull_request?: boolean; run_checks_on_branch_push?: boolean; is_public?: boolean }): Promise<RepoSetting> {
+export async function updateOrgGitHubRepoSettings(org: string, owner: string, repo: string, payload: { run_checks_on_default_branch?: boolean; run_checks_on_pull_request?: boolean; run_checks_on_branch_push?: boolean; is_public?: boolean; enrollment_mode?: string }): Promise<RepoSetting> {
   const { data } = await api.put(`/api/v1/orgs/${org}/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings`, payload, { authRecovery: 'local' } as AuthRequestConfig)
   return data
 }
 export async function deleteOrgGitHubRepoClaim(org: string, owner: string, repo: string): Promise<void> {
   await api.delete(`/api/v1/orgs/${org}/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/claim`, { authRecovery: 'local' } as AuthRequestConfig)
+}
+
+// --- Telemetry provisioning (issue #91 use case 3) ---
+function telemetryRepoPath(org: string, owner: string, repo: string): string {
+  return `/api/v1/orgs/${org}/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/telemetry`
+}
+export async function provisionTelemetry(org: string, owner: string, repo: string): Promise<TelemetryProvisioningStatus> {
+  const { data } = await api.post(`${telemetryRepoPath(org, owner, repo)}/provision`, null, { authRecovery: 'local' } as AuthRequestConfig)
+  return data
+}
+export async function deprovisionTelemetry(org: string, owner: string, repo: string): Promise<void> {
+  await api.delete(`${telemetryRepoPath(org, owner, repo)}/provision`, { authRecovery: 'local' } as AuthRequestConfig)
+}
+export async function getTelemetryStatus(org: string, owner: string, repo: string): Promise<TelemetryProvisioningStatus> {
+  const { data } = await api.get(`${telemetryRepoPath(org, owner, repo)}/status`, { authRecovery: 'local' } as AuthRequestConfig)
+  return data
+}
+// The snippet endpoint returns raw YAML (text/yaml), not JSON.
+export async function getTelemetryWorkflowSnippet(org: string, owner: string, repo: string): Promise<string> {
+  const { data } = await api.get(`${telemetryRepoPath(org, owner, repo)}/workflow`, {
+    authRecovery: 'local',
+    responseType: 'text',
+  } as AuthRequestConfig)
+  return typeof data === 'string' ? data : String(data ?? '')
 }
 
 // --- Cloud Checks ---

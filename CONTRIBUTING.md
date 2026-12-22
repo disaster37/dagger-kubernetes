@@ -337,3 +337,48 @@ directory. When editing one, copy it verbatim to the other and verify with
 - [ ] `config/config.app.yaml.sample` updated if config keys changed
 - [ ] `docs/README.md` updated if user-facing behavior changed
 - [ ] `docs/design/` updated if architectural decisions changed
+
+## Testing git webhook / CI use cases (issue #91)
+
+Three enrollment modes are supported per repo (see ADR-075): `checks`
+(default), `workflows`, `telemetry`. Manual operator validation requires a
+deployment (local cluster per `AGENTS.local.md` §6) and a GitHub org where the
+operator has admin.
+
+### Repo 1: checks-only (`dagger-kubernetes-test-checks`)
+1. Create a private repo with a Dagger module with at least one check.
+2. In the UI: org → Integrations → GitHub → claim the repo → set enrollment
+   mode = **Checks** → enable triggers (default branch + PR).
+3. Push to `main` → webhook → `CheckRunRecord` → K8s Job runs `dagger check`.
+4. Fork PR → `waiting_approval` until `/dagger-approve` comment by owner.
+
+### Repo 2: workflows with embedded checks (`dagger-kubernetes-test-workflows`)
+1. Create a private repo with `.dagger/workflows/ci.yaml`:
+   ```yaml
+   name: ci
+   on: {push: true, pull_request: true}
+   checks: true
+   jobs:
+     lint: {call: checks:lint}
+     build: {call: build:image, needs: [lint]}
+   ```
+2. Claim repo, set enrollment mode = **Workflows**.
+3. Push → workflow run started, NO separate `CheckRunRecord`/check Job.
+
+### Repo 3: remote-CI telemetry (`dagger-kubernetes-test-logs-metrics`)
+1. Create a private repo with a Dagger module.
+2. Claim repo, set enrollment mode = **Telemetry only**.
+3. `POST .../telemetry/provision` (or UI button) to provision GitHub Actions
+   secrets/vars. Requires `forge.github.telemetry_provisioning_enabled: true`.
+4. Commit the generated `.github/workflows/dagger-telemetry.yaml` (from
+   `GET .../telemetry/workflow`).
+5. Push → GHA runs Dagger → traces appear in `/pipelines` with origin
+   `remote-ci` (enable the "Remote CI" filter checkbox).
+
+### Security validation checklist
+- Fork PR from external org → no auto-run; `waiting_approval`.
+- External user comments `/dagger-approve` → ignored (not a collaborator).
+- Owner comments `/dagger-approve` → run starts, bound to current head SHA.
+- Owner approves, then external user pushes new commit → approval invalidated.
+- 100 rapid commits → rate limiter returns 429 after threshold.
+- Fork PR run → no org/project secrets in the Job env.

@@ -45,8 +45,9 @@ func (g *GitHubForge) RegisterWebhook(ctx context.Context, source *domain.ForgeS
 		"active": true,
 		// Narrow to the events Cloud Checks acts on (push covers branch + tag);
 		// the handler-side classifier stays authoritative for pre-existing ["*"]
-		// hooks.
-		"events": []string{"push", "pull_request", "release"},
+		// hooks. issue_comment is registered for the PR approval-tag flow
+		// (issue #91, D7).
+		"events": []string{"push", "pull_request", "release", "issue_comment"},
 		"config": map[string]string{"url": callbackURL, "content_type": "json", "secret": secret},
 	})
 	if err != nil {

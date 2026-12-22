@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // WebhookDisposition is the classification of one forge delivery: whether it is
@@ -91,6 +93,24 @@ func classifyGitStyleWebhook(provider ForgeKind, rawEvent string, body []byte) (
 			return nil, fmt.Errorf("decode %s webhook: %w", provider, err)
 		}
 		if !releaseActionAllowed(payload.Action) || payload.Release.TagName == "" {
+			d.Reason = "unsupported_action"
+			return d, nil
+		}
+	case "issue_comment":
+		var payload struct {
+			Action  string `json:"action"`
+			Comment struct {
+				Body string `json:"body"`
+			} `json:"comment"`
+			Issue struct {
+				PullRequest *json.RawMessage `json:"pull_request"`
+			} `json:"issue"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return nil, fmt.Errorf("decode %s webhook: %w", provider, err)
+		}
+		// Only action="created" on a PR (issue.pull_request != nil) is actionable.
+		if payload.Action != "created" || payload.Issue.PullRequest == nil {
 			d.Reason = "unsupported_action"
 			return d, nil
 		}
@@ -242,6 +262,29 @@ func parseGitStyleWebhook(provider ForgeKind, event string, body []byte) (*Webho
 		Release struct {
 			TagName string `json:"tag_name"`
 		} `json:"release"`
+		Comment struct {
+			Body              string `json:"body"`
+			AuthorAssociation string `json:"author_association"`
+			User              struct {
+				Login string `json:"login"`
+			} `json:"user"`
+		} `json:"comment"`
+		Issue struct {
+			Number      int `json:"number"`
+			PullRequest *struct {
+				Head struct {
+					SHA  string `json:"sha"`
+					Repo struct {
+						ID int64 `json:"id"`
+					} `json:"repo"`
+				} `json:"head"`
+				Base struct {
+					Repo struct {
+						ID int64 `json:"id"`
+					} `json:"repo"`
+				} `json:"base"`
+			} `json:"pull_request"`
+		} `json:"issue"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode %s webhook: %w", provider, err)
@@ -263,8 +306,48 @@ func parseGitStyleWebhook(provider ForgeKind, event string, body []byte) (*Webho
 	case "release":
 		ev.Release = payload.Release.TagName
 		ev.Tag = payload.Release.TagName
+	case "issue_comment":
+		ev.CommentBody = payload.Comment.Body
+		ev.CommentAuthor = payload.Comment.User.Login
+		ev.CommentAssociation = payload.Comment.AuthorAssociation
+		if payload.Issue.PullRequest != nil {
+			ev.PRNumber = payload.Issue.Number
+			ev.SHA = payload.Issue.PullRequest.Head.SHA
+			ev.SourceRepoID = fmt.Sprintf("%d", payload.Issue.PullRequest.Head.Repo.ID)
+			ev.TargetRepoID = fmt.Sprintf("%d", payload.Issue.PullRequest.Base.Repo.ID)
+			ev.IsFork = ev.SourceRepoID != ev.TargetRepoID
+		}
 	}
 	return ev, nil
+}
+
+// ParseApprovalTag parses a PR comment body for the approval tag. The trimmed
+// body must equal the tag exactly, or start with the tag followed by whitespace
+// and an optional "include-secrets" argument. Case-sensitive, no substring
+// matching: "/dagger-approve-evil" and "/dagger-approveinclude-secrets" (no
+// whitespace boundary) are both rejected.
+func ParseApprovalTag(body, tag string) (includeSecrets, ok bool) {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == tag {
+		return false, true
+	}
+	if !strings.HasPrefix(trimmed, tag) {
+		return false, false
+	}
+	rest := trimmed[len(tag):]
+	// The tag must be followed by whitespace; a glued suffix is not an argument.
+	sep, _ := utf8.DecodeRuneInString(rest)
+	if !unicode.IsSpace(sep) {
+		return false, false
+	}
+	switch arg := strings.TrimSpace(rest); arg {
+	case "":
+		return false, true
+	case "include-secrets":
+		return true, true
+	default:
+		return false, false
+	}
 }
 
 func parseGitLabWebhook(event string, body []byte) (*WebhookEvent, error) {

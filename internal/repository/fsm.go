@@ -3207,6 +3207,15 @@ func (s *fsmState) upsertTraceIngest(m *domain.TraceMeta) {
 	if m.ModuleCommit != "" {
 		existing.ModuleCommit = m.ModuleCommit
 	}
+	// Pipeline visibility classification (issue #91, D9). Written by the ingest
+	// classifier (ChecksService.ClassifyAndPersistOrigin) and by seeded rows;
+	// a new non-empty value wins, mirroring the other ingest fields.
+	if m.Origin != "" {
+		existing.Origin = m.Origin
+	}
+	if m.RunKind != "" {
+		existing.RunKind = m.RunKind
+	}
 	if m.DurationMS != 0 {
 		existing.DurationMS = m.DurationMS
 	}
@@ -3614,6 +3623,29 @@ func (f *FSM) traceStats(orgID string) (int, time.Time) {
 	return count, oldest
 }
 
+// traceMatchesVisibilityFilters applies the issue #91 D8 pipeline-visibility
+// filters (origin/run_kind/mine) on top of the joined display row. These can
+// only narrow, never widen, the existing org/group/user scoping in
+// traceMatches. Extracted from listTraces to keep its cyclomatic complexity
+// under the gocyclo threshold.
+func traceMatchesVisibilityFilters(filter *domain.TraceFilter, r *domain.TraceListResult) bool {
+	if len(filter.Origins) > 0 && !originMatches(filter.Origins, r.Origin) {
+		return false
+	}
+	if len(filter.RunKinds) > 0 && !runKindMatches(filter.RunKinds, r.RunKind) {
+		return false
+	}
+	if filter.Mine != nil && filter.UserID != "" {
+		if *filter.Mine && r.UserID != filter.UserID {
+			return false
+		}
+		if !*filter.Mine && r.UserID == filter.UserID {
+			return false
+		}
+	}
+	return true
+}
+
 // listTraces applies the filter, joins group/user names, sorts by
 // COALESCE(started_at, updated_at) DESC, and clamps the limit. The filter is
 // taken by pointer: TraceFilter exceeds gocritic's hugeParam threshold.
@@ -3646,6 +3678,9 @@ func (f *FSM) listTraces(filter *domain.TraceFilter) []*domain.TraceListResult {
 		if filter.Username != "" && !containsFold(r.Username, filter.Username) {
 			continue
 		}
+		if !traceMatchesVisibilityFilters(filter, r) {
+			continue
+		}
 		out = append(out, r)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -3667,6 +3702,32 @@ func traceSortKey(m *domain.TraceMeta) time.Time {
 		return m.StartedAt
 	}
 	return m.UpdatedAt
+}
+
+// originMatches reports whether a trace's origin matches any of the requested
+// origins. Empty origin on the trace means "user" (legacy rows).
+func originMatches(origins []string, traceOrigin string) bool {
+	if traceOrigin == "" {
+		traceOrigin = "user"
+	}
+	for _, o := range origins {
+		if o == traceOrigin {
+			return true
+		}
+	}
+	return false
+}
+
+// runKindMatches reports whether a trace's run kind matches any of the
+// requested run kinds. Empty run kind on the trace matches only an empty
+// filter entry.
+func runKindMatches(runKinds []string, traceRunKind string) bool {
+	for _, rk := range runKinds {
+		if rk == traceRunKind {
+			return true
+		}
+	}
+	return false
 }
 
 // containsFold reports whether s contains substr (ASCII case-insensitive).

@@ -153,6 +153,11 @@ func (s *Server) writeWebhookResult(c *app.RequestContext, provider domain.Forge
 			writeError(c, consts.StatusUnauthorized, "invalid webhook signature")
 			return
 		}
+		if errors.Is(err, domain.ErrRateLimited) {
+			c.Response.Header.Set("Retry-After", "60")
+			writeError(c, consts.StatusTooManyRequests, "webhook rate limit exceeded")
+			return
+		}
 		s.writeServiceError(c, err)
 		return
 	}

@@ -17,6 +17,11 @@ import (
 // handleTracesList returns a scoped list of trace metadata. Admins see all
 // (with an optional ?group_id= filter, including "unassigned"); users see
 // traces in their groups plus their own unassigned traces.
+//
+// Issue #91 D8: additional filter params origin (repeatable), run_kind
+// (repeatable), mine (true/false). Server-side defaults prevent leaking other
+// users' traces by craftable URLs: origin defaults to ["user","dagger-kubernetes"]
+// (remote-ci hidden unless explicitly requested).
 func (s *Server) handleTracesList(ctx context.Context, c *app.RequestContext) {
 	id, ok := s.resolveIdentity(ctx, c)
 	if !ok {
@@ -27,6 +32,21 @@ func (s *Server) handleTracesList(ctx context.Context, c *app.RequestContext) {
 		Limit:    clampLimit(c.Query("limit")),
 		CIRepo:   strings.TrimSpace(c.Query("ci_repo")),
 		Username: strings.TrimSpace(c.Query("user")),
+	}
+	// Issue #91 D8: parse origin/run_kind/mine query params.
+	for _, o := range c.QueryArgs().PeekAll("origin") {
+		if v := strings.TrimSpace(string(o)); v != "" {
+			f.Origins = append(f.Origins, v)
+		}
+	}
+	for _, rk := range c.QueryArgs().PeekAll("run_kind") {
+		if v := strings.TrimSpace(string(rk)); v != "" {
+			f.RunKinds = append(f.RunKinds, v)
+		}
+	}
+	if m := strings.TrimSpace(c.Query("mine")); m == "true" || m == "false" {
+		v := m == "true"
+		f.Mine = &v
 	}
 	allOrgs := id.IsAdmin() && c.Query("org") == "all"
 	if !allOrgs {
@@ -51,6 +71,12 @@ func (s *Server) handleTracesList(ctx context.Context, c *app.RequestContext) {
 	} else {
 		f.GroupIDs = id.GroupIDs
 		f.UserID = id.UserID
+	}
+	// Issue #91 D8: server-side defaults. Non-admin users are already scoped
+	// to their own traces via f.UserID. The origin default hides remote-ci
+	// unless explicitly requested.
+	if len(f.Origins) == 0 {
+		f.Origins = []string{service.TraceOriginUser, service.TraceOriginDaggerKubernetes}
 	}
 
 	res, err := s.traceMeta.List(ctx, &f)

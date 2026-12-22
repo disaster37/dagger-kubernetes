@@ -125,7 +125,7 @@ type GitLabSourceAccess { connectionID: String! }
 type EntireInstallation { id: ID! name: String! manageURL: String! }
 type Repo { name: String! fullName: String! private: Boolean! }
 type ModuleRecommendation { moduleRef: String! version: String! reason: String }
-type RepoSettings { repo: String! isPublic: Boolean! effectiveRunChecksOnDefaultBranch: Boolean! effectiveRunChecksOnPullRequest: Boolean! effectiveRunChecksOnBranchPush: Boolean! }
+type RepoSettings { repo: String! isPublic: Boolean! effectiveRunChecksOnDefaultBranch: Boolean! effectiveRunChecksOnPullRequest: Boolean! effectiveRunChecksOnBranchPush: Boolean! enrollmentMode: String }
 input RepoSettingInput { repo: String! isPublic: Boolean sourceId: ID runChecksOnDefaultBranch: Boolean runChecksOnPullRequest: Boolean runChecksOnBranchPush: Boolean }
 `
 

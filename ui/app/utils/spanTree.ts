@@ -79,22 +79,43 @@ export function visibleChildren(nodes: SpanNode[]): SpanNode[] {
 }
 
 // hasMeaningfulExec reports whether a span carries an exec view-model worth
-// showing (a command, a declared entrypoint, env, workdir/user, or a
-// non-zero/failed exit code). The entrypoint case keeps an internal
-// Container.withEntrypoint span visible so its content is not hidden; it
-// mirrors service.HasMeaningfulExec one-for-one (parity test: span-tree.mjs).
+// showing (a command, a declared entrypoint, env, workdir/user on a
+// non-internal span, or a non-zero/failed exit code). The entrypoint case
+// keeps an internal Container.withEntrypoint span visible so its content is not
+// hidden, while an internal config-only span (Container.withWorkdir/withUser)
+// stays folded; it mirrors service.HasMeaningfulExec one-for-one (parity test:
+// span-tree.mjs).
 export function hasMeaningfulExec(n: SpanNode): boolean {
   const exec = n.exec
   if (!exec) return false
   if (exec.args && exec.args.length > 0) return true
   if (exec.entrypoint && exec.entrypoint.length > 0) return true
   if (exec.env && exec.env.length > 0) return true
-  if (exec.cwd) return true
-  if (exec.user) return true
+  // cwd/user alone only make a NON-internal span meaningful: a hidden config
+  // span (internal Container.withWorkdir/withUser) is not a user step and must
+  // stay folded (mirrors service.HasMeaningfulExec one-for-one).
+  if (!isInternalSpan(n) && (exec.cwd || exec.user)) return true
   if (exec.exit_code !== null && exec.exit_code !== undefined) {
     return exec.exit_code !== 0 || n.status === 'failed'
   }
   return false
+}
+
+// execLogPairParent returns the parent span whose logs belong to focus when the
+// 1.0-beta engine splits an exec into a Container.withExec definition span and
+// an inner exec.run span: stdout/stderr are logged on the parent withExec, not
+// on exec.run. Pairing requires the same non-empty dagger.io/dag.digest (or
+// the same derived command when no digest is present). Mirrors
+// service.execLogPairParent one-for-one.
+export function execLogPairParent(focus: SpanNode | null | undefined, parent: SpanNode | null | undefined): SpanNode | null {
+  if (!focus || !parent) return null
+  if (focus.name.trim().toLowerCase() !== 'exec.run') return null
+  const parentName = parent.name.toLowerCase()
+  if (!parentName.includes('withexec') || parentName.includes('resume')) return null
+  const da = (focus.attributes?.['dagger.io/dag.digest'] ?? '').trim()
+  const db = (parent.attributes?.['dagger.io/dag.digest'] ?? '').trim()
+  if (da || db) return da.length > 0 && da === db ? parent : null
+  return sameCommand(focus.exec, parent.exec) ? parent : null
 }
 
 // sameCommand reports whether two exec view-models describe the same command
@@ -113,16 +134,22 @@ function sameCommand(a: ExecInfo | null | undefined, b: ExecInfo | null | undefi
 // computeRowOwners maps every span in focus's subtree to the span_id of the
 // visible row (a direct visible child of focus) that owns its logs. Spans that
 // roll up to focus itself map to focus.span_id. Internal spans are omitted
-// (their logs are "unattributed"). Mirrors the old ownerBySpanID/passthrough
-// rules (internal first, then transparent), except that a non-transparent span
-// which is not itself a visible row (a deeper descendant) rolls its logs up to
-// the nearest visible row instead of owning them: the row is the only thing on
-// screen, so its badge/count must cover the whole subtree. A collapsed
+// (their logs are "unattributed"). When focus is an exec.run paired with its
+// Container.withExec parent (execLogPairParent), the parent span is mapped to
+// focus too because the engine logs that exec's stdout/stderr on the parent.
+// Mirrors the old ownerBySpanID/passthrough rules (internal first, then
+// transparent), except that a non-transparent span which is not itself a
+// visible row (a deeper descendant) rolls its logs up to the nearest visible
+// row instead of owning them: the row is the only thing on screen, so its
+// badge/count must cover the whole subtree. A collapsed
 // (dagger.io/ui.encapsulate) row participates as a normal row, so its hidden
 // descendants inherit its owner rather than rendering "unattributed".
-export function computeRowOwners(focus: SpanNode): Map<string, string> {
+export function computeRowOwners(focus: SpanNode, parent?: SpanNode | null): Map<string, string> {
   const map = new Map<string, string>()
   map.set(focus.span_id, focus.span_id)
+  if (execLogPairParent(focus, parent)) {
+    map.set(parent!.span_id, focus.span_id)
+  }
   const rowIDs = new Set(visibleChildren(focus.children).map((r) => r.span_id))
   const assign = (n: SpanNode, rowOwner: string) => {
     if (isInternalSpan(n)) {
@@ -585,9 +612,20 @@ export function logText(line: string): string | null {
   }
   if (isBase64(candidate)) {
     const decoded = decodeBase64UTF8(candidate)
-    return decoded !== null ? decoded : '[binary log data]'
+    if (decoded === null || hasBinaryControlChars(decoded)) return '[binary log data]'
+    return decoded
   }
   return text
+}
+
+// hasBinaryControlChars reports whether decoded text contains control
+// characters that a human log line never uses (NUL, ESC, other C0 controls
+// except tab/newline/CR, DEL). Protobuf payloads base64-encoded in the log
+// body often stay valid UTF-8 while carrying these bytes; without this check
+// they would render as raw `xxh3:… Container.withExec` garbage instead of the
+// binary placeholder.
+function hasBinaryControlChars(s: string): boolean {
+  return /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(s)
 }
 
 function isBase64(s: string): boolean {

@@ -280,3 +280,25 @@ func TestGitHubOrgWebhookSecretScope(t *testing.T) {
 		seen[scope] = true
 	}
 }
+
+func TestRepoSettingMode(t *testing.T) {
+	tests := []struct {
+		name     string
+		setting  *RepoSetting
+		wantMode string
+	}{
+		{"nil setting", nil, EnrollmentModeChecks},
+		{"empty mode (legacy)", &RepoSetting{}, EnrollmentModeChecks},
+		{"explicit checks", &RepoSetting{EnrollmentMode: EnrollmentModeChecks}, EnrollmentModeChecks},
+		{"workflows", &RepoSetting{EnrollmentMode: EnrollmentModeWorkflows}, EnrollmentModeWorkflows},
+		{"telemetry", &RepoSetting{EnrollmentMode: EnrollmentModeTelemetry}, EnrollmentModeTelemetry},
+		{"unknown falls back to checks", &RepoSetting{EnrollmentMode: "bogus"}, EnrollmentModeChecks},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.setting.Mode(); got != tt.wantMode {
+				t.Errorf("Mode() = %q, want %q", got, tt.wantMode)
+			}
+		})
+	}
+}

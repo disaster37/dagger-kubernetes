@@ -346,6 +346,8 @@ data:
         # valid and the expanded path must be one [a-zA-Z0-9_-]{1,64} segment.
         webhook_bridge:
           url: {{ .Values.supervisor.config.forge.github.webhookBridge.url | quote }}
+        approval_tag: {{ .Values.supervisor.config.forge.github.approvalTag | quote }}
+        telemetry_provisioning_enabled: {{ .Values.supervisor.config.forge.github.telemetryProvisioningEnabled }}
         oauth:
           enabled: {{ .Values.supervisor.config.forge.github.oauth.enabled }}
           client_id: {{ .Values.supervisor.config.forge.github.oauth.clientId | quote }}
@@ -357,6 +359,11 @@ data:
           refresh_enabled: {{ .Values.supervisor.config.forge.github.oauth.refreshEnabled }}
           refresh_skew: {{ .Values.supervisor.config.forge.github.oauth.refreshSkew | quote }}
           allowed_redirect_uris: {{ .Values.supervisor.config.forge.github.oauth.allowedRedirectUris | toJson }}
+      webhook_rate_limit:
+        enabled: {{ .Values.supervisor.config.forge.webhookRateLimit.enabled }}
+        per_source_per_minute: {{ .Values.supervisor.config.forge.webhookRateLimit.perSourcePerMinute }}
+        per_org_per_minute: {{ .Values.supervisor.config.forge.webhookRateLimit.perOrgPerMinute }}
+        burst: {{ .Values.supervisor.config.forge.webhookRateLimit.burst }}
     graphql:
       introspection_enabled: {{ .Values.supervisor.config.graphql.introspectionEnabled }}
       max_depth: {{ .Values.supervisor.config.graphql.maxDepth }}

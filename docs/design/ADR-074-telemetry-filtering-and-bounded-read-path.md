@@ -311,6 +311,43 @@ command line (`entrypoint /runtime`). An internal `Container.withEntrypoint` spa
 and `ui/app/utils/spanTree.ts hasMeaningfulExec`: it stays visible in the tree and its span ID
 stays inside `LevelSpanIDs`, so its logs are not silently dropped.
 
+## Amendments
+
+### 2026-12-22 — pipeline log fidelity (`exec.run` pairing, engine-internal records)
+
+A live failed CI trace (`ci export --path out` where `golangci-lint` emitted the
+real error) exposed two gaps left by §6:
+
+1. **Engine-internal records flooded the root log panel.** Internal
+   `Container.withWorkdir` spans (`dagger.io/ui.internal=true`) derive
+   `Exec.Kind=config` with `cwd=/scratch`; because §6 counted `cwd`/`user` as a
+   meaningful exec, those spans stayed in `LevelSpanIDs` and their Loki records
+   — `dagger.io/content.type=application/vnd.dagger.call+proto` base64 protobuf
+   call payloads, plus empty-body progress ticks — filled the panel (`xxh3:…`,
+   `Container.withExec`, `[binary log data]`, `unattributed`). `HasMeaningfulExec`
+   now ignores `cwd`/`user` alone on an **internal** span (non-internal spans
+   keep the workdir/user signal), so hidden config spans stay folded and out of
+   scope. Independently, `repository.LogsClient` classifies records as
+   `LogEntry.Internal` when they carry `dagger.io/content.type` (flat string or
+   OTLP AnyValue) or a JSON body that is empty/whitespace-only; search hides
+   them unless `IncludeVerbose` is set, before text matching and counts (same
+   contract as `LogEntry.Verbose`). Non-JSON lines and JSON records without a
+   body field remain user logs.
+2. **`exec.run` focus lost its stdout/stderr.** In engine v1.0.0-beta.30 the
+   stdio stream is attached to the enclosing `Container.withExec` span while the
+   row the user zooms into is its `exec.run` child (same
+   `dagger.io/dag.digest`). `service.LevelSpanIDs` now includes that paired
+   parent span when the focus is `exec.run`, and `spanTree.computeRowOwners`
+   maps the parent span ID to the focused `exec.run` step so its lines carry a
+   step badge instead of `unattributed`. Pairing requires the same digest (or
+   the same derived command when no digest exists) and a parent whose name
+   contains `withExec` (not `resume withExec`); mirrors
+   `service.execLogPairParent` / `spanTree.execLogPairParent`.
+
+The UI `logText` helper also rejects base64-decoded payloads containing control
+bytes (NUL, ESC, C0 except tab/newline/CR, DEL) and renders `[binary log data]`
+instead of printing protobuf text that happens to be valid UTF-8.
+
 ### Upstream follow-ups (not invented here)
 
 Two pieces of information the UI now displays do **not** exist in current telemetry, and this

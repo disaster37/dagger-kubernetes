@@ -542,3 +542,58 @@ func TestGitHubDeleteOrgHooksByURLErrors(t *testing.T) {
 		t.Fatal("malformed owner must be rejected")
 	}
 }
+
+func TestGitHubGetUserID(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":123456,"login":"alice"}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestGitHubClient(t, srv.URL)
+
+	id, err := c.GetUserID(context.Background(), srv.URL, "tok", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != 123456 {
+		t.Fatalf("id = %d, want 123456", id)
+	}
+	if gotPath != "/users/alice" {
+		t.Fatalf("path = %q, want /users/alice", gotPath)
+	}
+
+	// Path segment validation: no slash/traversal in the username.
+	for _, bad := range []string{".", "..", "a/b", "a\\b", ""} {
+		if _, err := c.GetUserID(context.Background(), srv.URL, "tok", bad); !errors.Is(err, domain.ErrValidation) {
+			t.Fatalf("username %q err = %v, want ErrValidation", bad, err)
+		}
+	}
+}
+
+func TestGitHubGetUserIDErrors(t *testing.T) {
+	t.Run("zero id rejected", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":0,"login":"ghost"}`)
+		}))
+		t.Cleanup(srv.Close)
+		c := newTestGitHubClient(t, srv.URL)
+		if _, err := c.GetUserID(context.Background(), srv.URL, "tok", "ghost"); err == nil {
+			t.Fatal("zero id must be rejected")
+		}
+	})
+
+	t.Run("404 surfaces not found", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"Not Found"}`)
+		}))
+		t.Cleanup(srv.Close)
+		c := newTestGitHubClient(t, srv.URL)
+		if _, err := c.GetUserID(context.Background(), srv.URL, "tok", "ghost"); err == nil {
+			t.Fatal("404 must surface an error")
+		}
+	})
+}

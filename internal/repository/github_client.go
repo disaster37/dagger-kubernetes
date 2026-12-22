@@ -3,6 +3,7 @@ package repository
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +53,7 @@ type GitHubClient struct {
 
 var _ domain.GitHubAPIClient = (*GitHubClient)(nil)
 var _ domain.GitHubOrgHookCleaner = (*GitHubClient)(nil)
+var _ domain.GitHubActionsAPI = (*GitHubClient)(nil)
 
 // NewGitHubClient returns a GitHubClient. A PEM CA bundle is loaded at startup
 // and an unreadable/invalid bundle fails fast.
@@ -384,7 +386,7 @@ func (c *GitHubClient) DeleteOrgHooksByURL(ctx context.Context, apiBaseURL, toke
 		if hook.Config.URL != callbackURL {
 			continue
 		}
-		if err := c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("%s/orgs/%s/hooks/%d", base, owner, hook.ID), token, nil, nil); err != nil {
+		if err := c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("%s/orgs/%s/hooks/%d", base, owner, hook.ID), token, nil); err != nil {
 			return err
 		}
 	}
@@ -401,10 +403,11 @@ func (c *GitHubClient) apiBaseURL(base string) string {
 }
 
 // doJSON performs one authenticated GitHub API mutation with the client's
-// hardened transport (custom CA, TLS >= 1.2) and decodes the JSON response into
-// out when out is non-nil. Mutations are not retried: a create/delete is not
-// idempotent at the HTTP level here, and callers re-run the whole operation.
-func (c *GitHubClient) doJSON(ctx context.Context, method, endpoint, token string, body []byte, out any) error {
+// hardened transport (custom CA, TLS >= 1.2). Mutations are not retried: a
+// create/delete is not idempotent at the HTTP level here, and callers re-run
+// the whole operation. Response bodies are read and discarded (error messages
+// are scrubbed); callers that need the response use getJSON.
+func (c *GitHubClient) doJSON(ctx context.Context, method, endpoint, token string, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("build github request: %w", err)
@@ -430,11 +433,6 @@ func (c *GitHubClient) doJSON(ctx context.Context, method, endpoint, token strin
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("github api %s %s: status %d: %s", method, sanitizeGitHubURL(endpoint), resp.StatusCode, scrubGitHubBody(data))
-	}
-	if out != nil && len(data) > 0 {
-		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("decode github response: %w", err)
-		}
 	}
 	return nil
 }
@@ -661,4 +659,278 @@ func githubRepoPath(repo string) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("%s/%s", owner, name), nil
+}
+
+// GetActionsPublicKey fetches the repo's Actions secrets public key
+// (GET /repos/{owner}/{repo}/actions/secrets/public-key).
+func (c *GitHubClient) GetActionsPublicKey(ctx context.Context, apiBaseURL, token, owner, repo string) (*domain.GitHubActionsPublicKey, error) {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return nil, err
+	}
+	repo, err = pathSegment(repo)
+	if err != nil {
+		return nil, err
+	}
+	var out domain.GitHubActionsPublicKey
+	if _, err := c.getJSON(ctx, apiBaseURL, token, fmt.Sprintf("/repos/%s/%s/actions/secrets/public-key", owner, repo), &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PutActionsSecret creates or updates one Actions secret (PUT
+// /repos/{owner}/{repo}/actions/secrets/{name}). valuePlaintext is seal-boxed
+// with the repo public key before sending. Idempotent (PUT semantics).
+func (c *GitHubClient) PutActionsSecret(ctx context.Context, apiBaseURL, token, owner, repo, name, valuePlaintext string, key *domain.GitHubActionsPublicKey) error {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return err
+	}
+	repo, err = pathSegment(repo)
+	if err != nil {
+		return err
+	}
+	name, err = pathSegment(name)
+	if err != nil {
+		return err
+	}
+	encrypted, err := sealBoxSecret(key.PublicKey, valuePlaintext)
+	if err != nil {
+		return fmt.Errorf("seal actions secret: %w", err)
+	}
+	body, err := json.Marshal(map[string]string{
+		"encrypted_value": encrypted,
+		"key_id":          key.KeyID,
+	})
+	if err != nil {
+		return fmt.Errorf("encode actions secret: %w", err)
+	}
+	base := c.apiBaseURL(apiBaseURL)
+	return c.doJSON(ctx, http.MethodPut, fmt.Sprintf("%s/repos/%s/%s/actions/secrets/%s", base, owner, repo, name), token, body)
+}
+
+// CreateActionsVariable creates one Actions variable (POST
+// /repos/{owner}/{repo}/actions/variables). Returns domain.ErrConflict on 422
+// (already exists) so the caller can PATCH instead.
+func (c *GitHubClient) CreateActionsVariable(ctx context.Context, apiBaseURL, token, owner, repo, name, value string) error {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return err
+	}
+	repo, err = pathSegment(repo)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(map[string]string{"name": name, "value": value})
+	if err != nil {
+		return fmt.Errorf("encode actions variable: %w", err)
+	}
+	base := c.apiBaseURL(apiBaseURL)
+	err = c.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/actions/variables", base, owner, repo), token, body)
+	if err != nil && strings.Contains(err.Error(), "status 422") {
+		return domain.ErrConflict
+	}
+	return err
+}
+
+// UpdateActionsVariable updates an existing Actions variable (PATCH
+// /repos/{owner}/{repo}/actions/variables/{name}).
+func (c *GitHubClient) UpdateActionsVariable(ctx context.Context, apiBaseURL, token, owner, repo, name, value string) error {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return err
+	}
+	repo, err = pathSegment(repo)
+	if err != nil {
+		return err
+	}
+	name, err = pathSegment(name)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(map[string]string{"value": value})
+	if err != nil {
+		return fmt.Errorf("encode actions variable: %w", err)
+	}
+	base := c.apiBaseURL(apiBaseURL)
+	return c.doJSON(ctx, http.MethodPatch, fmt.Sprintf("%s/repos/%s/%s/actions/variables/%s", base, owner, repo, name), token, body)
+}
+
+// DeleteActionsSecret removes one Actions secret (DELETE
+// /repos/{owner}/{repo}/actions/secrets/{name}).
+func (c *GitHubClient) DeleteActionsSecret(ctx context.Context, apiBaseURL, token, owner, repo, name string) error {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return err
+	}
+	repo, err = pathSegment(repo)
+	if err != nil {
+		return err
+	}
+	name, err = pathSegment(name)
+	if err != nil {
+		return err
+	}
+	base := c.apiBaseURL(apiBaseURL)
+	return c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("%s/repos/%s/%s/actions/secrets/%s", base, owner, repo, name), token, nil)
+}
+
+// DeleteActionsVariable removes one Actions variable (DELETE
+// /repos/{owner}/{repo}/actions/variables/{name}).
+func (c *GitHubClient) DeleteActionsVariable(ctx context.Context, apiBaseURL, token, owner, repo, name string) error {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return err
+	}
+	repo, err = pathSegment(repo)
+	if err != nil {
+		return err
+	}
+	name, err = pathSegment(name)
+	if err != nil {
+		return err
+	}
+	base := c.apiBaseURL(apiBaseURL)
+	return c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("%s/repos/%s/%s/actions/variables/%s", base, owner, repo, name), token, nil)
+}
+
+// GetCollaboratorPermission returns the permission level
+// ("admin"|"maintain"|"write"|"triage"|"read"|"none") for one user on one repo
+// (GET /repos/{owner}/{repo}/collaborators/{username}/permission). Used by the
+// approval-tag authorization check (issue #91, D6).
+func (c *GitHubClient) GetCollaboratorPermission(ctx context.Context, apiBaseURL, token, owner, repo, username string) (string, error) {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return "", err
+	}
+	repo, err = pathSegment(repo)
+	if err != nil {
+		return "", err
+	}
+	username, err = pathSegment(username)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Permission string `json:"permission"`
+		User       struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if _, err := c.getJSON(ctx, apiBaseURL, token, fmt.Sprintf("/repos/%s/%s/collaborators/%s/permission", owner, repo, username), &out); err != nil {
+		return "", err
+	}
+	return out.Permission, nil
+}
+
+// GetUserID resolves a GitHub login to the numeric user ID
+// (GET /users/{username}). The local dagger user record keys GitHub OAuth
+// identities by numeric ID (service/oauth_github.go), so the approval-tag
+// include-secrets check resolves the commenter's login to the numeric ID
+// before looking up the local user (issue #91, D6).
+func (c *GitHubClient) GetUserID(ctx context.Context, apiBaseURL, token, username string) (int64, error) {
+	username, err := pathSegment(username)
+	if err != nil {
+		return 0, err
+	}
+	var out struct {
+		ID int64 `json:"id"`
+	}
+	if _, err := c.getJSON(ctx, apiBaseURL, token, fmt.Sprintf("/users/%s", username), &out); err != nil {
+		return 0, err
+	}
+	if out.ID == 0 {
+		return 0, fmt.Errorf("github user %q has no numeric id", username)
+	}
+	return out.ID, nil
+}
+
+// maxRepoContentBytes caps one fetched repo file at 64 KiB.
+const maxRepoContentBytes = 64 << 10
+
+// GetRepoContents fetches one file at a ref (GET
+// /repos/{owner}/{repo}/contents/{path}?ref={ref}), base64-decoded, 64 KiB cap.
+func (c *GitHubClient) GetRepoContents(ctx context.Context, apiBaseURL, token, owner, repo, path, ref string) ([]byte, error) {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return nil, err
+	}
+	repo, err = pathSegment(repo)
+	if err != nil {
+		return nil, err
+	}
+	// Escape each path segment individually to preserve the directory structure.
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	for i, seg := range segments {
+		escaped, err := pathSegment(seg)
+		if err != nil {
+			return nil, err
+		}
+		segments[i] = escaped
+	}
+	escapedPath := strings.Join(segments, "/")
+	urlPath := fmt.Sprintf("/repos/%s/%s/contents/%s", owner, repo, escapedPath)
+	if ref != "" {
+		urlPath = fmt.Sprintf("%s?ref=%s", urlPath, url.QueryEscape(ref))
+	}
+	var out struct {
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	if _, err := c.getJSON(ctx, apiBaseURL, token, urlPath, &out); err != nil {
+		return nil, err
+	}
+	if out.Encoding != "base64" {
+		return nil, fmt.Errorf("%w: unexpected content encoding %q", domain.ErrValidation, out.Encoding)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(out.Content, "\n", ""))
+	if err != nil {
+		return nil, fmt.Errorf("decode repo content: %w", err)
+	}
+	if len(decoded) > maxRepoContentBytes {
+		return nil, fmt.Errorf("%w: repo content exceeds %d bytes", domain.ErrValidation, maxRepoContentBytes)
+	}
+	return decoded, nil
+}
+
+// maxRepoTreeEntries bounds the number of tree entries returned by ListRepoTree.
+const maxRepoTreeEntries = 10000
+
+// ListRepoTree returns repo file paths at a SHA (GET
+// /repos/{owner}/{repo}/git/trees/{sha}?recursive=1), bounded. Used for
+// .dagger/workflows discovery (issue #91, D3).
+func (c *GitHubClient) ListRepoTree(ctx context.Context, apiBaseURL, token, owner, repo, sha string) ([]string, error) {
+	owner, err := pathSegment(owner)
+	if err != nil {
+		return nil, err
+	}
+	repo, err = pathSegment(repo)
+	if err != nil {
+		return nil, err
+	}
+	sha, err = pathSegment(sha)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Tree []struct {
+			Path string `json:"path"`
+			Type string `json:"type"`
+		} `json:"tree"`
+		Truncated bool `json:"truncated"`
+	}
+	if _, err := c.getJSON(ctx, apiBaseURL, token, fmt.Sprintf("/repos/%s/%s/git/trees/%s?recursive=1", owner, repo, sha), &out); err != nil {
+		return nil, err
+	}
+	if out.Truncated || len(out.Tree) > maxRepoTreeEntries {
+		return nil, fmt.Errorf("%w: repo tree too large", domain.ErrValidation)
+	}
+	paths := make([]string, 0, len(out.Tree))
+	for _, entry := range out.Tree {
+		if entry.Type == "blob" {
+			paths = append(paths, entry.Path)
+		}
+	}
+	return paths, nil
 }

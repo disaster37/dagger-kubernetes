@@ -149,6 +149,18 @@ and the pipeline list — while a running trace keeps ticking from `start_time`.
 
 ## Amendments
 
+**2026-12-22 — #91/post-merge log fidelity.** `LogEntry.Internal` extends the
+hidden-by-default record class: a Loki JSON record carrying
+`dagger.io/content.type` (base64 protobuf call payloads) or an empty/whitespace
+body (progress ticks) is hidden by `SearchTraceLogs` unless `IncludeVerbose` is
+set, exactly like `dagger.io/logs.verbose` records, and never counts toward
+`counts`. `service.LevelSpanIDs` excludes internal config-only spans
+(`cwd`/`user` alone, e.g. `Container.withWorkdir`) and, when the focus is an
+`exec.run` span, adds its paired `Container.withExec` parent (same
+`dagger.io/dag.digest` or command) because the engine logs exec stdout/stderr on
+the parent. The UI mirrors the attribution and renders control-byte base64
+decodes as `[binary log data]` (see ADR-074 amendment 2026-12-22).
+
 **2026-12-14 — #88.** Three statements in the original decision went stale; the
 decision itself is unchanged.
 

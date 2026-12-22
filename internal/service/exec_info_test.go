@@ -956,6 +956,8 @@ func TestHasMeaningfulExec(t *testing.T) {
 		{name: "env", node: &domain.SpanNode{Exec: &domain.ExecInfo{Env: []domain.ExecEnvVar{{Name: "A", Value: "B"}}}}, want: true},
 		{name: "cwd", node: &domain.SpanNode{Exec: &domain.ExecInfo{Cwd: "/src"}}, want: true},
 		{name: "user", node: &domain.SpanNode{Exec: &domain.ExecInfo{User: "root"}}, want: true},
+		{name: "internal cwd only", node: &domain.SpanNode{Name: "Container.withWorkdir", Status: "success", Attributes: map[string]string{"dagger.io/ui.internal": "true"}, Exec: &domain.ExecInfo{Kind: "config", Cwd: "/scratch"}}, want: false},
+		{name: "internal user only", node: &domain.SpanNode{Name: "Container.withUser", Status: "success", Attributes: map[string]string{"dagger.io/ui.internal": "true"}, Exec: &domain.ExecInfo{Kind: "config", User: "root"}}, want: false},
 		{name: "non-zero exit", node: &domain.SpanNode{Exec: &domain.ExecInfo{ExitCode: &one}, Status: "success"}, want: true},
 		{name: "zero exit on failed span", node: &domain.SpanNode{Exec: &domain.ExecInfo{ExitCode: &zero}, Status: "failed"}, want: true},
 		{name: "zero exit on success", node: &domain.SpanNode{Exec: &domain.ExecInfo{ExitCode: &zero}, Status: "success"}, want: false},

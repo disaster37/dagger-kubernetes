@@ -38,6 +38,17 @@ var (
 	// org-global webhook secret has not been generated yet. Claiming a
 	// repository fails closed instead of silently registering an unsigned hook.
 	ErrGitHubOrgWebhookSecretMissing = errors.New("github org webhook secret is not configured")
+	// ErrInvalidEnrollmentMode means the requested enrollment mode is not one
+	// of the accepted constants (issue #91).
+	ErrInvalidEnrollmentMode = errors.New("invalid enrollment mode")
+	// ErrTelemetryProvisioningDisabled means the telemetry provisioning kill
+	// switch (forge.github.telemetry_provisioning_enabled) is false.
+	ErrTelemetryProvisioningDisabled = errors.New("telemetry provisioning is disabled")
+	// ErrApprovalUnauthorized means an approval-tag comment failed the
+	// collaborator permission or author_association verification (issue #91).
+	ErrApprovalUnauthorized = errors.New("approval tag unauthorized")
+	// ErrRateLimited means the webhook rate limiter rejected the delivery.
+	ErrRateLimited = errors.New("webhook rate limit exceeded")
 )
 
 // GitHubConnectionStatus represents the health of a stored GitHub token.
@@ -112,6 +123,24 @@ func MaterializedForgeSourceID(orgID, ownerRepo string) string {
 	return fmt.Sprintf("ghrepo-%x", sum[:8])
 }
 
+// Enrollment mode constants select what dagger-kubernetes does when a webhook
+// arrives for an enrolled repository (issue #91).
+const (
+	EnrollmentModeChecks    = "checks"    // default: dispatch Dagger checks as K8s Job
+	EnrollmentModeWorkflows = "workflows" // run .dagger/workflows; skip separate checks if workflow has checks-equivalent step
+	EnrollmentModeTelemetry = "telemetry" // nothing runs here; provision GitHub Actions secrets/vars for remote-CI telemetry
+)
+
+// TelemetryProvisioningStatus is persisted on RepoSetting for idempotency of
+// the GitHub Actions secrets/variables provisioning (issue #91 use case 3).
+type TelemetryProvisioningStatus struct {
+	ProvisionedAt        time.Time `json:"provisioned_at,omitempty"`
+	ProvisionedBy        string    `json:"provisioned_by,omitempty"`
+	SecretsProvisioned   []string  `json:"secrets_provisioned,omitempty"`
+	VariablesProvisioned []string  `json:"variables_provisioned,omitempty"`
+	LastError            string    `json:"last_error,omitempty"`
+}
+
 // RepoSetting persists per-repository claim ownership and Cloud Checks trigger flags.
 type RepoSetting struct {
 	OrgID                    string    `json:"org_id"`
@@ -124,8 +153,27 @@ type RepoSetting struct {
 	RunChecksOnPullRequest   bool      `json:"run_checks_on_pull_request"`
 	RunChecksOnBranchPush    bool      `json:"run_checks_on_branch_push"`
 	ClaimedByUserID          string    `json:"claimed_by_user_id,omitempty"`
-	CreatedAt                time.Time `json:"created_at"`
-	UpdatedAt                time.Time `json:"updated_at"`
+	// EnrollmentMode selects what dagger-kubernetes does when a webhook arrives.
+	// "" (legacy rows) means EnrollmentModeChecks.
+	EnrollmentMode string `json:"enrollment_mode,omitempty"` // "checks" | "workflows" | "telemetry"
+	// TelemetryProvisioning records the GitHub Actions secrets/variables
+	// provisioning state for telemetry-mode repos (issue #91 use case 3).
+	TelemetryProvisioning *TelemetryProvisioningStatus `json:"telemetry_provisioning,omitempty"`
+	CreatedAt             time.Time                    `json:"created_at"`
+	UpdatedAt             time.Time                    `json:"updated_at"`
+}
+
+// Mode returns the effective enrollment mode, defaulting legacy rows to "checks".
+func (s *RepoSetting) Mode() string {
+	if s == nil {
+		return EnrollmentModeChecks
+	}
+	switch s.EnrollmentMode {
+	case EnrollmentModeWorkflows, EnrollmentModeTelemetry:
+		return s.EnrollmentMode
+	default:
+		return EnrollmentModeChecks
+	}
 }
 
 // AllowsWebhookEvent reports whether the trigger flags on s permit dispatching ev.
@@ -283,6 +331,7 @@ type RepoSettingMutation struct {
 	RunChecksOnDefaultBranch *bool
 	RunChecksOnPullRequest   *bool
 	RunChecksOnBranchPush    *bool
+	EnrollmentMode           *string
 }
 
 // SourceRepositoryItem is one entry returned for GraphQL sourceRepositories / UI picker.
@@ -373,6 +422,31 @@ type GitHubAPIClient interface {
 	ListUserOrgs(ctx context.Context, apiBaseURL, token string) ([]GitHubOwner, error)
 	ListAccessibleRepos(ctx context.Context, apiBaseURL, token string) ([]GitHubRemoteRepo, error)
 	GetRepository(ctx context.Context, apiBaseURL, token, owner, repo string) (*GitHubRemoteRepo, error)
+}
+
+// GitHubActionsPublicKey is the repo's Actions secrets public key.
+type GitHubActionsPublicKey struct {
+	KeyID     string `json:"key_id"`
+	PublicKey string `json:"key"`
+}
+
+// GitHubActionsAPI is the outbound GitHub Actions secrets/variables + repo
+// content adapter (implemented in repository). Used by telemetry provisioning
+// (issue #91 use case 3) and the approval-tag permission check (D6).
+type GitHubActionsAPI interface {
+	GetActionsPublicKey(ctx context.Context, apiBaseURL, token, owner, repo string) (*GitHubActionsPublicKey, error)
+	PutActionsSecret(ctx context.Context, apiBaseURL, token, owner, repo, name, valuePlaintext string, key *GitHubActionsPublicKey) error
+	CreateActionsVariable(ctx context.Context, apiBaseURL, token, owner, repo, name, value string) error
+	UpdateActionsVariable(ctx context.Context, apiBaseURL, token, owner, repo, name, value string) error
+	DeleteActionsSecret(ctx context.Context, apiBaseURL, token, owner, repo, name string) error
+	DeleteActionsVariable(ctx context.Context, apiBaseURL, token, owner, repo, name string) error
+	GetCollaboratorPermission(ctx context.Context, apiBaseURL, token, owner, repo, username string) (string, error)
+	// GetUserID resolves a GitHub login to the numeric user ID
+	// (GET /users/{username}). Used to map a webhook commenter to a local
+	// dagger user (OAuth identity is keyed by numeric ID, issue #91 D6).
+	GetUserID(ctx context.Context, apiBaseURL, token, username string) (int64, error)
+	GetRepoContents(ctx context.Context, apiBaseURL, token, owner, repo, path, ref string) ([]byte, error)
+	ListRepoTree(ctx context.Context, apiBaseURL, token, owner, repo, sha string) ([]string, error)
 }
 
 // GitHubOrgHookCleaner removes leftover org-level webhooks from the withdrawn

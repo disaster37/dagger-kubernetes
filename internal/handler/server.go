@@ -175,57 +175,58 @@ type traceURLResponse struct {
 // Deps bundles the collaborators injected into the Server. Replacing the old
 // 11-param constructor, this is far easier to maintain and construct in tests.
 type Deps struct {
-	Logger               *logrus.Logger
-	Metrics              *observ.Metrics
-	MintingCA            domain.MintingCA
-	FleetManager         *service.Manager
-	Sessions             domain.SessionStore
-	SessionRegistry      domain.SessionRegistry
-	VersionResolver      domain.VersionResolver
-	Auth                 *service.AuthService
-	InternalAuthEnabled  bool // mirrors cfg.Auth.Internal.Enabled
-	OAuthCookieSecure    bool // mirrors cfg.Auth.OAuth.CookieSecure
-	CookieCfg            domain.CookieConfig
-	CORSAllowedOrigins   []string
-	Users                *service.UserService
-	Groups               *service.GroupService
-	Projects             *service.ProjectService
-	Orgs                 *service.OrgService
-	DeviceAuth           *service.DeviceAuthService
-	CIOIDC               *service.CIOIDCService
-	CloudGraphQL         *repository.CloudGraphQL
-	OTLPStream           *service.OTLPStreamService
-	RemoteCache          *service.RemoteCacheService
-	Checks               *service.ChecksService
-	Forge                *service.ForgeService
-	GitHubIntegration    *service.GitHubIntegrationService
-	Secrets              *service.SecretService
-	Environments         *service.EnvironmentService
-	Workflows            *service.WorkflowService
-	Artifacts            domain.ArtifactStore
-	WSLeaderDialer       repository.WSLeaderDialer
-	Tokens               *service.TokenService
-	Quota                *service.QuotaService
-	Attribution          *service.AttributionService
-	TraceMeta            domain.TraceMetaRepository
-	Traces               domain.TraceRepository
-	Logs                 domain.LogRepository
-	OAuth                service.OAuthProvider // nil when disabled
-	OAuthProvider        string                // "github" | "oidc" | "" when disabled
-	JWT                  *service.JWTService
-	EngineCachePurger    domain.EngineCachePurger
-	HistoryStatsProvider domain.HistoryStatsProvider
-	HistoryPurger        domain.HistoryPurger
-	StatusProvider       domain.StatusProvider
-	Connect              *service.ConnectService
-	LiveHub              service.TraceEventBroadcaster // concrete *repository.LiveHub satisfies it; nil = create one
-	Lifecycle            *service.PipelineLifecycle
-	CLI                  *service.CLIService
-	CIWrapperPath        string // path to pre-built dagger-kubernetes-ci binary
-	StartupProvider      domain.StartupProvider
-	ImageCache           domain.ImageCacheService
-	EngineMetrics        *service.EngineMetricsService // nil = trace metrics endpoint disabled
-	FleetMetrics         *service.FleetMetricsService  // nil = fleet metrics endpoint disabled
+	Logger                *logrus.Logger
+	Metrics               *observ.Metrics
+	MintingCA             domain.MintingCA
+	FleetManager          *service.Manager
+	Sessions              domain.SessionStore
+	SessionRegistry       domain.SessionRegistry
+	VersionResolver       domain.VersionResolver
+	Auth                  *service.AuthService
+	InternalAuthEnabled   bool // mirrors cfg.Auth.Internal.Enabled
+	OAuthCookieSecure     bool // mirrors cfg.Auth.OAuth.CookieSecure
+	CookieCfg             domain.CookieConfig
+	CORSAllowedOrigins    []string
+	Users                 *service.UserService
+	Groups                *service.GroupService
+	Projects              *service.ProjectService
+	Orgs                  *service.OrgService
+	DeviceAuth            *service.DeviceAuthService
+	CIOIDC                *service.CIOIDCService
+	CloudGraphQL          *repository.CloudGraphQL
+	OTLPStream            *service.OTLPStreamService
+	RemoteCache           *service.RemoteCacheService
+	Checks                *service.ChecksService
+	Forge                 *service.ForgeService
+	GitHubIntegration     *service.GitHubIntegrationService
+	TelemetryProvisioning *service.TelemetryProvisioningService
+	Secrets               *service.SecretService
+	Environments          *service.EnvironmentService
+	Workflows             *service.WorkflowService
+	Artifacts             domain.ArtifactStore
+	WSLeaderDialer        repository.WSLeaderDialer
+	Tokens                *service.TokenService
+	Quota                 *service.QuotaService
+	Attribution           *service.AttributionService
+	TraceMeta             domain.TraceMetaRepository
+	Traces                domain.TraceRepository
+	Logs                  domain.LogRepository
+	OAuth                 service.OAuthProvider // nil when disabled
+	OAuthProvider         string                // "github" | "oidc" | "" when disabled
+	JWT                   *service.JWTService
+	EngineCachePurger     domain.EngineCachePurger
+	HistoryStatsProvider  domain.HistoryStatsProvider
+	HistoryPurger         domain.HistoryPurger
+	StatusProvider        domain.StatusProvider
+	Connect               *service.ConnectService
+	LiveHub               service.TraceEventBroadcaster // concrete *repository.LiveHub satisfies it; nil = create one
+	Lifecycle             *service.PipelineLifecycle
+	CLI                   *service.CLIService
+	CIWrapperPath         string // path to pre-built dagger-kubernetes-ci binary
+	StartupProvider       domain.StartupProvider
+	ImageCache            domain.ImageCacheService
+	EngineMetrics         *service.EngineMetricsService // nil = trace metrics endpoint disabled
+	FleetMetrics          *service.FleetMetricsService  // nil = fleet metrics endpoint disabled
 	// LeaderInfo is the Raft store view used by the leader-forward middleware
 	// and the data-plane relay. nil disables both (single-node / tests).
 	LeaderInfo leaderInfo
@@ -345,36 +346,37 @@ type Server struct {
 	forwardFn forwardFunc
 
 	// Auth + RBAC collaborators.
-	auth                *service.AuthService
-	internalAuthEnabled bool
-	oauthCookieSecure   bool
-	cookieCfg           domain.CookieConfig
-	corsAllowedOrigins  []string
-	users               *service.UserService
-	groups              *service.GroupService
-	projects            *service.ProjectService
-	orgs                *service.OrgService
-	deviceAuth          *service.DeviceAuthService
-	ciOIDC              *service.CIOIDCService
-	cloudGraphQL        *repository.CloudGraphQL
-	otlpStream          *service.OTLPStreamService
-	remoteCache         *service.RemoteCacheService
-	checks              *service.ChecksService
-	forges              *service.ForgeService
-	githubIntegration   *service.GitHubIntegrationService
-	secrets             *service.SecretService
-	environments        *service.EnvironmentService
-	workflows           *service.WorkflowService
-	artifacts           domain.ArtifactStore
-	wsDialer            repository.WSLeaderDialer
-	tokens              *service.TokenService
-	quota               *service.QuotaService
-	attribution         *service.AttributionService
-	traceMeta           domain.TraceMetaRepository
-	jwt                 *service.JWTService
-	oauth               service.OAuthProvider
-	oauthProvider       string
-	guard               *secguard.Guard
+	auth                  *service.AuthService
+	internalAuthEnabled   bool
+	oauthCookieSecure     bool
+	cookieCfg             domain.CookieConfig
+	corsAllowedOrigins    []string
+	users                 *service.UserService
+	groups                *service.GroupService
+	projects              *service.ProjectService
+	orgs                  *service.OrgService
+	deviceAuth            *service.DeviceAuthService
+	ciOIDC                *service.CIOIDCService
+	cloudGraphQL          *repository.CloudGraphQL
+	otlpStream            *service.OTLPStreamService
+	remoteCache           *service.RemoteCacheService
+	checks                *service.ChecksService
+	forges                *service.ForgeService
+	githubIntegration     *service.GitHubIntegrationService
+	telemetryProvisioning *service.TelemetryProvisioningService
+	secrets               *service.SecretService
+	environments          *service.EnvironmentService
+	workflows             *service.WorkflowService
+	artifacts             domain.ArtifactStore
+	wsDialer              repository.WSLeaderDialer
+	tokens                *service.TokenService
+	quota                 *service.QuotaService
+	attribution           *service.AttributionService
+	traceMeta             domain.TraceMetaRepository
+	jwt                   *service.JWTService
+	oauth                 service.OAuthProvider
+	oauthProvider         string
+	guard                 *secguard.Guard
 
 	otelProxy     *reverseproxy.ReverseProxy
 	victoriaProxy *reverseproxy.ReverseProxy
@@ -421,36 +423,37 @@ func NewServer(cfg *ServerConfig, deps *Deps) *Server {
 		leaderInfo:         deps.LeaderInfo,
 		forwardTLSProvider: deps.ForwardTLSProvider,
 
-		auth:                deps.Auth,
-		internalAuthEnabled: deps.InternalAuthEnabled,
-		oauthCookieSecure:   deps.OAuthCookieSecure,
-		cookieCfg:           deps.CookieCfg,
-		corsAllowedOrigins:  deps.CORSAllowedOrigins,
-		users:               deps.Users,
-		groups:              deps.Groups,
-		projects:            deps.Projects,
-		orgs:                deps.Orgs,
-		deviceAuth:          deps.DeviceAuth,
-		ciOIDC:              deps.CIOIDC,
-		cloudGraphQL:        deps.CloudGraphQL,
-		otlpStream:          deps.OTLPStream,
-		remoteCache:         deps.RemoteCache,
-		checks:              deps.Checks,
-		forges:              deps.Forge,
-		githubIntegration:   deps.GitHubIntegration,
-		secrets:             deps.Secrets,
-		environments:        deps.Environments,
-		workflows:           deps.Workflows,
-		artifacts:           deps.Artifacts,
-		wsDialer:            deps.WSLeaderDialer,
-		tokens:              deps.Tokens,
-		quota:               deps.Quota,
-		attribution:         deps.Attribution,
-		traceMeta:           deps.TraceMeta,
-		jwt:                 deps.JWT,
-		oauth:               deps.OAuth,
-		oauthProvider:       deps.OAuthProvider,
-		guard:               deps.Security,
+		auth:                  deps.Auth,
+		internalAuthEnabled:   deps.InternalAuthEnabled,
+		oauthCookieSecure:     deps.OAuthCookieSecure,
+		cookieCfg:             deps.CookieCfg,
+		corsAllowedOrigins:    deps.CORSAllowedOrigins,
+		users:                 deps.Users,
+		groups:                deps.Groups,
+		projects:              deps.Projects,
+		orgs:                  deps.Orgs,
+		deviceAuth:            deps.DeviceAuth,
+		ciOIDC:                deps.CIOIDC,
+		cloudGraphQL:          deps.CloudGraphQL,
+		otlpStream:            deps.OTLPStream,
+		remoteCache:           deps.RemoteCache,
+		checks:                deps.Checks,
+		forges:                deps.Forge,
+		githubIntegration:     deps.GitHubIntegration,
+		telemetryProvisioning: deps.TelemetryProvisioning,
+		secrets:               deps.Secrets,
+		environments:          deps.Environments,
+		workflows:             deps.Workflows,
+		artifacts:             deps.Artifacts,
+		wsDialer:              deps.WSLeaderDialer,
+		tokens:                deps.Tokens,
+		quota:                 deps.Quota,
+		attribution:           deps.Attribution,
+		traceMeta:             deps.TraceMeta,
+		jwt:                   deps.JWT,
+		oauth:                 deps.OAuth,
+		oauthProvider:         deps.OAuthProvider,
+		guard:                 deps.Security,
 
 		engineCachePurger: deps.EngineCachePurger,
 		historyStats:      deps.HistoryStatsProvider,
@@ -981,6 +984,11 @@ func (s *Server) registerRoutes(h *server.Hertz, internal bool) {
 	h.POST("/api/v1/orgs/:org/github/sources", s.handleGitHubOrgSources)
 	h.PUT("/api/v1/orgs/:org/github/repos/:owner/:repo/settings", s.handleGitHubOrgRepoSettingsPut)
 	h.DELETE("/api/v1/orgs/:org/github/repos/:owner/:repo/claim", s.handleGitHubOrgRepoClaimDelete)
+	// Issue #91 use case 3: telemetry provisioning.
+	h.POST("/api/v1/orgs/:org/github/repos/:owner/:repo/telemetry/provision", s.handleTelemetryProvision)
+	h.DELETE("/api/v1/orgs/:org/github/repos/:owner/:repo/telemetry/provision", s.handleTelemetryDeprovision)
+	h.GET("/api/v1/orgs/:org/github/repos/:owner/:repo/telemetry/status", s.handleTelemetryStatus)
+	h.GET("/api/v1/orgs/:org/github/repos/:owner/:repo/telemetry/workflow", s.handleTelemetryWorkflowSnippet)
 	h.GET("/github/callback", s.serveUI)
 	h.GET("/api/v1/orgs/:org/secrets", s.handleOrgSecretsList)
 	h.PUT("/api/v1/orgs/:org/secrets", s.handleOrgSecretPut)
@@ -1544,8 +1552,16 @@ func (s *Server) handleOTel(signal string) app.HandlerFunc {
 				s.attribution.Ingest(ctx, org.ID, sums.TraceID, attributionUserID(id), sums.CIRepo, sums.GitRemote, sums.CIProvider, sums.Version, sums.Status, sums.DurationMS, sums.StartedAt)
 			}
 			if s.checks != nil {
+				// Issue #91 D9: classify trace origin after check attribution.
+				checkCorrelated := make(map[string]bool)
 				for _, cs := range batch.CheckSpans {
-					s.checks.AttributeCheckTrace(ctx, org.ID, cs.TraceID, cs.CheckName, cs.ModuleCommit)
+					if s.checks.AttributeCheckTrace(ctx, org.ID, cs.TraceID, cs.CheckName, cs.ModuleCommit) {
+						checkCorrelated[cs.TraceID] = true
+					}
+				}
+				for i := range batch.Summaries {
+					sums := batch.Summaries[i]
+					s.checks.ClassifyAndPersistOrigin(ctx, org.ID, sums.TraceID, sums.CIProvider, sums.CIRepo, checkCorrelated[sums.TraceID])
 				}
 			}
 		}

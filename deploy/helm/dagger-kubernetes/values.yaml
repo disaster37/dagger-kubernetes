@@ -582,6 +582,10 @@ supervisor:
 ## @param supervisor.config.forge.github.webhookBridge.url Template for the org's gohookbridge channel (gohookbridge-style). Only {org_id} and {org} placeholders are valid; the expanded path must be a single [a-zA-Z0-9_-]{1,64} channel segment. Empty = per-repository webhooks. When set, every per-repo hook of an org points at the org channel with the org-global secret, and one bridge client per org forwards to /v1/webhooks/github/org/<org> (see ADR-062).
         webhookBridge:
           url: ""
+## @param supervisor.config.forge.github.approvalTag PR comment tag that approves fork-PR runs (issue #91). Must match ^/[a-z0-9-]{1,64}$.
+        approvalTag: "/dagger-approve"
+## @param supervisor.config.forge.github.telemetryProvisioningEnabled Kill switch for issue #91 use case 3 (GitHub Actions secrets/variables provisioning on telemetry-mode repos).
+        telemetryProvisioningEnabled: false
         oauth:
 ## @param supervisor.config.forge.github.oauth.enabled Enable the GitHub OAuth App redirect flow for credential linking (independent of auth.oauth). Requires clientId and clientSecret (or clientSecretRef). Leave false for a device-flow-only or PAT-only setup.
           enabled: false
@@ -608,6 +612,15 @@ supervisor:
           refreshSkew: "5m"
 ## @param supervisor.config.forge.github.oauth.allowedRedirectUris Extra exact callback URLs (path must be /github/callback) allowed for the redirect flow.
           allowedRedirectUris: []
+## @param supervisor.config.forge.webhookRateLimit.enabled Enable application-level webhook rate limiting (issue #91, in-memory leader-local fixed 1-minute window).
+## @param supervisor.config.forge.webhookRateLimit.perSourcePerMinute Max webhooks per repo source per minute.
+## @param supervisor.config.forge.webhookRateLimit.perOrgPerMinute Max webhooks per org per minute.
+## @param supervisor.config.forge.webhookRateLimit.burst Burst allowance above the per-minute rate.
+      webhookRateLimit:
+        enabled: true
+        perSourcePerMinute: 60
+        perOrgPerMinute: 300
+        burst: 10
     graphql:
       introspectionEnabled: false
       maxDepth: 15
