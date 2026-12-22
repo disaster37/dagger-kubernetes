@@ -3787,27 +3787,52 @@ real terminal; check/workflow Jobs never pass `-i`.
 ## Dagger version support
 
 The version gate (`version.floor`, `version.allowlist`) admits every release in
-the changelog range **v0.21.8 → v1.0.0-beta.20**: the supervisor defaults are
+the changelog range **v0.21.8 → v1.0.0**: the supervisor defaults are
 `floor: v0.19.0` with an empty allowlist, and the chart's allowlist
 (`0.19`, `0.20`, `0.21`, `1.0`) covers the same range. Per-entry obligations
 and proofs are in
-[ADR-061](design/ADR-061-dagger-changelog-support-matrix.md).
+[ADR-061](design/ADR-061-dagger-changelog-support-matrix.md) (v0.21.8 →
+v1.0.0-beta.20) and
+[ADR-078](design/ADR-078-dagger-changelog-support-matrix-beta30-1.0.0.md)
+(v1.0.0-beta.30 → v1.0.0).
 
 | Range | Status | What is verified |
 |---|---|---|
 | v0.19.0 – v0.21.7 | admitted | version gate; runner/env plumbing unchanged |
 | v0.21.8 – v0.21.10 | admitted, fully supported | version gate, silent sessions, `--x-release` host preservation, multi-column `check -l`, idle scale-down guard |
 | v1.0.0-beta.1 – v1.0.0-beta.20 | admitted, supported with documented NO-OPs | per-test results, typed filters, nested traces, progress spans, workspace discovery, Cloud GraphQL parity |
-| later betas / 0.21.11+ | admitted | the live fleet serves them; they are outside ADR-061's matrix |
+| v1.0.0-beta.30 – v1.0.0 | admitted, supported | V1 env-continuity capture passed (2026-12-22): `_EXPERIMENTAL_DAGGER_RUNNER_HOST`, `DAGGER_CLOUD_URL`, `DAGGER_CLOUD_TOKEN` honored; `check`, `check -l`, `call`, `trace`, `cloud`, `shell` commands exist; `--since` on both `check` and `check -l`. WS-1–WS-5 implemented (see ADR-078). |
+| later betas / 0.21.11+ | admitted | the live fleet serves them; they are outside ADR-061/ADR-078's matrices |
 
 What the platform does **not** do (by design): set `disableDaggerInDagger`
 (it breaks self-orchestrating tests), run a module-recommendation service
 (`recommendedModules` returns an empty list), or migrate this repository to
-`dagger.toml` (`dagger/dagger.json` stays).
+`dagger.toml` (`dagger/dagger.json` stays; it still loads in v1.0.0).
 
-**Config keys added for this range:** `checks.silent` (default `false`),
-`workflows.silent` (default `false`), `workflows.discovery_paths` (default
-`[".dagger/workflows"]`), `graphql.log_queries` (default `false`).
+**Config keys added for the v1.0.0 range (ADR-078):** `checks.affected_only`
+(default `false` — smart-checks affected-only dispatch via
+`dagger check --since=<before>`), `fleet.engine_termination_grace_seconds`
+default raised 120 → 420 (engine stop budget contract, WS-1).
+
+### Engine pod termination grace (WS-1, ADR-078)
+
+`fleet.engine_termination_grace_seconds` (default **420**) must exceed the
+engine's `--graceful-stop-timeout` (300s default on >= v1.0.0-beta.33) plus
+margin. Below that, Kubernetes SIGKILLs the engine mid-cache-save on
+scale-down and the next replica starts cold. A startup warning is logged when
+the grace is below 360s and the version gate admits a >= beta.33 engine.
+Operators wanting fast scale-down set
+`fleet.engine_extra_args: ["--graceful-stop-timeout=60s"]` and accept cold
+starts.
+
+### Smart checks — affected-only dispatch (WS-3, ADR-078)
+
+`checks.affected_only` (default **false**) enables smart-checks dispatch:
+when a push webhook carries a before-SHA, the runner passes
+`--since=<before>` to both `dagger check -l` and each `dagger check <name>`
+invocation, so only the checks the change affects run. Branch creations
+(all-zero before), tag pushes, and PR events fall back to full dispatch.
+Requires a >= v1.0.0-beta.33 CLI/engine.
 
 ## Operations
 

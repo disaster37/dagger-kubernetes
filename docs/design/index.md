@@ -85,3 +85,4 @@ the decision.
 | 075  | [Webhook enrollment modes (checks / workflows / telemetry)](ADR-075-webhook-enrollment-modes.md) |
 | 076  | [Remote-CI telemetry provisioning (GitHub Actions secrets/variables)](ADR-076-remote-ci-telemetry-provisioning.md) |
 | 077  | [External PR approval tag and webhook rate limiting](ADR-077-external-pr-approval-tag.md) |
+| 078  | [Dagger v1.0.0 compatibility — changelog support matrix (beta.30 → v1.0.0)](ADR-078-dagger-changelog-support-matrix-beta30-1.0.0.md) |
