@@ -1122,6 +1122,14 @@ config block (`{id, host, upstream, internal_addr, backend}`). See
   `{mirror_id?, dry_run?}` (empty = all mirrors with the configured
   `dry_run`). A concurrent run answers 409.
 
+The `/image-cache` UI page includes a **GC panel** (admin-only) above the
+mirror list: it tracks the rules, dry-run state, last/next run, tracked tags
+and the last run summary with a per-mirror breakdown, and offers a manual
+"Run GC now" trigger with a mirror selector and a tri-state dry-run override
+(config default / force dry-run / force real delete) behind a
+destructive-aware confirm dialog. GC configuration itself stays
+file/Helm-driven — the panel never edits `image_cache.gc.*`.
+
 Pruning calls **only the mirror's API** — no workload scaling, PVC deletion,
 storage wipe, or rollout restart — so it is safe to run on a live mirror.
 Deleted manifests are re-fetched from upstream on the next request; blob bytes

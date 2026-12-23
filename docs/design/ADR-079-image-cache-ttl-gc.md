@@ -139,5 +139,11 @@ cache self-heals).
   after each complete walk.
 - ADR-034's "no TTL" statement is superseded by this ADR: invalidation is now
   explicit (prune) **or** automatic (TTL GC), both admin-controlled.
-- UI support (GC status panel, "Run GC now" button) is a follow-up; the admin
-  API is fully functional without it.
+- UI support landed as the follow-up: the admin `/image-cache` page renders a
+  GC panel (`ui/app/components/ImageCacheGCPanel.vue`) on top of
+  `GET /api/v1/image-cache/gc` and `POST /api/v1/image-cache/gc/run` — status
+  tracking (rules, dry-run badge, last/next run, tracked tags, last-run
+  summary with per-mirror breakdown) plus a manual trigger with mirror
+  selector and tri-state dry-run override behind a destructive-aware confirm
+  dialog. GC configuration remains file/Helm-driven; the panel never edits
+  `image_cache.gc.*`.
