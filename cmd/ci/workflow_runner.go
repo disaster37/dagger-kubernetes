@@ -77,6 +77,8 @@ func runWorkflowRunner(c *cli.Context) error {
 	env := append(runnerEnv(server, token, c.String("org"), defaultRunnerHost), binExtraEnv...)
 	args := strings.Fields(c.String("call"))
 	cmd := exec.CommandContext(ctx, daggerBin, silentArgs(append([]string{"call"}, args...))...) // #nosec G204 -- call expression comes from the repository's own workflow
+	cmd.Cancel = cancelGraceful(cmd, cancelGracefulGrace)
+	cmd.WaitDelay = cancelGracefulGrace + 5*time.Second
 	cmd.Dir = workdir
 	cmd.Env = env
 	cmd.Stdout = os.Stdout

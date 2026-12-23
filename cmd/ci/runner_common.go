@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -250,4 +253,42 @@ func resolveDaggerBin(ctx context.Context, server, token string) (bin string, ex
 	}
 	extraEnv = []string{fmt.Sprintf("PATH=%s%c%s", binDir, os.PathListSeparator, os.Getenv("PATH"))}
 	return filepath.Join(binDir, "dagger"), extraEnv, provisionCleanup, nil
+}
+
+// cancelGracefulGrace is the SIGTERM→SIGKILL escalation window for runner
+// cancellation. 15s exceeds the Dagger CLI's default 10s --stop-timeout
+// (beta.31+), so the CLI's graceful interrupt (SIGTERM to services/execs) can
+// complete before the runner escalates to SIGKILL.
+const cancelGracefulGrace = 15 * time.Second
+
+// cancelGraceful returns an exec.Cmd Cancel func that sends SIGTERM first and
+// escalates to SIGKILL after grace, so the Dagger CLI's graceful interrupt
+// (beta.31+: SIGTERM to services/execs, --stop-timeout) can run. The default
+// exec.CommandContext Cancel is Process.Kill (SIGKILL), which never gives the
+// CLI that chance.
+//
+// A process that already exited (os.ErrProcessDone) is treated as success.
+// A nil cmd.Process (not yet started) is a no-op. Double-cancel is guarded by
+// sync.Once.
+func cancelGraceful(cmd *exec.Cmd, grace time.Duration) func() error {
+	var once sync.Once
+	return func() error {
+		var result error
+		once.Do(func() {
+			if cmd.Process == nil {
+				return
+			}
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				if errors.Is(err, os.ErrProcessDone) {
+					return
+				}
+				result = fmt.Errorf("signal term: %w", err)
+				return
+			}
+			time.AfterFunc(grace, func() {
+				_ = cmd.Process.Kill()
+			})
+		})
+		return result
+	}
 }

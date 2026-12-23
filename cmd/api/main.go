@@ -94,6 +94,10 @@ func run(c *cli.Context) error {
 
 	logger := observ.NewLogger(cfg.LogLevel, cfg.LogFormat)
 
+	if warn := config.FleetGraceWarning(cfg); warn != "" {
+		logger.Warn(warn)
+	}
+
 	logger.WithFields(logrus.Fields{
 		"control_addr":           cfg.Server.ControlAddr,
 		"data_addr":              cfg.Server.DataAddr,
@@ -597,6 +601,7 @@ func run(c *cli.Context) error {
 	checksSvc := service.NewChecksService(forgeSourceRepo, secretSvc, projectsSvc, orgsSvc, checkRunner, checkRunRepo, workflowSvc, forgeProviders, cfg.Server.PublicURL, cfg.Forge.WebhookSecret, logger).
 		WithEnabled(cfg.Checks.Enabled).
 		WithSilent(cfg.Checks.Silent).
+		WithAffectedOnly(cfg.Checks.AffectedOnly).
 		WithRepoSettings(repoSettingRepo).
 		WithTraceMeta(traceMetaRepo).
 		WithUsers(userRepo).

@@ -319,3 +319,79 @@ func TestClassifyIssueComment(t *testing.T) {
 		})
 	}
 }
+
+// TestWebhookEventBeforeSHA verifies that push webhooks populate BeforeSHA
+// from the payload's "before" field, and that branch creations (all-zero
+// before), tag pushes, and non-push events leave it empty (WS-3).
+func TestWebhookEventBeforeSHA(t *testing.T) {
+	cases := []struct {
+		name          string
+		provider      ForgeKind
+		rawEvent      string
+		body          string
+		wantBeforeSHA string
+	}{
+		{
+			name:     "github push with before",
+			provider: ForgeGitHub, rawEvent: "push",
+			body:          `{"ref":"refs/heads/main","before":"abc123","after":"def456","repository":{"full_name":"acme/api"}}`,
+			wantBeforeSHA: "abc123",
+		},
+		{
+			name:     "github push branch creation (all-zero before)",
+			provider: ForgeGitHub, rawEvent: "push",
+			body:          `{"ref":"refs/heads/new","before":"0000000000000000000000000000000000000000","after":"def456","repository":{"full_name":"acme/api"}}`,
+			wantBeforeSHA: "",
+		},
+		{
+			name:     "github push tag (no before)",
+			provider: ForgeGitHub, rawEvent: "push",
+			body:          `{"ref":"refs/tags/v1.0.0","before":"abc123","after":"def456","repository":{"full_name":"acme/api"}}`,
+			wantBeforeSHA: "",
+		},
+		{
+			name:     "github pull_request (no before)",
+			provider: ForgeGitHub, rawEvent: "pull_request",
+			body:          `{"action":"opened","pull_request":{"number":1,"head":{"sha":"def456","repo":{"id":1}},"base":{"ref":"main","repo":{"id":1}}},"repository":{"full_name":"acme/api"}}`,
+			wantBeforeSHA: "",
+		},
+		{
+			name:     "gitea push with before",
+			provider: ForgeGitea, rawEvent: "push",
+			body:          `{"ref":"refs/heads/main","before":"abc123","after":"def456","repository":{"full_name":"acme/api"}}`,
+			wantBeforeSHA: "abc123",
+		},
+		{
+			name:     "gitlab push with before",
+			provider: ForgeGitLab, rawEvent: "Push Hook",
+			body:          `{"object_kind":"push","ref":"refs/heads/main","before":"abc123","after":"def456","project":{"path_with_namespace":"acme/api"}}`,
+			wantBeforeSHA: "abc123",
+		},
+		{
+			name:     "gitlab push branch creation (all-zero before)",
+			provider: ForgeGitLab, rawEvent: "Push Hook",
+			body:          `{"object_kind":"push","ref":"refs/heads/new","before":"0000000000000000000000000000000000000000","after":"def456","project":{"path_with_namespace":"acme/api"}}`,
+			wantBeforeSHA: "",
+		},
+		{
+			name:     "gitlab tag push (no before)",
+			provider: ForgeGitLab, rawEvent: "Tag Push Hook",
+			body:          `{"object_kind":"tag_push","ref":"refs/tags/v1.0.0","before":"abc123","after":"def456","project":{"path_with_namespace":"acme/api"}}`,
+			wantBeforeSHA: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := ClassifyAndParseForgeWebhook(tc.provider, tc.rawEvent, []byte(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !d.Accepted {
+				t.Fatalf("not accepted: reason=%q", d.Reason)
+			}
+			if d.Event.BeforeSHA != tc.wantBeforeSHA {
+				t.Fatalf("BeforeSHA = %q, want %q", d.Event.BeforeSHA, tc.wantBeforeSHA)
+			}
+		})
+	}
+}

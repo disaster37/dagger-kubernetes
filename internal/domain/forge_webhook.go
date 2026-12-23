@@ -238,6 +238,7 @@ func parseGitHubWebhook(event string, body []byte) (*WebhookEvent, error) {
 func parseGitStyleWebhook(provider ForgeKind, event string, body []byte) (*WebhookEvent, error) {
 	var payload struct {
 		Ref        string `json:"ref"`
+		Before     string `json:"before"`
 		After      string `json:"after"`
 		Repository struct {
 			FullName      string `json:"full_name"`
@@ -295,6 +296,10 @@ func parseGitStyleWebhook(provider ForgeKind, event string, body []byte) (*Webho
 		if strings.HasPrefix(payload.Ref, "refs/tags/") {
 			ev.Event = "tag"
 			ev.Tag = strings.TrimPrefix(payload.Ref, "refs/tags/")
+		} else if !isAllZeroSHA(payload.Before) {
+			// Branch push (not tag, not branch creation): carry the before-SHA
+			// for smart-checks affected-only dispatch.
+			ev.BeforeSHA = payload.Before
 		}
 	case "pull_request":
 		ev.PRNumber = payload.PullRequest.Number
@@ -354,6 +359,7 @@ func parseGitLabWebhook(event string, body []byte) (*WebhookEvent, error) {
 	var payload struct {
 		ObjectKind  string `json:"object_kind"`
 		Ref         string `json:"ref"`
+		Before      string `json:"before"`
 		After       string `json:"after"`
 		CheckoutSHA string `json:"checkout_sha"`
 		Project     struct {
@@ -385,6 +391,9 @@ func parseGitLabWebhook(event string, body []byte) (*WebhookEvent, error) {
 	switch payload.ObjectKind {
 	case "push":
 		ev.Event = "push"
+		if !isAllZeroSHA(payload.Before) {
+			ev.BeforeSHA = payload.Before
+		}
 	case "merge_request":
 		ev.Event = "pull_request"
 		ev.PRNumber = payload.ObjectAttributes.IID

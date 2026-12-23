@@ -115,7 +115,7 @@ func runCheckRunner(c *cli.Context) error {
 	}
 
 	workflowFiles, contextFiles := scanWorkflowFiles(workdir, workflowPaths(c.StringSlice("workflow-path")))
-	table, err := listChecks(ctx, daggerBin, workdir, env)
+	table, err := listChecks(ctx, daggerBin, workdir, env, filters)
 	if err != nil {
 		// A repository without a Dagger module has zero checks; treat a
 		// missing module as a valid GitOps-only result.
@@ -166,6 +166,8 @@ func runCheck(ctx context.Context, daggerBin, dir string, env []string, check st
 
 	argv := append([]string{"check", check}, filters...)
 	cmd := exec.CommandContext(ctx, daggerBin, silentArgs(argv)...) // #nosec G204 -- check names and validated filters come from the repository's own dagger module / run request
+	cmd.Cancel = cancelGraceful(cmd, cancelGracefulGrace)
+	cmd.WaitDelay = cancelGracefulGrace + 5*time.Second
 	cmd.Dir = dir
 	cmd.Env = append(append([]string(nil), env...), fmt.Sprintf("DAGGER_KUBERNETES_TRACE_ID_FILE=%s", tracePath))
 	cmd.Stdout = os.Stdout
@@ -524,11 +526,15 @@ func (t checkTable) descriptors() []checkDescriptor {
 	return out
 }
 
-// listChecks runs `dagger check -l` and returns the parsed table.
-func listChecks(ctx context.Context, daggerBin, dir string, env []string) (checkTable, error) {
-	args := silentArgs([]string{"check", "-l"})
+// listChecks runs `dagger check -l` and returns the parsed table. Filters are
+// canonical "--key=value" argv entries appended after "-l" so smart-checks
+// selectors (--since=<sha>, beta.33+) narrow the listing to affected checks.
+func listChecks(ctx context.Context, daggerBin, dir string, env, filters []string) (checkTable, error) {
+	args := silentArgs(append([]string{"check", "-l"}, filters...))
 	//nolint:gosec // intentional: shell out to the dagger CLI with fixed args
 	cmd := exec.CommandContext(ctx, daggerBin, args...)
+	cmd.Cancel = cancelGraceful(cmd, cancelGracefulGrace)
+	cmd.WaitDelay = cancelGracefulGrace + 5*time.Second
 	cmd.Dir = dir
 	cmd.Env = env
 	out, err := cmd.Output()

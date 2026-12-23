@@ -12,10 +12,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1899,4 +1903,129 @@ func TestWorkflowPaths(t *testing.T) {
 	if got := workflowPaths([]string{"a", "b"}); len(got) != 2 || got[0] != "a" {
 		t.Fatalf("configured workflow paths = %v", got)
 	}
+}
+
+// startCancelHelper spawns the cancelGraceful helper process in the given
+// mode ("1" traps SIGTERM and exits 0, "ignore" ignores SIGTERM) and blocks
+// until the helper reports over a pipe that its signal disposition is
+// installed. The readiness handshake removes any timing assumption: without
+// it, a slow helper start (e.g. under -race) lets SIGTERM arrive before the
+// handler is installed and kills the helper with the default disposition.
+func startCancelHelper(t *testing.T, mode string) *exec.Cmd {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("signal semantics differ on windows")
+	}
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestCancelGracefulHelperProcess")
+	cmd.Env = append(os.Environ(), "GO_WANT_CANCEL_HELPER="+mode)
+	cmd.ExtraFiles = []*os.File{readyW} // becomes fd 3 in the child
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	_ = readyW.Close()
+	ready := make(chan struct{})
+	go func() {
+		_, _ = io.ReadFull(readyR, make([]byte, 1))
+		close(ready)
+	}()
+	select {
+	case <-ready:
+	case <-time.After(10 * time.Second):
+		t.Fatal("helper did not report readiness within 10s")
+	}
+	_ = readyR.Close()
+	return cmd
+}
+
+// TestCancelGracefulSIGTERMFirst verifies that cancelGraceful sends SIGTERM
+// before SIGKILL: a helper process that traps SIGTERM and exits 0 must exit
+// cleanly (no SIGKILL escalation).
+func TestCancelGracefulSIGTERMFirst(t *testing.T) {
+	// Helper process: trap SIGTERM, exit 0. If SIGKILL arrived first the
+	// exit code would be 137 (128+9); a clean SIGTERM trap exits 0.
+	cmd := startCancelHelper(t, "1")
+	cancel := cancelGraceful(cmd, 2*time.Second)
+	if err := cancel(); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper exited with error (SIGKILL escalated?): %v", err)
+	}
+}
+
+// TestCancelGracefulEscalates verifies that a process ignoring SIGTERM is
+// SIGKILLed after the grace period.
+func TestCancelGracefulEscalates(t *testing.T) {
+	cmd := startCancelHelper(t, "ignore")
+	cancel := cancelGraceful(cmd, 500*time.Millisecond)
+	if err := cancel(); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	err := cmd.Wait()
+	if err == nil {
+		t.Fatal("expected SIGKILL escalation, helper exited cleanly")
+	}
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signal() != syscall.SIGKILL {
+			t.Fatalf("expected SIGKILL, got signal %v", status.Signal())
+		}
+	}
+}
+
+// TestCancelGracefulDoubleCancel verifies that calling cancel twice is safe.
+func TestCancelGracefulDoubleCancel(t *testing.T) {
+	cmd := startCancelHelper(t, "1")
+	cancel := cancelGraceful(cmd, 2*time.Second)
+	_ = cancel()
+	// Second call must not panic or error.
+	if err := cancel(); err != nil {
+		t.Fatalf("second cancel: %v", err)
+	}
+	_ = cmd.Wait()
+}
+
+// TestCancelGracefulNilProcess verifies that cancelling a cmd that was never
+// started (nil Process) is a no-op.
+func TestCancelGracefulNilProcess(t *testing.T) {
+	cmd := exec.Command("true")
+	cancel := cancelGraceful(cmd, time.Second)
+	if err := cancel(); err != nil {
+		t.Fatalf("nil-process cancel: %v", err)
+	}
+}
+
+// TestCancelGracefulHelperProcess is the helper process entry point. It is
+// never run directly; the cancel tests above spawn it via -test.run.
+func TestCancelGracefulHelperProcess(_ *testing.T) {
+	mode := os.Getenv("GO_WANT_CANCEL_HELPER")
+	if mode == "" {
+		return
+	}
+	if mode == "ignore" {
+		signal.Ignore(syscall.SIGTERM)
+	} else {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGTERM)
+		go func() {
+			<-ch
+			os.Exit(0)
+		}()
+	}
+	// Tell the parent (fd 3) that the signal disposition is installed, so
+	// it can cancel without racing the handler setup.
+	if f := os.NewFile(3, "ready"); f != nil {
+		_, _ = f.WriteString("R")
+		_ = f.Close()
+	}
+	// Sleep long enough for the parent to cancel us.
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
 }
