@@ -788,3 +788,117 @@ func TestLoadCertPool(t *testing.T) {
 		}
 	})
 }
+
+// manifestCreatedHandler serves a manifest for repo:tag plus the config blob,
+// routing on the request path like the real registry would.
+func manifestCreatedHandler(t *testing.T, manifestBody string, manifestStatus int, blobBody string, blobStatus int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/manifests/v1"):
+			w.WriteHeader(manifestStatus)
+			if manifestStatus == http.StatusOK {
+				w.Header().Set("Docker-Content-Digest", digestRepeat("a"))
+				_, _ = w.Write([]byte(manifestBody))
+			}
+		case strings.Contains(r.URL.Path, "/blobs/"):
+			w.WriteHeader(blobStatus)
+			if blobStatus == http.StatusOK {
+				_, _ = w.Write([]byte(blobBody))
+			}
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+}
+
+func TestDistributionClientManifestCreated(t *testing.T) {
+	configDigest := digestRepeat("c")
+	manifestWithConfig := fmt.Sprintf(`{"config":{"digest":%q,"size":10},"layers":[{"digest":%q,"size":20}]}`, configDigest, digestRepeat("d"))
+	created := "2026-01-02T03:04:05Z"
+	wantTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	tests := []struct {
+		name           string
+		manifestBody   string
+		manifestStatus int
+		blobBody       string
+		blobStatus     int
+		want           time.Time
+		wantErr        error
+	}{
+		{
+			name:           "ok",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobBody:       fmt.Sprintf(`{"created":%q}`, created),
+			blobStatus:     http.StatusOK,
+			want:           wantTime,
+		},
+		{
+			name:           "no-created-field",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobBody:       `{"architecture":"amd64"}`,
+			blobStatus:     http.StatusOK,
+			want:           time.Time{},
+		},
+		{
+			name:           "unparseable-created",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobBody:       `{"created":"not-a-timestamp"}`,
+			blobStatus:     http.StatusOK,
+			want:           time.Time{},
+		},
+		{
+			name:           "invalid-config-json",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobBody:       `{not json`,
+			blobStatus:     http.StatusOK,
+			want:           time.Time{},
+		},
+		{
+			name:           "index-manifest-no-config",
+			manifestBody:   fmt.Sprintf(`{"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":%q}]}`, digestRepeat("e")),
+			manifestStatus: http.StatusOK,
+			blobStatus:     http.StatusOK,
+			want:           time.Time{},
+		},
+		{
+			name:           "manifest-not-found",
+			manifestStatus: http.StatusNotFound,
+			wantErr:        ErrManifestNotFound,
+		},
+		{
+			name:           "blob-not-found",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobStatus:     http.StatusNotFound,
+			wantErr:        ErrManifestNotFound,
+		},
+		{
+			name:           "blob-server-error",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobStatus:     http.StatusInternalServerError,
+			wantErr:        ErrRegistryUnreachable,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(t, manifestCreatedHandler(t, tc.manifestBody, tc.manifestStatus, tc.blobBody, tc.blobStatus))
+			got, err := c.ManifestCreated(context.Background(), "dagger-cache", "v1")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			if !got.Equal(tc.want) {
+				t.Fatalf("created = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

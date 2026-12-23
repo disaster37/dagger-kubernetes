@@ -488,6 +488,17 @@ type S3Config struct {
 type ImageCacheConfig struct {
 	Mirrors   []ImageCacheMirror `mapstructure:"mirrors"`
 	TLSCAPath string             `mapstructure:"tls_ca_path"`
+	GC        ImageCacheGCConfig `mapstructure:"gc"`
+}
+
+// ImageCacheGCConfig governs the image-cache TTL garbage collector (issue
+// #84, ADR-079). It mirrors HistoryGCConfig with an added DryRun for safe
+// rollout: candidates are enumerated and reported without deleting.
+type ImageCacheGCConfig struct {
+	Enabled  bool          `mapstructure:"enabled"`
+	MaxAge   time.Duration `mapstructure:"max_age"`
+	Schedule time.Duration `mapstructure:"schedule"`
+	DryRun   bool          `mapstructure:"dry_run"`
 }
 
 // ImageCacheMirror is one local Zot mirror endpoint.

@@ -541,3 +541,73 @@ func (c *DistributionClient) DeleteManifest(ctx context.Context, repo, digest st
 	}
 	return nil
 }
+
+// getBlob fetches a blob by digest (used to read the OCI image config for
+// ManifestCreated). The digest is validated before it is interpolated into the
+// request path, and the response body is bounded like every other registry
+// read. Blob redirects (S3 presigned URLs) are refused by the client's
+// no-redirect policy and surface as ErrRegistryUnreachable.
+func (c *DistributionClient) getBlob(ctx context.Context, repo, digest string) ([]byte, error) {
+	if !validDigest(digest) {
+		return nil, fmt.Errorf("invalid digest: must be sha256:<hex>")
+	}
+	repoPath, err := escapeRepository(repo)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/v2/%s/blobs/%s", c.baseURL(), repoPath, url.PathEscape(digest)), "")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound {
+		discard(resp)
+		return nil, fmt.Errorf("%w: blob %s", ErrManifestNotFound, digest)
+	}
+	if resp.StatusCode != http.StatusOK {
+		discard(resp)
+		return nil, fmt.Errorf("%w: status %d", ErrRegistryUnreachable, resp.StatusCode)
+	}
+	raw, err := readBounded(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read blob: %w", err)
+	}
+	return raw, nil
+}
+
+// ManifestCreated returns the OCI image config "created" timestamp for
+// repo:tag. It returns (time.Time{}, nil) when the timestamp is unknown — an
+// index manifest (no single config), a missing config descriptor, an absent
+// or unparseable created field — because unknown age must never fail the GC
+// run; callers treat unknown as "no recent-build signal". An error is
+// returned only on transport/registry failures (including a manifest or
+// config blob that disappeared mid-scan).
+func (c *DistributionClient) ManifestCreated(ctx context.Context, repo, tag string) (time.Time, error) {
+	m, _, err := c.getManifest(ctx, repo, tag)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if isIndexManifest(m) || m.Config == nil || m.Config.Digest == "" {
+		return time.Time{}, nil
+	}
+	raw, err := c.getBlob(ctx, repo, m.Config.Digest)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var cfg struct {
+		Created string `json:"created"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		// An unparseable config means unknown age, not a GC failure.
+		return time.Time{}, nil
+	}
+	if cfg.Created == "" {
+		return time.Time{}, nil
+	}
+	t, err := time.Parse(time.RFC3339, cfg.Created)
+	if err != nil {
+		return time.Time{}, nil
+	}
+	return t, nil
+}

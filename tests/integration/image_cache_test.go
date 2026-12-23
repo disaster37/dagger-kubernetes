@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,12 +24,13 @@ import (
 )
 
 // fakeOCIRegistry is a minimal in-memory OCI Distribution v2 registry (the Zot
-// API contract): ping, catalog, tags, manifest GET (with Docker-Content-Digest)
-// and manifest DELETE by digest.
+// API contract): ping, catalog, tags, manifest GET (with Docker-Content-Digest),
+// manifest DELETE by digest, and config blob GET (for ManifestCreated).
 type fakeOCIRegistry struct {
 	mu       sync.Mutex
 	repos    map[string]map[string]fakeOCIImage // repo -> tag -> image
 	children map[string]fakeOCIChild            // digest -> child (flat manifest)
+	configs  map[string]string                  // config digest -> created RFC3339 ("" = no created field)
 	srv      *httptest.Server
 }
 
@@ -36,6 +38,9 @@ type fakeOCIImage struct {
 	digest string
 	size   int64
 	layers int64
+	// created, when non-empty, is served as the OCI config "created" timestamp
+	// (RFC3339) for this image's config blob; empty = config without created.
+	created string
 	// children, when non-nil, turns this tag into an OCI image index whose
 	// entries are platform manifests served by digest.
 	children []fakeOCIChild
@@ -52,17 +57,30 @@ type fakeOCIChild struct {
 
 func newFakeOCIRegistry(t *testing.T, repos map[string]map[string]fakeOCIImage) *fakeOCIRegistry {
 	t.Helper()
-	f := &fakeOCIRegistry{repos: repos, children: map[string]fakeOCIChild{}}
+	f := &fakeOCIRegistry{repos: repos, children: map[string]fakeOCIChild{}, configs: map[string]string{}}
 	for _, tags := range repos {
 		for _, img := range tags {
 			for _, ch := range img.children {
 				f.children[ch.digest] = ch
+			}
+			if img.children == nil {
+				// flatManifestBody derives the config digest from the layer
+				// count; register the matching config blob so ManifestCreated
+				// can read it. Tests that need distinct created timestamps per
+				// tag must use distinct layer counts.
+				f.configs[flatConfigDigest(img.layers)] = img.created
 			}
 		}
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// flatConfigDigest returns the config descriptor digest flatManifestBody
+// generates for a manifest with the given layer count.
+func flatConfigDigest(layers int64) string {
+	return fmt.Sprintf("sha256:%064x", layers)
 }
 
 // flatManifestBody renders a direct manifest whose config + layers sum to size
@@ -145,6 +163,23 @@ func (f *fakeOCIRegistry) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if idx := strings.LastIndex(rest, "/blobs/"); idx >= 0 {
+		digest := rest[idx+len("/blobs/"):]
+		f.mu.Lock()
+		created, ok := f.configs[digest]
+		f.mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if created == "" {
+			writeJSONRaw(w, map[string]any{"architecture": "amd64"})
+			return
+		}
+		writeJSONRaw(w, map[string]any{"created": created})
+		return
+	}
+
 	idx := strings.LastIndex(rest, "/manifests/")
 	if idx < 0 {
 		http.NotFound(w, r)
@@ -213,9 +248,17 @@ func writeJSONRaw(w http.ResponseWriter, v any) {
 type imageCacheTestEnv struct {
 	base       string
 	adminToken string
+	store      *repository.RaftStore
 }
 
 func newImageCacheTestEnv(t *testing.T, fake *fakeOCIRegistry) *imageCacheTestEnv {
+	t.Helper()
+	return newImageCacheTestEnvWithGC(t, fake, domain.ImageCacheGCConfig{})
+}
+
+// newImageCacheTestEnvWithGC builds the env with the TTL GC wired to the
+// integration Raft store (usage records) and the given gc config.
+func newImageCacheTestEnvWithGC(t *testing.T, fake *fakeOCIRegistry, gcCfg domain.ImageCacheGCConfig) *imageCacheTestEnv {
 	t.Helper()
 	logger := observ.NewTestLogger()
 	store := newIntegrationStore(t)
@@ -256,6 +299,9 @@ func newImageCacheTestEnv(t *testing.T, fake *fakeOCIRegistry) *imageCacheTestEn
 	imageCacheSvc := service.NewImageCacheService(mirrors, func(m domain.ImageCacheMirror) domain.DistributionClient {
 		return repository.NewDistributionClientForMirror(m, nil)
 	}, logger)
+	imageCacheSvc.SetUsageRepo(store)
+	imageCacheSvc.SetGCConfig(gcCfg)
+	imageCacheSvc.SetMetrics(observ.NewMetrics(nil))
 
 	quotaSvc := service.NewQuotaService(sessions, groupRepo, logger)
 	attributionSvc := service.NewAttributionService(
@@ -278,7 +324,7 @@ func newImageCacheTestEnv(t *testing.T, fake *fakeOCIRegistry) *imageCacheTestEn
 		VersionResolver: versionResolver, Auth: authSvc,
 		Users: usersSvc, Groups: groupsSvc, Tokens: tokensSvc, Quota: quotaSvc,
 		Attribution: attributionSvc, TraceMeta: traceMetaRepo, Traces: traces,
-		Logs: logsClient, JWT: jwtSvc, ImageCache: imageCacheSvc,
+		Logs: logsClient, JWT: jwtSvc, ImageCache: imageCacheSvc, ImageCacheGC: imageCacheSvc,
 	})
 
 	serverTLS, _ := mintingCA.TLSCertificate()
@@ -294,7 +340,7 @@ func newImageCacheTestEnv(t *testing.T, fake *fakeOCIRegistry) *imageCacheTestEn
 	})
 	time.Sleep(500 * time.Millisecond)
 
-	return &imageCacheTestEnv{base: fmt.Sprintf("http://localhost%s", controlAddr), adminToken: adminToken}
+	return &imageCacheTestEnv{base: fmt.Sprintf("http://localhost%s", controlAddr), adminToken: adminToken, store: store}
 }
 
 func (e *imageCacheTestEnv) do(t *testing.T, method, path, payload string) (status int, body []byte) {
@@ -556,4 +602,208 @@ func hasRepo(repos []string, name string) bool {
 		}
 	}
 	return false
+}
+
+func TestImageCacheGCFullCycleIntegration(t *testing.T) {
+	oldCreated := time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)
+	newCreated := time.Now().UTC().Format(time.RFC3339)
+	fake := newFakeOCIRegistry(t, map[string]map[string]fakeOCIImage{
+		"library/alpine": {
+			"3.20": {digest: fakeDigest("library/alpine", "3.20"), size: 300, layers: 1, created: oldCreated},
+			"3.21": {digest: fakeDigest("library/alpine", "3.21"), size: 310, layers: 2, created: newCreated},
+		},
+	})
+	env := newImageCacheTestEnvWithGC(t, fake, domain.ImageCacheGCConfig{Enabled: true, MaxAge: time.Hour, Schedule: time.Hour})
+	ctx := context.Background()
+
+	// Seed an idle usage record for 3.20: same digest, no activity for 2h
+	// (> max_age 1h), old build (48h > max_age, so no recent-build protection).
+	old := time.Now().Add(-2 * time.Hour)
+	if err := env.store.PutUsage(ctx, &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+		Digest: fakeDigest("library/alpine", "3.20"), FirstSeenAt: old, LastSeenAt: old, LastActivityAt: old,
+	}); err != nil {
+		t.Fatalf("seed usage: %v", err)
+	}
+
+	status, body := env.do(t, "POST", "/api/v1/image-cache/gc/run", `{"mirror_id":"docker-io"}`)
+	if status != http.StatusOK {
+		t.Fatalf("gc run status = %d, body=%s", status, body)
+	}
+	var summary domain.ImageCacheGCRunSummary
+	if err := json.Unmarshal(body, &summary); err != nil {
+		t.Fatalf("decode gc run: %v", err)
+	}
+	if summary.Candidates != 1 || summary.Pruned != 1 || summary.Errors != 0 {
+		t.Fatalf("summary = %+v, want 1 candidate pruned", summary)
+	}
+
+	// 3.20 is gone from the registry; 3.21 remains (first-seen this run).
+	alpine := env.repoDetail(t, "library/alpine")
+	if len(alpine.Tags) != 1 || alpine.Tags[0].Tag != "3.21" {
+		t.Fatalf("alpine after gc = %+v, want only 3.21", alpine.Tags)
+	}
+
+	// The pruned tag's usage record is deleted; 3.21 was recorded first-seen.
+	if _, err := env.store.GetUsage(ctx, "docker-io", "library/alpine", "3.20"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("3.20 usage err = %v, want ErrNotFound after prune", err)
+	}
+	if _, err := env.store.GetUsage(ctx, "docker-io", "library/alpine", "3.21"); err != nil {
+		t.Fatalf("3.21 usage err = %v, want a first-seen record", err)
+	}
+
+	// The status endpoint reflects the run and the tracked tags.
+	status, body = env.do(t, "GET", "/api/v1/image-cache/gc", "")
+	if status != http.StatusOK {
+		t.Fatalf("gc status = %d, body=%s", status, body)
+	}
+	var gcStatus domain.ImageCacheGCStatus
+	if err := json.Unmarshal(body, &gcStatus); err != nil {
+		t.Fatalf("decode gc status: %v", err)
+	}
+	if !gcStatus.GC.Enabled || gcStatus.GC.LastRunAt == "" || gcStatus.TrackedTags != 1 {
+		t.Fatalf("gc status = %+v, want enabled with a last run and 1 tracked tag", gcStatus)
+	}
+}
+
+func TestImageCacheGCDryRunIntegration(t *testing.T) {
+	oldCreated := time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)
+	fake := newFakeOCIRegistry(t, map[string]map[string]fakeOCIImage{
+		"library/alpine": {
+			"3.20": {digest: fakeDigest("library/alpine", "3.20"), size: 300, layers: 1, created: oldCreated},
+		},
+	})
+	env := newImageCacheTestEnvWithGC(t, fake, domain.ImageCacheGCConfig{
+		Enabled: true, MaxAge: time.Hour, Schedule: time.Hour, DryRun: true,
+	})
+	ctx := context.Background()
+
+	old := time.Now().Add(-2 * time.Hour)
+	if err := env.store.PutUsage(ctx, &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+		Digest: fakeDigest("library/alpine", "3.20"), FirstSeenAt: old, LastSeenAt: old, LastActivityAt: old,
+	}); err != nil {
+		t.Fatalf("seed usage: %v", err)
+	}
+
+	// Config dry_run: the candidate is reported, nothing is deleted.
+	status, body := env.do(t, "POST", "/api/v1/image-cache/gc/run", `{"mirror_id":"docker-io"}`)
+	if status != http.StatusOK {
+		t.Fatalf("gc run status = %d, body=%s", status, body)
+	}
+	var summary domain.ImageCacheGCRunSummary
+	if err := json.Unmarshal(body, &summary); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !summary.DryRun || summary.Candidates != 1 || summary.Pruned != 0 {
+		t.Fatalf("summary = %+v, want dry-run with 1 candidate and 0 pruned", summary)
+	}
+	if alpine := env.repoDetail(t, "library/alpine"); len(alpine.Tags) != 1 {
+		t.Fatalf("alpine after dry-run = %+v, want the tag kept", alpine.Tags)
+	}
+
+	// A per-request override flips dry_run off and prunes.
+	status, body = env.do(t, "POST", "/api/v1/image-cache/gc/run", `{"mirror_id":"docker-io","dry_run":false}`)
+	if status != http.StatusOK {
+		t.Fatalf("gc run override status = %d, body=%s", status, body)
+	}
+	if err := json.Unmarshal(body, &summary); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if summary.DryRun || summary.Pruned != 1 {
+		t.Fatalf("summary = %+v, want the override to prune", summary)
+	}
+	if alpine := env.repoDetail(t, "library/alpine"); len(alpine.Tags) != 0 {
+		t.Fatalf("alpine after override = %+v, want the tag pruned", alpine.Tags)
+	}
+}
+
+func TestImageCacheGCDigestChangeIntegration(t *testing.T) {
+	oldCreated := time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)
+	fake := newFakeOCIRegistry(t, map[string]map[string]fakeOCIImage{
+		"library/alpine": {
+			"3.20": {digest: fakeDigest("library/alpine", "3.20"), size: 300, layers: 1, created: oldCreated},
+		},
+	})
+	env := newImageCacheTestEnvWithGC(t, fake, domain.ImageCacheGCConfig{Enabled: true, MaxAge: time.Hour, Schedule: time.Hour})
+	ctx := context.Background()
+
+	// Seed an idle record whose digest differs from the registry's current
+	// one: the tag was re-pushed since the record was written.
+	old := time.Now().Add(-2 * time.Hour)
+	if err := env.store.PutUsage(ctx, &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+		Digest: "sha256:" + strings.Repeat("f", 64), FirstSeenAt: old, LastSeenAt: old, LastActivityAt: old,
+	}); err != nil {
+		t.Fatalf("seed usage: %v", err)
+	}
+
+	status, body := env.do(t, "POST", "/api/v1/image-cache/gc/run", `{"mirror_id":"docker-io"}`)
+	if status != http.StatusOK {
+		t.Fatalf("gc run status = %d, body=%s", status, body)
+	}
+	var summary domain.ImageCacheGCRunSummary
+	if err := json.Unmarshal(body, &summary); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if summary.Candidates != 0 || summary.Pruned != 0 {
+		t.Fatalf("summary = %+v, want the re-pushed tag protected", summary)
+	}
+	entry, err := env.store.GetUsage(ctx, "docker-io", "library/alpine", "3.20")
+	if err != nil {
+		t.Fatalf("GetUsage: %v", err)
+	}
+	if entry.Digest != fakeDigest("library/alpine", "3.20") {
+		t.Fatalf("digest = %q, want the new digest recorded", entry.Digest)
+	}
+	if time.Since(entry.LastActivityAt) > time.Minute {
+		t.Fatalf("last_activity_at = %v, want reset to now", entry.LastActivityAt)
+	}
+}
+
+func TestImageCacheGCLeaderOnlyIntegration(t *testing.T) {
+	fake := newFakeOCIRegistry(t, map[string]map[string]fakeOCIImage{
+		"library/alpine": {
+			"3.20": {digest: fakeDigest("library/alpine", "3.20"), size: 300, layers: 1, created: time.Now().UTC().Format(time.RFC3339)},
+		},
+	})
+	store := newIntegrationStore(t)
+	logger := observ.NewTestLogger()
+	mirrors := []domain.ImageCacheMirror{
+		{ID: "docker-io", Host: "docker.io", Upstream: "https://registry-1.docker.io", InternalAddr: fake.host(), Backend: "s3"},
+	}
+	svc := service.NewImageCacheService(mirrors, func(m domain.ImageCacheMirror) domain.DistributionClient {
+		return repository.NewDistributionClientForMirror(m, nil)
+	}, logger)
+	svc.SetUsageRepo(store)
+	svc.SetGCConfig(domain.ImageCacheGCConfig{Enabled: true, MaxAge: time.Hour, Schedule: 50 * time.Millisecond})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Follower: the sweeper tick is skipped, no usage records appear.
+	stop := svc.StartGCSweeper(ctx, func() bool { return false })
+	time.Sleep(300 * time.Millisecond)
+	stop()
+	if n, _, err := store.UsageStats(ctx); err != nil || n != 0 {
+		t.Fatalf("follower usage stats = (%d, %v), want 0 records", n, err)
+	}
+
+	// Leader: the sweeper runs and records the first-seen tag.
+	stop = svc.StartGCSweeper(ctx, func() bool { return true })
+	defer stop()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		n, _, err := store.UsageStats(ctx)
+		if err != nil {
+			t.Fatalf("UsageStats: %v", err)
+		}
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("leader sweeper never recorded the tag")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

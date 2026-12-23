@@ -1,4 +1,4 @@
-# ADR-078: Dagger v1.0.0 compatibility — changelog support matrix (beta.30 → v1.0.0)
+# ADR-079: Dagger v1.0.0 compatibility — changelog support matrix (beta.30 → v1.0.0)
 
 ## Status
 Accepted

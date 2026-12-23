@@ -3,9 +3,12 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
@@ -23,6 +26,8 @@ type fakeImageCacheClient struct {
 	manifests   map[string]fakeImageCacheManifest
 	manifestErr map[string]error
 	deleteErr   map[string]error
+	created     map[string]time.Time
+	createdErr  map[string]error
 
 	mu            sync.Mutex
 	deleted       []string
@@ -85,6 +90,16 @@ func (c *fakeImageCacheClient) DeleteManifest(_ context.Context, repo, digest st
 	defer c.mu.Unlock()
 	c.deleted = append(c.deleted, key)
 	return nil
+}
+
+// ManifestCreated returns the fake's configured created timestamp for
+// repo:tag (zero time when unset = unknown age).
+func (c *fakeImageCacheClient) ManifestCreated(_ context.Context, repo, tag string) (time.Time, error) {
+	key := fmt.Sprintf("%s@%s", repo, tag)
+	if err := c.createdErr[key]; err != nil {
+		return time.Time{}, err
+	}
+	return c.created[key], nil
 }
 
 func (c *fakeImageCacheClient) deletedSorted() []string {
@@ -523,5 +538,545 @@ func TestImageCacheServiceNoMirrors(t *testing.T) {
 	}
 	if len(res.Mirrors) != 0 {
 		t.Fatalf("mirrors = %d, want 0", len(res.Mirrors))
+	}
+}
+
+// fakeUsageRepo is an in-memory domain.ImageCacheUsageRepository for the GC
+// tests.
+type fakeUsageRepo struct {
+	mu      sync.Mutex
+	records map[string]*domain.ImageCacheUsageEntry
+}
+
+func newFakeUsageRepo() *fakeUsageRepo {
+	return &fakeUsageRepo{records: map[string]*domain.ImageCacheUsageEntry{}}
+}
+
+func (r *fakeUsageRepo) GetUsage(_ context.Context, mirrorID, repo, tag string) (*domain.ImageCacheUsageEntry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.records[domain.ImageCacheUsageKey(mirrorID, repo, tag)]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := *e
+	return &cp, nil
+}
+
+func (r *fakeUsageRepo) PutUsage(_ context.Context, entry *domain.ImageCacheUsageEntry) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := *entry
+	r.records[domain.ImageCacheUsageKey(entry.MirrorID, entry.Repository, entry.Tag)] = &cp
+	return nil
+}
+
+func (r *fakeUsageRepo) DeleteUsage(_ context.Context, mirrorID, repo, tag string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.records, domain.ImageCacheUsageKey(mirrorID, repo, tag))
+	return nil
+}
+
+func (r *fakeUsageRepo) ListUsage(_ context.Context, mirrorID string) ([]*domain.ImageCacheUsageEntry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*domain.ImageCacheUsageEntry
+	for _, e := range r.records {
+		if mirrorID != "" && e.MirrorID != mirrorID {
+			continue
+		}
+		cp := *e
+		out = append(out, &cp)
+	}
+	return out, nil
+}
+
+func (r *fakeUsageRepo) UsageStats(_ context.Context) (int, time.Time, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var oldest time.Time
+	for _, e := range r.records {
+		if oldest.IsZero() || e.LastActivityAt.Before(oldest) {
+			oldest = e.LastActivityAt
+		}
+	}
+	return len(r.records), oldest, nil
+}
+
+func (r *fakeUsageRepo) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.records)
+}
+
+// newGCTestService wires a single-mirror service with the GC enabled.
+func newGCTestService(client *fakeImageCacheClient, repo *fakeUsageRepo, gcCfg domain.ImageCacheGCConfig) *ImageCacheService {
+	svc := newFakeImageCacheService(imageCacheTestMirrors[:1], map[string]*fakeImageCacheClient{"mirror-docker:5000": client})
+	svc.SetUsageRepo(repo)
+	svc.SetGCConfig(gcCfg)
+	return svc
+}
+
+func enabledGCConfig() domain.ImageCacheGCConfig {
+	return domain.ImageCacheGCConfig{Enabled: true, MaxAge: time.Hour, Schedule: time.Hour}
+}
+
+func TestImageCacheGCDisabledConfig(t *testing.T) {
+	svc := newGCTestService(&fakeImageCacheClient{}, newFakeUsageRepo(), domain.ImageCacheGCConfig{})
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if summary.Message == "" || summary.Candidates != 0 || len(summary.Mirrors) != 0 {
+		t.Fatalf("summary = %+v, want a disabled message and no work", summary)
+	}
+}
+
+func TestImageCacheGCFirstRunNoPrunes(t *testing.T) {
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20", "3.21"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('a')},
+			"library/alpine@3.21": {digest: digest('b')},
+		},
+		created: map[string]time.Time{
+			"library/alpine@3.20": time.Now().Add(-24 * time.Hour),
+			"library/alpine@3.21": time.Now().Add(-24 * time.Hour),
+		},
+	}
+	repo := newFakeUsageRepo()
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	// First sighting starts the idle clock: nothing is pruned on the first
+	// run even though the images were built 24h ago (> max_age).
+	if summary.Candidates != 0 || summary.Pruned != 0 {
+		t.Fatalf("summary = %+v, want 0 candidates on the first run", summary)
+	}
+	if repo.count() != 2 {
+		t.Fatalf("usage records = %d, want 2 first-seen records", repo.count())
+	}
+	if len(client.deletedSorted()) != 0 {
+		t.Fatalf("deleted = %v, want none", client.deletedSorted())
+	}
+}
+
+func TestImageCacheGCIdleTagPruned(t *testing.T) {
+	old := time.Now().Add(-2 * time.Hour)
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('a')},
+		},
+	}
+	repo := newFakeUsageRepo()
+	// Pre-seed an idle record: same digest, no activity for 2h (> max_age 1h).
+	if err := repo.PutUsage(context.Background(), &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+		Digest: digest('a'), FirstSeenAt: old, LastSeenAt: old, LastActivityAt: old,
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if summary.Candidates != 1 || summary.Pruned != 1 || summary.Errors != 0 {
+		t.Fatalf("summary = %+v, want 1 candidate pruned", summary)
+	}
+	if got := client.deletedSorted(); len(got) != 1 || got[0] != "library/alpine@"+digest('a') {
+		t.Fatalf("deleted = %v, want the idle manifest", got)
+	}
+	// The pruned tag's usage record is cleaned up.
+	if repo.count() != 0 {
+		t.Fatalf("usage records = %d, want 0 after prune", repo.count())
+	}
+}
+
+func TestImageCacheGCDigestChangeResetsActivity(t *testing.T) {
+	old := time.Now().Add(-2 * time.Hour)
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('b')}, // re-pushed: digest changed
+		},
+	}
+	repo := newFakeUsageRepo()
+	if err := repo.PutUsage(context.Background(), &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+		Digest: digest('a'), FirstSeenAt: old, LastSeenAt: old, LastActivityAt: old,
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if summary.Candidates != 0 || summary.Pruned != 0 {
+		t.Fatalf("summary = %+v, want the re-pushed tag protected", summary)
+	}
+	entry, err := repo.GetUsage(context.Background(), "docker-io", "library/alpine", "3.20")
+	if err != nil {
+		t.Fatalf("GetUsage: %v", err)
+	}
+	if entry.Digest != digest('b') {
+		t.Fatalf("digest = %q, want the new digest recorded", entry.Digest)
+	}
+	if time.Since(entry.LastActivityAt) > time.Minute {
+		t.Fatalf("last_activity_at = %v, want reset to now", entry.LastActivityAt)
+	}
+}
+
+func TestImageCacheGCRecentBuildProtected(t *testing.T) {
+	old := time.Now().Add(-2 * time.Hour)
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('a')},
+		},
+		created: map[string]time.Time{"library/alpine@3.20": time.Now()}, // built just now
+	}
+	repo := newFakeUsageRepo()
+	if err := repo.PutUsage(context.Background(), &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+		Digest: digest('a'), FirstSeenAt: old, LastSeenAt: old, LastActivityAt: old,
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if summary.Candidates != 0 || summary.Pruned != 0 {
+		t.Fatalf("summary = %+v, want the recently-built tag protected", summary)
+	}
+}
+
+func TestImageCacheGCUnknownTimestampSkipped(t *testing.T) {
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('a')},
+		},
+		// no created timestamp: unknown age
+	}
+	repo := newFakeUsageRepo()
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if summary.SkippedUnknown != 1 || summary.Candidates != 0 {
+		t.Fatalf("summary = %+v, want 1 skipped-unknown and no candidates", summary)
+	}
+	if repo.count() != 0 {
+		t.Fatalf("usage records = %d, want 0 (unknown-age tags are not tracked)", repo.count())
+	}
+}
+
+func TestImageCacheGCDryRunNoDelete(t *testing.T) {
+	old := time.Now().Add(-2 * time.Hour)
+	newIdleClient := func() *fakeImageCacheClient {
+		return &fakeImageCacheClient{
+			catalog: []string{"library/alpine"},
+			tags:    map[string][]string{"library/alpine": {"3.20"}},
+			manifests: map[string]fakeImageCacheManifest{
+				"library/alpine@3.20": {digest: digest('a')},
+			},
+		}
+	}
+	seed := func(repo *fakeUsageRepo) {
+		if err := repo.PutUsage(context.Background(), &domain.ImageCacheUsageEntry{
+			MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+			Digest: digest('a'), FirstSeenAt: old, LastSeenAt: old, LastActivityAt: old,
+		}); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+
+	// Config dry_run: candidates reported, nothing deleted.
+	client := newIdleClient()
+	repo := newFakeUsageRepo()
+	seed(repo)
+	cfg := enabledGCConfig()
+	cfg.DryRun = true
+	svc := newGCTestService(client, repo, cfg)
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if !summary.DryRun || summary.Candidates != 1 || summary.Pruned != 0 {
+		t.Fatalf("summary = %+v, want dry-run with 1 candidate and 0 pruned", summary)
+	}
+	if len(client.deletedSorted()) != 0 {
+		t.Fatalf("deleted = %v, want none in dry-run", client.deletedSorted())
+	}
+
+	// Manual override flips dry_run off for one run.
+	client2 := newIdleClient()
+	repo2 := newFakeUsageRepo()
+	seed(repo2)
+	svc2 := newGCTestService(client2, repo2, cfg)
+	falseOverride := false
+	summary, err = svc2.RunGC(context.Background(), "", &falseOverride)
+	if err != nil {
+		t.Fatalf("RunGC override: %v", err)
+	}
+	if summary.DryRun || summary.Pruned != 1 {
+		t.Fatalf("summary = %+v, want the override to disable dry-run and prune", summary)
+	}
+	if len(client2.deletedSorted()) != 1 {
+		t.Fatalf("deleted = %v, want 1 with the override", client2.deletedSorted())
+	}
+}
+
+func TestImageCacheGCUnreachableAndCatalogDisabled(t *testing.T) {
+	repo := newFakeUsageRepo()
+
+	// Unreachable mirror: per-mirror error, run continues.
+	svc := newGCTestService(&fakeImageCacheClient{pingErr: errors.New("down")}, repo, enabledGCConfig())
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if len(summary.Mirrors) != 1 || summary.Mirrors[0].Error == "" {
+		t.Fatalf("summary = %+v, want a per-mirror error", summary)
+	}
+
+	// Catalog disabled: per-mirror error.
+	svc = newGCTestService(&fakeImageCacheClient{catalogErr: domain.ErrRegistryCatalogDisabled}, repo, enabledGCConfig())
+	summary, err = svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if len(summary.Mirrors) != 1 || summary.Mirrors[0].Error == "" {
+		t.Fatalf("summary = %+v, want a catalog-disabled mirror error", summary)
+	}
+}
+
+func TestImageCacheGCDeleteDisabled(t *testing.T) {
+	old := time.Now().Add(-2 * time.Hour)
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('a')},
+		},
+		deleteErr: map[string]error{"library/alpine@" + digest('a'): domain.ErrRegistryDeleteDisabled},
+	}
+	repo := newFakeUsageRepo()
+	if err := repo.PutUsage(context.Background(), &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+		Digest: digest('a'), FirstSeenAt: old, LastSeenAt: old, LastActivityAt: old,
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	m := summary.Mirrors[0]
+	if m.Error == "" || m.Errors != 1 || m.Pruned != 0 {
+		t.Fatalf("mirror = %+v, want a delete-disabled error and no prune", m)
+	}
+}
+
+func TestImageCacheGCConcurrentRunRejected(t *testing.T) {
+	svc := newGCTestService(&fakeImageCacheClient{}, newFakeUsageRepo(), enabledGCConfig())
+	svc.gcMu.Lock()
+	defer svc.gcMu.Unlock()
+	if _, err := svc.RunGC(context.Background(), "", nil); !errors.Is(err, domain.ErrImageCacheGCRunning) {
+		t.Fatalf("err = %v, want ErrImageCacheGCRunning", err)
+	}
+}
+
+func TestImageCacheGCStaleUsageRecordCleanup(t *testing.T) {
+	now := time.Now()
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('a')},
+		},
+		created: map[string]time.Time{"library/alpine@3.20": now},
+	}
+	repo := newFakeUsageRepo()
+	// Live record (tag still in catalog) + stale record (tag gone).
+	for _, e := range []*domain.ImageCacheUsageEntry{
+		{MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20", Digest: digest('a'), LastActivityAt: now},
+		{MirrorID: "docker-io", Repository: "library/gone", Tag: "old", Digest: digest('b'), LastActivityAt: now},
+	} {
+		if err := repo.PutUsage(context.Background(), e); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	if _, err := svc.RunGC(context.Background(), "", nil); err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if repo.count() != 1 {
+		t.Fatalf("usage records = %d, want only the live record", repo.count())
+	}
+	if _, err := repo.GetUsage(context.Background(), "docker-io", "library/gone", "old"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("stale record err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestImageCacheGCContextCancelled(t *testing.T) {
+	svc := newGCTestService(&fakeImageCacheClient{}, newFakeUsageRepo(), enabledGCConfig())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	summary, err := svc.RunGC(ctx, "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if summary.Message != "cancelled" {
+		t.Fatalf("message = %q, want cancelled", summary.Message)
+	}
+}
+
+func TestImageCacheGCUnknownMirror(t *testing.T) {
+	svc := newGCTestService(&fakeImageCacheClient{}, newFakeUsageRepo(), enabledGCConfig())
+	if _, err := svc.RunGC(context.Background(), "nope", nil); !errors.Is(err, domain.ErrImageCacheMirrorNotFound) {
+		t.Fatalf("err = %v, want ErrImageCacheMirrorNotFound", err)
+	}
+}
+
+func TestImageCacheGCRulesAndStatus(t *testing.T) {
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('a')},
+		},
+		created: map[string]time.Time{"library/alpine@3.20": time.Now()},
+	}
+	repo := newFakeUsageRepo()
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	// Before any run: no last/next run.
+	rules := svc.GCRules()
+	if !rules.Enabled || rules.MaxAge != "1h0m0s" || rules.Schedule != "1h0m0s" || rules.DryRun {
+		t.Fatalf("rules = %+v", rules)
+	}
+	if rules.LastRunAt != "" || rules.NextRunAt != "" {
+		t.Fatalf("rules = %+v, want no run info before the first run", rules)
+	}
+
+	if _, err := svc.RunGC(context.Background(), "", nil); err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	rules = svc.GCRules()
+	if rules.LastRunAt == "" || rules.LastRunSummary == nil || rules.NextRunAt == "" {
+		t.Fatalf("rules = %+v, want last/next run after a run", rules)
+	}
+
+	status, err := svc.GCStatus(context.Background())
+	if err != nil {
+		t.Fatalf("GCStatus: %v", err)
+	}
+	if status.TrackedTags != 1 || status.OldestActivity == "" || status.CollectedAt == "" {
+		t.Fatalf("status = %+v, want 1 tracked tag with activity timestamps", status)
+	}
+	if status.GC.LastRunAt == "" {
+		t.Fatalf("status.gc = %+v, want the last run embedded", status.GC)
+	}
+}
+
+func TestImageCacheGCStartGCSweeperDisabled(t *testing.T) {
+	svc := newGCTestService(&fakeImageCacheClient{}, newFakeUsageRepo(), domain.ImageCacheGCConfig{})
+	stop := svc.StartGCSweeper(context.Background(), func() bool { return true })
+	stop() // must be a safe no-op
+}
+
+func TestImageCacheGCRepoCapTruncationKeepsRecords(t *testing.T) {
+	// A catalog beyond imageCacheRepoCap truncates the walk: the truncated
+	// walk must NOT run stale-record cleanup, or usage records for repos past
+	// the cap would be deleted although their tags still exist.
+	now := time.Now()
+	client := &fakeImageCacheClient{
+		catalog:   make([]string, 0, imageCacheRepoCap+1),
+		tags:      map[string][]string{},
+		manifests: map[string]fakeImageCacheManifest{},
+		created:   map[string]time.Time{},
+	}
+	for i := 0; i <= imageCacheRepoCap; i++ {
+		repo := fmt.Sprintf("repo-%04d", i)
+		client.catalog = append(client.catalog, repo)
+		client.tags[repo] = []string{"latest"}
+		client.manifests[repo+"@latest"] = fakeImageCacheManifest{digest: digest(byte('a' + i%26)), size: 100, layers: 1}
+		client.created[repo+"@latest"] = now
+	}
+	repo := newFakeUsageRepo()
+	beyond := fmt.Sprintf("repo-%04d", imageCacheRepoCap) // not visited: past the cap
+	if err := repo.PutUsage(context.Background(), &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: beyond, Tag: "latest",
+		Digest: digest('z'), FirstSeenAt: now, LastSeenAt: now, LastActivityAt: now,
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if len(summary.Mirrors) != 1 || !strings.Contains(summary.Mirrors[0].Message, "truncated") {
+		t.Fatalf("mirrors = %+v, want a truncation note", summary.Mirrors)
+	}
+	if _, err := repo.GetUsage(context.Background(), "docker-io", beyond, "latest"); err != nil {
+		t.Fatalf("usage record past the repo cap must survive a truncated walk, got %v", err)
+	}
+}
+
+func TestImageCacheGCTransientManifestErrorKeepsRecord(t *testing.T) {
+	// A non-404 manifest fetch failure is transient: the tag was listed by
+	// tags/list, so it stays "observed" and its usage record must not be
+	// dropped by stale cleanup.
+	now := time.Now()
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifestErr: map[string]error{
+			"library/alpine@3.20": domain.ErrImageCacheUnreachable,
+		},
+	}
+	repo := newFakeUsageRepo()
+	if err := repo.PutUsage(context.Background(), &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+		Digest: digest('a'), FirstSeenAt: now, LastSeenAt: now, LastActivityAt: now,
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if summary.Errors != 1 || summary.Candidates != 0 {
+		t.Fatalf("summary = %+v, want 1 error and no candidates", summary)
+	}
+	if _, err := repo.GetUsage(context.Background(), "docker-io", "library/alpine", "3.20"); err != nil {
+		t.Fatalf("usage record must survive a transient manifest error, got %v", err)
 	}
 }

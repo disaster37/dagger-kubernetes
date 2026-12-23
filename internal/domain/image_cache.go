@@ -3,7 +3,9 @@ package domain
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
+	"time"
 )
 
 // Sentinel errors for the OCI Distribution v2 client. They live in domain so
@@ -36,6 +38,9 @@ var (
 	// ErrImageCacheUnreachable indicates the mirror's OCI API could not be
 	// dialed or returned a transport failure.
 	ErrImageCacheUnreachable = errors.New("image cache mirror unreachable")
+	// ErrImageCacheGCRunning indicates an image-cache GC sweep is already in
+	// flight (the sweeper and manual triggers share one mutex).
+	ErrImageCacheGCRunning = errors.New("image cache GC already in progress")
 )
 
 // DistributionClient is the mirror-facing OCI Distribution v2 slice (Zot
@@ -54,6 +59,12 @@ type DistributionClient interface {
 	// preferred); -1 = unknown when no child resolves.
 	ManifestSize(ctx context.Context, repo, tag string) (digest string, size, layers int64, err error)
 	DeleteManifest(ctx context.Context, repo, digest string) error
+	// ManifestCreated returns the OCI config "created" timestamp for
+	// repo:tag. It returns (time.Time{}, nil) when the timestamp is unknown
+	// (index manifest, missing config, absent or unparseable created field) —
+	// unknown age is never an error so the GC can stay conservative. An error
+	// is returned only on transport/registry failures.
+	ManifestCreated(ctx context.Context, repo, tag string) (time.Time, error)
 }
 
 // ImageCacheService lists and prunes the local image mirrors over their OCI
@@ -191,4 +202,114 @@ type ImageCachePruneAllMirror struct {
 type ImageCachePruneAllResult struct {
 	Mirrors []ImageCachePruneAllMirror `json:"mirrors"`
 	Message string                     `json:"message,omitempty"`
+}
+
+// --- TTL garbage collector (issue #84, ADR-079) ---
+
+// ImageCacheUsageKey returns the FSM map key for one usage record
+// (mirrorID\x00repository\x00tag). The NUL separator cannot appear in
+// mirror IDs, repository names, or tags, so the key is unambiguous.
+func ImageCacheUsageKey(mirrorID, repo, tag string) string {
+	return fmt.Sprintf("%s\x00%s\x00%s", mirrorID, repo, tag)
+}
+
+// ImageCacheUsageEntry is one tracked repo:tag's usage record, persisted in
+// the Raft FSM so usage state survives restarts and stays consistent across
+// HA nodes.
+type ImageCacheUsageEntry struct {
+	MirrorID       string    `json:"mirror_id"`
+	Repository     string    `json:"repository"`
+	Tag            string    `json:"tag"`
+	Digest         string    `json:"digest"`           // last observed manifest digest
+	FirstSeenAt    time.Time `json:"first_seen_at"`    // first time this tag was observed
+	LastSeenAt     time.Time `json:"last_seen_at"`     // last time this tag was observed in the catalog
+	LastActivityAt time.Time `json:"last_activity_at"` // last activity signal (first seen, digest change, recent build)
+}
+
+// ImageCacheGCRules describes the image-cache GC config + last/next run.
+// Mirrors HistoryGCRules (internal/domain/history.go).
+type ImageCacheGCRules struct {
+	Enabled        bool                    `json:"enabled"`
+	MaxAge         string                  `json:"max_age"`  // duration string e.g. "168h"
+	Schedule       string                  `json:"schedule"` // duration string e.g. "1h"
+	DryRun         bool                    `json:"dry_run"`
+	LastRunAt      string                  `json:"last_run_at,omitempty"` // RFC3339
+	LastRunSummary *ImageCacheGCRunSummary `json:"last_run_summary,omitempty"`
+	NextRunAt      string                  `json:"next_run_at,omitempty"` // RFC3339 (estimated)
+}
+
+// ImageCacheGCRunSummary is the result of one image-cache GC sweep.
+type ImageCacheGCRunSummary struct {
+	StartedAt      string                     `json:"started_at"`  // RFC3339
+	FinishedAt     string                     `json:"finished_at"` // RFC3339
+	DryRun         bool                       `json:"dry_run"`
+	Mirrors        []ImageCacheGCMirrorResult `json:"mirrors"`
+	Candidates     int                        `json:"candidates"` // tags past max_age
+	Pruned         int                        `json:"pruned"`     // actually deleted (0 in dry-run)
+	Errors         int                        `json:"errors"`
+	SkippedUnknown int                        `json:"skipped_unknown"` // no usage record / unknown age
+	Message        string                     `json:"message,omitempty"`
+}
+
+// ImageCacheGCMirrorResult is one mirror's GC outcome within a run.
+type ImageCacheGCMirrorResult struct {
+	MirrorID       string                   `json:"mirror_id"`
+	Repositories   int                      `json:"repositories"` // repos scanned
+	TagsScanned    int                      `json:"tags_scanned"`
+	Candidates     int                      `json:"candidates"` // tags past max_age on this mirror
+	Pruned         int                      `json:"pruned"`
+	Errors         int                      `json:"errors"`
+	SkippedUnknown int                      `json:"skipped_unknown"`  // no usage record / unknown age
+	Failed         []ImageCachePruneAllItem `json:"failed,omitempty"` // per-item failures (reuses the prune-all item type)
+	Error          string                   `json:"error,omitempty"`  // whole-mirror failure (unreachable)
+	Message        string                   `json:"message,omitempty"`
+}
+
+// ImageCacheGCStatus is the GET /api/v1/image-cache/gc response body.
+type ImageCacheGCStatus struct {
+	GC             ImageCacheGCRules `json:"gc"`
+	TrackedTags    int               `json:"tracked_tags"`              // total usage records in the FSM
+	OldestActivity string            `json:"oldest_activity,omitempty"` // RFC3339 of the least-recent LastActivityAt
+	CollectedAt    string            `json:"collected_at"`              // RFC3339 UTC
+}
+
+// ImageCacheGCRunRequest is the POST /api/v1/image-cache/gc/run body.
+type ImageCacheGCRunRequest struct {
+	MirrorID string `json:"mirror_id"` // empty = all mirrors
+	DryRun   *bool  `json:"dry_run"`   // override config dry_run for this run; nil = use config
+}
+
+// ImageCacheGC is the GC surface implemented by service.ImageCacheService.
+// Defined as a separate interface so the handler depends only on what it
+// uses.
+type ImageCacheGC interface {
+	// RunGC executes one GC sweep. Serialized — concurrent calls return
+	// ErrImageCacheGCRunning. Respects the configured dry_run unless
+	// overridden. mirrorID empty = all mirrors.
+	RunGC(ctx context.Context, mirrorID string, dryRunOverride *bool) (*ImageCacheGCRunSummary, error)
+	// GCRules returns the current GC config + last/next run info.
+	GCRules() ImageCacheGCRules
+	// GCStatus returns the GC rules + usage-tracking summary.
+	GCStatus(ctx context.Context) (*ImageCacheGCStatus, error)
+	// StartGCSweeper launches the background ticker (leader-gated).
+	// Returns a stop func for graceful shutdown. No-op when disabled.
+	StartGCSweeper(ctx context.Context, isLeader func() bool) (stop func())
+}
+
+// ImageCacheUsageRepository persists and retrieves usage records via Raft.
+// Implemented by repository.RaftStore (FSM-backed).
+type ImageCacheUsageRepository interface {
+	// GetUsage returns the usage record for (mirrorID, repo, tag).
+	// Returns ErrNotFound when no record exists.
+	GetUsage(ctx context.Context, mirrorID, repo, tag string) (*ImageCacheUsageEntry, error)
+	// PutUsage writes a usage record (create or update).
+	PutUsage(ctx context.Context, entry *ImageCacheUsageEntry) error
+	// DeleteUsage removes a usage record (e.g. after the tag is pruned).
+	// Idempotent: deleting a missing record is a no-op.
+	DeleteUsage(ctx context.Context, mirrorID, repo, tag string) error
+	// ListUsage returns all usage records, optionally filtered by mirrorID
+	// (empty = all mirrors).
+	ListUsage(ctx context.Context, mirrorID string) ([]*ImageCacheUsageEntry, error)
+	// UsageStats returns aggregate stats (total count, oldest LastActivityAt).
+	UsageStats(ctx context.Context) (count int, oldestActivity time.Time, err error)
 }

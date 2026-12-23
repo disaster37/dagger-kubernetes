@@ -2339,6 +2339,116 @@ func TestValidateImageCacheConfig(t *testing.T) {
 	}
 }
 
+func TestLoadImageCacheGCDefaults(t *testing.T) {
+	cfg, err := Load(filepath.Join(t.TempDir(), "config.app.yaml"))
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	gc := cfg.ImageCache.GC
+	if gc.Enabled {
+		t.Fatal("image_cache.gc.enabled default = true, want false (opt-in)")
+	}
+	if gc.MaxAge != 168*time.Hour {
+		t.Fatalf("image_cache.gc.max_age default = %s, want 168h", gc.MaxAge)
+	}
+	if gc.Schedule != time.Hour {
+		t.Fatalf("image_cache.gc.schedule default = %s, want 1h", gc.Schedule)
+	}
+	if gc.DryRun {
+		t.Fatal("image_cache.gc.dry_run default = true, want false")
+	}
+}
+
+func TestLoadImageCacheGCFromFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.app.yaml")
+	content := []byte(`
+image_cache:
+  mirrors:
+    - id: "docker-io"
+      host: "docker.io"
+      upstream: "https://registry-1.docker.io"
+      internal_addr: "rel-docker-io-mirror.dagger.svc:5000"
+      backend: "s3"
+  gc:
+    enabled: true
+    max_age: "72h"
+    schedule: "30m"
+    dry_run: true
+`)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	gc := cfg.ImageCache.GC
+	if !gc.Enabled || gc.MaxAge != 72*time.Hour || gc.Schedule != 30*time.Minute || !gc.DryRun {
+		t.Fatalf("gc = %+v, want enabled/72h/30m/dry-run", gc)
+	}
+}
+
+func TestValidateImageCacheGCConfig(t *testing.T) {
+	base := func() *domain.Config {
+		return &domain.Config{ImageCache: domain.ImageCacheConfig{
+			Mirrors: []domain.ImageCacheMirror{{
+				ID:           "docker-io",
+				Host:         "docker.io",
+				Upstream:     "https://registry-1.docker.io",
+				InternalAddr: "rel-docker-io-mirror.dagger.svc:5000",
+				Backend:      "s3",
+			}},
+			GC: domain.ImageCacheGCConfig{Enabled: true, MaxAge: 168 * time.Hour, Schedule: time.Hour},
+		}}
+	}
+
+	tests := []struct {
+		name    string
+		mut     func(c *domain.Config)
+		wantErr string
+	}{
+		{name: "valid"},
+		{name: "disabled skips validation", mut: func(c *domain.Config) {
+			c.ImageCache.GC = domain.ImageCacheGCConfig{}
+		}},
+		{name: "max_age zero", mut: func(c *domain.Config) {
+			c.ImageCache.GC.MaxAge = 0
+		}, wantErr: "image_cache.gc.max_age must be > 0"},
+		{name: "max_age negative", mut: func(c *domain.Config) {
+			c.ImageCache.GC.MaxAge = -time.Hour
+		}, wantErr: "image_cache.gc.max_age must be > 0"},
+		{name: "schedule zero", mut: func(c *domain.Config) {
+			c.ImageCache.GC.Schedule = 0
+		}, wantErr: "image_cache.gc.schedule must be > 0"},
+		{name: "max_age below 1h floor", mut: func(c *domain.Config) {
+			c.ImageCache.GC.MaxAge = 30 * time.Minute
+		}, wantErr: "image_cache.gc.max_age must be >= 1h"},
+		{name: "enabled without mirrors", mut: func(c *domain.Config) {
+			c.ImageCache.Mirrors = nil
+		}, wantErr: "requires at least one image_cache.mirrors entry"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base()
+			if tt.mut != nil {
+				tt.mut(cfg)
+			}
+			err := validateImageCacheConfig(cfg)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateImageCacheConfig = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("validateImageCacheConfig err = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidateChecksAndWorkflowsConfig(t *testing.T) {
 	base := func() *domain.Config {
 		return &domain.Config{
