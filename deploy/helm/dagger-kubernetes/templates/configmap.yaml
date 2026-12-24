@@ -199,9 +199,12 @@ data:
       {{- with .Values.supervisor.config.imageCache.gc }}
       # TTL garbage collector (ADR-079): automatically prunes cached tags with
       # no activity for max_age. Activity = first sighting, digest change
-      # (re-push), or a manifest created within max_age. Usage records persist
-      # in the Raft FSM; the sweeper runs only on the Raft leader. dry_run
-      # reports candidates without deleting.
+      # (re-push), or a resolved created timestamp within max_age (multi-arch
+      # tags resolve it through the index annotation or a representative child
+      # manifest). Every observed tag is tracked; tags with an unresolvable age
+      # are counted as skipped_unknown for that run. Usage records persist in
+      # the Raft FSM; the sweeper runs only on the Raft leader. dry_run reports
+      # candidates without deleting.
       gc:
         enabled: {{ .enabled }}
         max_age: {{ .maxAge | quote }}
