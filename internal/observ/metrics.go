@@ -10,13 +10,19 @@ import (
 // constructed once via NewMetrics and injected into the components that
 // observe metrics (Server, Manager), avoiding package-level global state.
 type Metrics struct {
-	EngineAcquireTotal            *prometheus.CounterVec
-	EngineAcquireDuration         *prometheus.HistogramVec
-	ActiveLeases                  prometheus.Gauge
-	ActiveReplicas                *prometheus.GaugeVec
-	OTelIngestTotal               *prometheus.CounterVec
-	HistoryPurgeTotal             prometheus.Counter
-	HistoryGCRunTotal             *prometheus.CounterVec
+	EngineAcquireTotal    *prometheus.CounterVec
+	EngineAcquireDuration *prometheus.HistogramVec
+	ActiveLeases          prometheus.Gauge
+	ActiveReplicas        *prometheus.GaugeVec
+	OTelIngestTotal       *prometheus.CounterVec
+	HistoryPurgeTotal     prometheus.Counter
+	HistoryGCRunTotal     *prometheus.CounterVec
+	// Image-cache TTL GC (issue #84, ADR-079): run outcomes by status and
+	// mirror, pruned manifest counts per mirror, and the current prune
+	// candidate count per mirror from the last run.
+	ImageCacheGCRunTotal          *prometheus.CounterVec
+	ImageCacheGCPrunedTotal       *prometheus.CounterVec
+	ImageCacheGCCandidates        *prometheus.GaugeVec
 	PipelineDisconnectFailedTotal *prometheus.CounterVec
 	CLICacheTotal                 *prometheus.CounterVec
 	CLIUpstreamFetchTotal         *prometheus.CounterVec
@@ -144,6 +150,21 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "dagger_kubernetes_history_gc_run_total",
 			Help: "Total number of history GC sweeper runs",
 		}, []string{"status"}),
+
+		ImageCacheGCRunTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_image_cache_gc_run_total",
+			Help: "Total number of image-cache GC sweeper runs by status and mirror",
+		}, []string{"status", "mirror"}),
+
+		ImageCacheGCPrunedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_image_cache_gc_pruned_total",
+			Help: "Total number of image-cache manifests pruned by the TTL GC, by mirror",
+		}, []string{"mirror"}),
+
+		ImageCacheGCCandidates: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "dagger_kubernetes_image_cache_gc_candidates",
+			Help: "Current number of image-cache prune candidates from the last GC run, by mirror",
+		}, []string{"mirror"}),
 
 		PipelineDisconnectFailedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "dagger_kubernetes_pipeline_disconnect_failed_total",
@@ -314,6 +335,9 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.OTelIngestTotal,
 			m.HistoryPurgeTotal,
 			m.HistoryGCRunTotal,
+			m.ImageCacheGCRunTotal,
+			m.ImageCacheGCPrunedTotal,
+			m.ImageCacheGCCandidates,
 			m.PipelineDisconnectFailedTotal,
 			m.CLICacheTotal,
 			m.CLIUpstreamFetchTotal,

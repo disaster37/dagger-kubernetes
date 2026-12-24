@@ -644,15 +644,24 @@ func run(c *cli.Context) error {
 	// built when at least one mirror is configured; no mirrors means the
 	// endpoints report an empty set. TLS mirrors are dialed over https:// and
 	// verified against image_cache.tls_ca_path (loaded once, fail fast).
+	// The TTL garbage collector (image_cache.gc.*, ADR-079) is wired on the
+	// same service: usage records persist in the Raft FSM and the sweeper runs
+	// only on the leader.
 	var imageCacheSvc domain.ImageCacheService
+	var imageCacheGC domain.ImageCacheGC
 	if len(cfg.ImageCache.Mirrors) > 0 {
 		roots, err := repository.LoadCertPool(cfg.ImageCache.TLSCAPath)
 		if err != nil {
 			return fmt.Errorf("load image cache TLS CA: %w", err)
 		}
-		imageCacheSvc = service.NewImageCacheService(cfg.ImageCache.Mirrors, func(m domain.ImageCacheMirror) domain.DistributionClient {
+		svc := service.NewImageCacheService(cfg.ImageCache.Mirrors, func(m domain.ImageCacheMirror) domain.DistributionClient {
 			return repository.NewDistributionClientForMirror(m, roots)
 		}, logger)
+		svc.SetUsageRepo(raftStore)
+		svc.SetGCConfig(cfg.ImageCache.GC)
+		svc.SetMetrics(metrics)
+		imageCacheSvc = svc
+		imageCacheGC = svc
 	}
 
 	// --- On-the-fly Dagger CLI provisioning wiring ---
@@ -782,6 +791,7 @@ func run(c *cli.Context) error {
 		CLI:                   cliSvc,
 		CIWrapperPath:         cfg.CLI.CIWrapperPath,
 		ImageCache:            imageCacheSvc,
+		ImageCacheGC:          imageCacheGC,
 		EngineMetrics:         engineMetricsSvc,
 		FleetMetrics:          fleetMetricsSvc,
 		LeaderInfo:            raftStore,
@@ -797,6 +807,11 @@ func run(c *cli.Context) error {
 
 	stopHistoryGC := historyPurgeSvc.StartGCSweeper(ctx)
 	defer stopHistoryGC()
+
+	if imageCacheGC != nil {
+		stopImageCacheGC := imageCacheGC.StartGCSweeper(ctx, raftStore.IsLeader)
+		defer stopImageCacheGC()
+	}
 	go otlpStreamSvc.Start(ctx)
 	if cfg.Checks.Enabled {
 		go checksSvc.StartReconciler(ctx, raftStore.IsLeader)

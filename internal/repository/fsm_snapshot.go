@@ -47,6 +47,9 @@ type fsmSnapshotPayload struct {
 	WorkflowRuns     []*cmdWorkflowRun               `json:"workflow_runs"`
 	WorkflowCounters map[string]int64                `json:"workflow_counters"`
 	Traces           []*domain.TraceMeta             `json:"traces"`
+	// Image-cache TTL GC usage records (issue #84; additive — pre-upgrade
+	// snapshots decode to nil).
+	ImageCacheUsage []*domain.ImageCacheUsageEntry `json:"image_cache_usage,omitempty"`
 	// GitHub integration state (additive; pre-upgrade snapshots decode to nil).
 	GitHubConnections    []*cmdGitHubConnection    `json:"github_connections,omitempty"`
 	GitHubAccountSources []*cmdGitHubAccountSource `json:"github_account_sources,omitempty"`
@@ -138,6 +141,7 @@ func (f *FSM) Snapshot() (raft.FSMSnapshot, error) {
 		WorkflowRuns:     make([]*cmdWorkflowRun, 0, len(f.state.workflowRuns)),
 		WorkflowCounters: make(map[string]int64, len(f.state.workflowCounters)),
 		Traces:           copySlice(f.state.traces),
+		ImageCacheUsage:  copySlice(f.state.imageCacheUsage),
 	}
 	for k, v := range f.state.meta {
 		payload.Meta[k] = v
@@ -326,6 +330,13 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 		cp := *m
 		s.traces[cp.TraceID] = &cp
 	}
+	for _, e := range payload.ImageCacheUsage {
+		if e == nil {
+			continue
+		}
+		cp := *e
+		s.imageCacheUsage[domain.ImageCacheUsageKey(cp.MirrorID, cp.Repository, cp.Tag)] = &cp
+	}
 	for k, v := range payload.Meta {
 		s.meta[k] = v
 	}
@@ -415,5 +426,6 @@ func (s *fsmState) adopt(other *fsmState) {
 	s.workflowRuns = other.workflowRuns
 	s.workflowCounters = other.workflowCounters
 	s.traces = other.traces
+	s.imageCacheUsage = other.imageCacheUsage
 	s.meta = other.meta
 }

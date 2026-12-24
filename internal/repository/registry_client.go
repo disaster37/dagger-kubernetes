@@ -331,6 +331,10 @@ const (
 	dockerManifestListMediaType = "application/vnd.docker.distribution.manifest.list.v2+json"
 	annotationReferenceType     = "vnd.docker.reference.type"
 	referenceTypeAttestation    = "attestation-manifest"
+	// annotationOCICreated is the OCI pre-defined annotation that may carry a
+	// build timestamp on an image index / manifest list. It lets
+	// ManifestCreated date a multi-arch tag without fetching a child config.
+	annotationOCICreated = "org.opencontainers.image.created"
 
 	// maxIndexDepth bounds how many nested index levels ManifestSize resolves
 	// before reporting unknown. Docker Hub tags are a single index level;
@@ -540,4 +544,131 @@ func (c *DistributionClient) DeleteManifest(ctx context.Context, repo, digest st
 		return fmt.Errorf("%w: status %d", ErrRegistryUnreachable, resp.StatusCode)
 	}
 	return nil
+}
+
+// getBlob fetches a blob by digest (used to read the OCI image config for
+// ManifestCreated). The digest is validated before it is interpolated into the
+// request path, and the response body is bounded like every other registry
+// read. Blob redirects (S3 presigned URLs) are refused by the client's
+// no-redirect policy and surface as ErrRegistryUnreachable.
+func (c *DistributionClient) getBlob(ctx context.Context, repo, digest string) ([]byte, error) {
+	if !validDigest(digest) {
+		return nil, fmt.Errorf("invalid digest: must be sha256:<hex>")
+	}
+	repoPath, err := escapeRepository(repo)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/v2/%s/blobs/%s", c.baseURL(), repoPath, url.PathEscape(digest)), "")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound {
+		discard(resp)
+		return nil, fmt.Errorf("%w: blob %s", ErrManifestNotFound, digest)
+	}
+	if resp.StatusCode != http.StatusOK {
+		discard(resp)
+		return nil, fmt.Errorf("%w: status %d", ErrRegistryUnreachable, resp.StatusCode)
+	}
+	raw, err := readBounded(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read blob: %w", err)
+	}
+	return raw, nil
+}
+
+// ManifestCreated returns the OCI "created" timestamp for repo:tag. A direct
+// manifest uses its config blob; an image index / manifest list (the norm for
+// multi-arch tags) is resolved through the org.opencontainers.image.created
+// annotation and then a representative child manifest, so indexes are no
+// longer permanently undated. It returns (time.Time{}, nil) when the timestamp
+// is unknown — no annotation, no usable child, nesting past maxIndexDepth, a
+// missing config descriptor, or an absent/unparseable created field — because
+// unknown age must never fail the GC run; callers treat unknown as "no
+// recent-build signal". An error is returned only on transport/registry
+// failures of the top-level manifest (including a config blob of a direct
+// manifest that disappeared mid-scan); an unresolvable index child only means
+// unknown age.
+func (c *DistributionClient) ManifestCreated(ctx context.Context, repo, tag string) (time.Time, error) {
+	m, _, err := c.getManifest(ctx, repo, tag)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return c.resolveCreated(ctx, repo, m, 0)
+}
+
+// resolveCreated resolves m's created timestamp. Direct manifests read their
+// config blob; indexes are dated by the OCI created annotation when present
+// (cheap: no extra request), otherwise by a representative child manifest
+// (linux/amd64 preferred, attestation and "unknown"-platform entries skipped),
+// descending through at most maxIndexDepth nested indexes. Any child-resolution
+// failure — fetch error, vanished child, blob error — reports unknown age
+// instead of an error, so a partially broken index can never fail the scan and
+// a wrong timestamp could only ever delay pruning.
+func (c *DistributionClient) resolveCreated(ctx context.Context, repo string, m *manifest, depth int) (time.Time, error) {
+	if !isIndexManifest(m) {
+		return c.configCreated(ctx, repo, m.Config)
+	}
+	if depth >= maxIndexDepth {
+		return time.Time{}, nil
+	}
+	if t, ok := parseCreatedTimestamp(m.Annotations[annotationOCICreated]); ok {
+		return t, nil
+	}
+	child, ok := selectChildManifest(m)
+	if !ok {
+		return time.Time{}, nil
+	}
+	cm, _, err := c.getManifestByDigest(ctx, repo, child.Digest)
+	if err != nil {
+		return time.Time{}, nil
+	}
+	created, err := c.resolveCreated(ctx, repo, cm, depth+1)
+	if err != nil {
+		// The child vanished mid-scan: its age is unknown, but the tag is
+		// still listed, so this must not surface as a GC error.
+		return time.Time{}, nil
+	}
+	return created, nil
+}
+
+// configCreated reads the OCI image config blob behind cfg and returns its
+// created timestamp. A missing config descriptor means unknown age (zero,
+// nil); a blob 404 surfaces ErrManifestNotFound and other registry failures
+// ErrRegistryUnreachable; an absent or unparseable created field means unknown
+// age (zero, nil).
+func (c *DistributionClient) configCreated(ctx context.Context, repo string, cfg *descriptor) (time.Time, error) {
+	if cfg == nil || cfg.Digest == "" {
+		return time.Time{}, nil
+	}
+	raw, err := c.getBlob(ctx, repo, cfg.Digest)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var config struct {
+		Created string `json:"created"`
+	}
+	if err := json.Unmarshal(raw, &config); err != nil {
+		// An unparseable config means unknown age, not a GC failure.
+		return time.Time{}, nil
+	}
+	created, _ := parseCreatedTimestamp(config.Created)
+	return created, nil
+}
+
+// parseCreatedTimestamp parses an RFC3339 created timestamp as carried by the
+// OCI created annotation or the image config "created" field. ok is false for
+// an empty or unparseable value (unknown age).
+func parseCreatedTimestamp(v string) (time.Time, bool) {
+	if v == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, v)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
 }

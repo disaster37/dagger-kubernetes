@@ -350,6 +350,25 @@ image_cache:
     #                               # external_addr (ingress) when present (ADR-046), else
     #                               # falls back to the legacy tls + internal_addr path
     #                               # (ADR-043) when host matches fleet.engine_image_registry.
+  # --- Image cache TTL garbage collector (issue #84, ADR-079) ---------------
+  # Automatically prunes repo:tag manifests from the Zot mirrors when they
+  # show no activity for max_age. Activity = first time the tag is seen in
+  # the catalog, a digest change (re-push), or a recently-built image (resolved
+  # created timestamp within max_age; for multi-arch tags resolved through the
+  # index annotation or a representative child manifest's config). Every
+  # observed tag is tracked, including tags whose age cannot be resolved
+  # (counted as skipped_unknown for that run), so they age into candidates
+  # instead of being skipped forever. Usage records are persisted in the Raft
+  # FSM; the sweeper runs only on the Raft leader.
+  # Limitation: without Zot metrics, pull-based activity is not observable —
+  # an old image pulled frequently but never re-pushed will eventually be
+  # pruned (Zot re-syncs it from upstream on the next pull). Use
+  # dry_run: true first to validate candidates before enabling deletion.
+  gc:
+    enabled: false                   # master switch; disabled by default (opt-in).
+    max_age: "168h"                  # prune tags with no activity for this long (7d; minimum 1h).
+    schedule: "1h"                   # background sweeper ticker interval (leader-only).
+    dry_run: false                   # true = report candidates without deleting manifests.
 
 # --- Pipeline history retention ------------------------------------------------
 # Pipeline history = trace metadata (Raft FSM) + Loki logs + VictoriaMetrics

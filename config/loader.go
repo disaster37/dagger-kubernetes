@@ -288,6 +288,10 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 
 	v.SetDefault("image_cache.mirrors", []domain.ImageCacheMirror{})
 	v.SetDefault("image_cache.tls_ca_path", "")
+	v.SetDefault("image_cache.gc.enabled", false)
+	v.SetDefault("image_cache.gc.max_age", "168h") // 7d
+	v.SetDefault("image_cache.gc.schedule", "1h")
+	v.SetDefault("image_cache.gc.dry_run", false)
 
 	v.SetDefault("history.gc.enabled", false)
 	v.SetDefault("history.gc.max_age", "720h") // 30d
@@ -1172,6 +1176,20 @@ func validateImageCacheConfig(cfg *domain.Config) error {
 			return fmt.Errorf("image_cache.mirrors[%d].id %q duplicates an earlier entry", i, m.ID)
 		}
 		seen[m.ID] = true
+	}
+	if cfg.ImageCache.GC.Enabled {
+		if cfg.ImageCache.GC.MaxAge <= 0 {
+			return fmt.Errorf("image_cache.gc.max_age must be > 0 when image_cache.gc.enabled is true")
+		}
+		if cfg.ImageCache.GC.Schedule <= 0 {
+			return fmt.Errorf("image_cache.gc.schedule must be > 0 when image_cache.gc.enabled is true")
+		}
+		if cfg.ImageCache.GC.MaxAge < time.Hour {
+			return fmt.Errorf("image_cache.gc.max_age must be >= 1h (got %s)", cfg.ImageCache.GC.MaxAge)
+		}
+		if len(cfg.ImageCache.Mirrors) == 0 {
+			return fmt.Errorf("image_cache.gc.enabled requires at least one image_cache.mirrors entry")
+		}
 	}
 	return nil
 }

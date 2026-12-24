@@ -11,6 +11,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
+	"github.com/disaster/dagger-kubernetes/internal/observ"
 )
 
 const (
@@ -20,6 +21,7 @@ const (
 	imageCacheListTimeout     = 30 * time.Second
 	imageCachePruneTimeout    = 30 * time.Second
 	imageCachePruneAllTimeout = 10 * time.Minute
+	imageCacheGCTimeout       = 10 * time.Minute
 
 	// Enumeration caps bound the per-mirror walk the way a registry's
 	// catalog max-entries setting would; truncation is noted in the result.
@@ -38,9 +40,23 @@ type ImageCacheService struct {
 	byID      map[string]domain.ImageCacheMirror
 	newClient func(m domain.ImageCacheMirror) domain.DistributionClient
 	logger    *logrus.Logger
+
+	// TTL garbage collector (issue #84, ADR-079). Wired by setters so the
+	// existing constructor signature stays stable for tests.
+	usageRepo  domain.ImageCacheUsageRepository
+	gcCfg      domain.ImageCacheGCConfig
+	metricsObs *observ.Metrics // may be nil
+
+	gcMu      sync.Mutex // serializes RunGC (sweeper + manual triggers)
+	gcStateMu sync.Mutex // guards lastGC / lastGCAt / nextGCAt
+	lastGC    *domain.ImageCacheGCRunSummary
+	lastGCAt  time.Time
+	nextGCAt  time.Time
 }
 
 var _ domain.ImageCacheService = (*ImageCacheService)(nil)
+
+var _ domain.ImageCacheGC = (*ImageCacheService)(nil)
 
 // NewImageCacheService builds the image-cache service. newClient is wired to
 // repository.NewDistributionClientForMirror in main (it sees the whole mirror,
@@ -480,4 +496,432 @@ func pruneAllResultMessage(r *domain.ImageCachePruneAllResult) string {
 	default:
 		return ""
 	}
+}
+
+// --- TTL garbage collector (issue #84, ADR-079) ---
+
+// SetUsageRepo wires the FSM-backed usage-record repository.
+func (s *ImageCacheService) SetUsageRepo(repo domain.ImageCacheUsageRepository) { s.usageRepo = repo }
+
+// SetGCConfig wires the image_cache.gc.* configuration.
+func (s *ImageCacheService) SetGCConfig(cfg domain.ImageCacheGCConfig) { s.gcCfg = cfg }
+
+// SetMetrics wires the Prometheus collectors (nil disables GC metrics).
+func (s *ImageCacheService) SetMetrics(m *observ.Metrics) { s.metricsObs = m }
+
+// RunGC executes one GC sweep over the selected mirrors (mirrorID empty = all
+// mirrors). Activity signals — first sighting, digest change, or a manifest
+// created within max_age — reset a tag's idle clock; a tag whose
+// lastActivityAt is older than max_age becomes a prune candidate. Runs are
+// serialized: a concurrent call returns ErrImageCacheGCRunning. A disabled or
+// misconfigured GC answers with an explanatory message rather than an error so
+// a manual trigger still returns a 200 body.
+func (s *ImageCacheService) RunGC(ctx context.Context, mirrorID string, dryRunOverride *bool) (*domain.ImageCacheGCRunSummary, error) {
+	now := time.Now()
+	summary := &domain.ImageCacheGCRunSummary{StartedAt: rfc3339(now), FinishedAt: rfc3339(now)}
+
+	switch {
+	case !s.gcCfg.Enabled:
+		summary.Message = "image cache GC is disabled"
+		return summary, nil
+	case s.gcCfg.MaxAge <= 0:
+		summary.Message = "max_age must be positive; image cache GC is disabled"
+		return summary, nil
+	case s.usageRepo == nil:
+		return nil, errors.New("image cache GC usage repository not configured")
+	}
+
+	if !s.gcMu.TryLock() {
+		return nil, domain.ErrImageCacheGCRunning
+	}
+	defer s.gcMu.Unlock()
+
+	dryRun := s.gcCfg.DryRun
+	if dryRunOverride != nil {
+		dryRun = *dryRunOverride
+	}
+	summary.DryRun = dryRun
+
+	mirrors, err := s.selectMirrors(mirrorID)
+	if err != nil {
+		return nil, err
+	}
+
+	cancelled := false
+	for i := range mirrors {
+		if ctx.Err() != nil {
+			cancelled = true
+			break
+		}
+		res := s.gcMirror(ctx, &mirrors[i], dryRun)
+		summary.Mirrors = append(summary.Mirrors, res)
+		summary.Candidates += res.Candidates
+		summary.Pruned += res.Pruned
+		summary.Errors += res.Errors
+		summary.SkippedUnknown += res.SkippedUnknown
+		s.observeGCMetrics(&res)
+	}
+	summary.FinishedAt = rfc3339(time.Now())
+	switch {
+	case cancelled:
+		summary.Message = "cancelled"
+	case len(summary.Mirrors) == 0:
+		summary.Message = "no mirrors configured"
+	case summary.Candidates == 0 && summary.Errors == 0:
+		summary.Message = "no tags past max_age"
+	}
+	s.recordGC(summary)
+	return summary, nil
+}
+
+// gcMirror runs one mirror's GC walk: catalog → tags → per-tag usage
+// observation, then stale-record cleanup and candidate pruning.
+func (s *ImageCacheService) gcMirror(ctx context.Context, m *domain.ImageCacheMirror, dryRun bool) domain.ImageCacheGCMirrorResult {
+	out := domain.ImageCacheGCMirrorResult{MirrorID: m.ID}
+	c, opCtx, cancel, err := s.dialMirror(ctx, m, imageCacheGCTimeout)
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	defer cancel()
+
+	repos, err := c.Catalog(opCtx)
+	if err != nil {
+		out.Error = err.Error()
+		s.logger.WithError(err).WithField("mirror", m.ID).Warn("image cache gc catalog failed")
+		return out
+	}
+	truncated := false
+	complete := true
+	if len(repos) > imageCacheRepoCap {
+		repos = repos[:imageCacheRepoCap]
+		truncated = true
+		complete = false
+	}
+
+	// seen tracks the tags positively observed during this walk so stale
+	// usage records can be cleaned up afterwards — but only when the walk
+	// completed fully: a truncated or cancelled walk must never make
+	// unvisited tags look deleted.
+	seen := make(map[string]struct{})
+	var candidates []domain.ImageCachePruneRef
+
+	for _, repo := range repos {
+		if opCtx.Err() != nil {
+			complete = false
+			break
+		}
+		tags, err := c.Tags(opCtx, repo)
+		if err != nil {
+			out.Errors++
+			out.Failed = append(out.Failed, domain.ImageCachePruneAllItem{Repository: repo, Error: err.Error()})
+			complete = false
+			continue
+		}
+		out.Repositories++
+		if len(tags) > imageCacheTagCap {
+			tags = tags[:imageCacheTagCap]
+			truncated = true
+			complete = false
+		}
+		for _, tag := range tags {
+			if opCtx.Err() != nil {
+				complete = false
+				break
+			}
+			candidate, observed := s.gcScanTag(opCtx, c, m.ID, repo, tag, &out)
+			if observed {
+				seen[domain.ImageCacheUsageKey(m.ID, repo, tag)] = struct{}{}
+			}
+			if candidate {
+				candidates = append(candidates, domain.ImageCachePruneRef{Repository: repo, Tag: tag})
+			}
+		}
+	}
+
+	// Stale usage-record cleanup bounds FSM growth: records for tags that
+	// are no longer in the catalog are deleted. Skipped unless the walk
+	// completed, so a partial walk never deletes live records.
+	if complete {
+		s.gcCleanupStaleUsage(opCtx, m.ID, seen)
+	}
+
+	s.gcPruneCandidates(opCtx, c, m.ID, candidates, dryRun, &out)
+	out.Message = gcMirrorMessage(&out, truncated, dryRun)
+	return out
+}
+
+// gcCleanupStaleUsage deletes the usage records of tags that were not
+// observed during a complete mirror walk (they left the catalog), bounding
+// FSM growth. Failures are logged, never fatal to the run.
+func (s *ImageCacheService) gcCleanupStaleUsage(ctx context.Context, mirrorID string, seen map[string]struct{}) {
+	records, err := s.usageRepo.ListUsage(ctx, mirrorID)
+	if err != nil {
+		s.logger.WithError(err).WithField("mirror", mirrorID).Warn("image cache gc list usage failed")
+		return
+	}
+	for _, rec := range records {
+		if _, ok := seen[domain.ImageCacheUsageKey(rec.MirrorID, rec.Repository, rec.Tag)]; ok {
+			continue
+		}
+		if err := s.usageRepo.DeleteUsage(ctx, rec.MirrorID, rec.Repository, rec.Tag); err != nil {
+			s.logger.WithError(err).WithField("mirror", mirrorID).Warn("image cache gc stale usage cleanup failed")
+		}
+	}
+}
+
+// gcPruneCandidates prunes the candidate refs — skipped entirely in dry-run,
+// which only counts them — and deletes each pruned tag's usage record.
+func (s *ImageCacheService) gcPruneCandidates(ctx context.Context, c domain.DistributionClient, mirrorID string, candidates []domain.ImageCachePruneRef, dryRun bool, out *domain.ImageCacheGCMirrorResult) {
+	out.Candidates = len(candidates)
+	for _, ref := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		if dryRun {
+			continue
+		}
+		o := s.pruneRef(ctx, c, ref)
+		if o.item.Pruned {
+			out.Pruned++
+			if err := s.usageRepo.DeleteUsage(ctx, mirrorID, ref.Repository, ref.Tag); err != nil {
+				s.logger.WithError(err).WithField("mirror", mirrorID).Warn("image cache gc usage record delete failed")
+			}
+			continue
+		}
+		out.Errors++
+		out.Failed = append(out.Failed, domain.ImageCachePruneAllItem{
+			Repository: o.item.Repository,
+			Tag:        o.item.Tag,
+			Digest:     o.item.Digest,
+			Error:      o.item.Error,
+		})
+		if errors.Is(o.err, domain.ErrRegistryDeleteDisabled) {
+			out.Error = domain.ErrRegistryDeleteDisabled.Error()
+		}
+	}
+}
+
+// gcScanTag observes one repo:tag and updates its usage record. It returns
+// whether the tag is a prune candidate and whether the tag was positively
+// observed in the registry (its manifest fetch succeeded). Any evaluation
+// failure skips the tag conservatively — the GC never prunes what it could
+// not fully evaluate.
+func (s *ImageCacheService) gcScanTag(ctx context.Context, c domain.DistributionClient, mirrorID, repo, tag string, out *domain.ImageCacheGCMirrorResult) (candidate, observed bool) {
+	now := time.Now()
+
+	digest, _, _, err := c.ManifestSize(ctx, repo, tag)
+	if err != nil {
+		if errors.Is(err, domain.ErrManifestNotFound) {
+			// The tag vanished between tags/list and now: not observed, and
+			// its usage record (if any) is stale.
+			return false, false
+		}
+		// Any other failure is transient (the tag was listed by tags/list):
+		// still observed, so stale cleanup must not drop its usage record.
+		out.Errors++
+		out.Failed = append(out.Failed, domain.ImageCachePruneAllItem{Repository: repo, Tag: tag, Error: err.Error()})
+		return false, true
+	}
+	out.TagsScanned++
+
+	created, err := c.ManifestCreated(ctx, repo, tag)
+	if err != nil {
+		if errors.Is(err, domain.ErrManifestNotFound) {
+			return false, false
+		}
+		out.Errors++
+		out.Failed = append(out.Failed, domain.ImageCachePruneAllItem{
+			Repository: repo,
+			Tag:        tag,
+			Error:      fmt.Sprintf("manifest created: %v", err),
+		})
+		return false, true
+	}
+
+	entry, err := s.usageRepo.GetUsage(ctx, mirrorID, repo, tag)
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		entry = nil
+	case err != nil:
+		out.Errors++
+		out.Failed = append(out.Failed, domain.ImageCachePruneAllItem{
+			Repository: repo,
+			Tag:        tag,
+			Error:      fmt.Sprintf("usage record: %v", err),
+		})
+		return false, true
+	}
+
+	if entry == nil {
+		// First sighting starts the idle clock (the built-in grace period),
+		// so the tag can never be a candidate on this run. An unknown created
+		// timestamp is counted as unknown-age for this run only: the record is
+		// still created, so the tag ages like any other instead of being
+		// skipped forever.
+		if created.IsZero() {
+			out.SkippedUnknown++
+		}
+		entry = &domain.ImageCacheUsageEntry{
+			MirrorID:       mirrorID,
+			Repository:     repo,
+			Tag:            tag,
+			Digest:         digest,
+			FirstSeenAt:    now,
+			LastSeenAt:     now,
+			LastActivityAt: now,
+		}
+		if err := s.usageRepo.PutUsage(ctx, entry); err != nil {
+			out.Errors++
+			out.Failed = append(out.Failed, domain.ImageCachePruneAllItem{
+				Repository: repo,
+				Tag:        tag,
+				Error:      fmt.Sprintf("usage record put: %v", err),
+			})
+		}
+		return false, true
+	}
+
+	// Existing record: refresh lastSeen and detect activity signals — a
+	// digest change (re-push) or a manifest created within max_age (recent
+	// build) resets the idle clock.
+	entry.LastSeenAt = now
+	activity := false
+	if entry.Digest != digest {
+		entry.Digest = digest
+		activity = true
+	}
+	if !created.IsZero() && now.Sub(created) <= s.gcCfg.MaxAge {
+		activity = true
+	}
+	if activity {
+		entry.LastActivityAt = now
+	}
+	if err := s.usageRepo.PutUsage(ctx, entry); err != nil {
+		out.Errors++
+		out.Failed = append(out.Failed, domain.ImageCachePruneAllItem{
+			Repository: repo,
+			Tag:        tag,
+			Error:      fmt.Sprintf("usage record put: %v", err),
+		})
+		return false, true
+	}
+	return now.Sub(entry.LastActivityAt) > s.gcCfg.MaxAge, true
+}
+
+// gcMirrorMessage summarizes one mirror's GC outcome.
+func gcMirrorMessage(out *domain.ImageCacheGCMirrorResult, truncated, dryRun bool) string {
+	var notes []string
+	if truncated {
+		notes = append(notes, "repository/tag cap reached; enumeration truncated")
+	}
+	if dryRun && out.Candidates > 0 {
+		notes = append(notes, fmt.Sprintf("dry run: %d candidates reported without deleting", out.Candidates))
+	}
+	if out.Error == "" && out.Pruned > 0 {
+		notes = append(notes, "blob bytes are reclaimed automatically by Zot GC after gcDelay")
+	}
+	return strings.Join(notes, "; ")
+}
+
+// observeGCMetrics records one mirror's GC outcome on the Prometheus
+// collectors. A nil Metrics is a no-op.
+func (s *ImageCacheService) observeGCMetrics(res *domain.ImageCacheGCMirrorResult) {
+	if s.metricsObs == nil {
+		return
+	}
+	status := "success"
+	if res.Error != "" || res.Errors > 0 {
+		status = "error"
+	}
+	s.metricsObs.ImageCacheGCRunTotal.WithLabelValues(status, res.MirrorID).Inc()
+	s.metricsObs.ImageCacheGCCandidates.WithLabelValues(res.MirrorID).Set(float64(res.Candidates))
+	if res.Pruned > 0 {
+		s.metricsObs.ImageCacheGCPrunedTotal.WithLabelValues(res.MirrorID).Add(float64(res.Pruned))
+	}
+}
+
+// recordGC stores the last run summary and schedules the next estimated run.
+func (s *ImageCacheService) recordGC(summary *domain.ImageCacheGCRunSummary) {
+	s.gcStateMu.Lock()
+	defer s.gcStateMu.Unlock()
+	s.lastGC = summary
+	s.lastGCAt = time.Now()
+	s.nextGCAt = s.lastGCAt.Add(s.gcCfg.Schedule)
+}
+
+// GCRules implements domain.ImageCacheGC.
+func (s *ImageCacheService) GCRules() domain.ImageCacheGCRules {
+	rules := domain.ImageCacheGCRules{
+		Enabled:  s.gcCfg.Enabled,
+		MaxAge:   s.gcCfg.MaxAge.String(),
+		Schedule: s.gcCfg.Schedule.String(),
+		DryRun:   s.gcCfg.DryRun,
+	}
+
+	s.gcStateMu.Lock()
+	defer s.gcStateMu.Unlock()
+	if !s.lastGCAt.IsZero() {
+		rules.LastRunAt = rfc3339(s.lastGCAt)
+		rules.LastRunSummary = s.lastGC
+	}
+	if s.gcCfg.Enabled && !s.nextGCAt.IsZero() {
+		rules.NextRunAt = rfc3339(s.nextGCAt)
+	}
+	return rules
+}
+
+// GCStatus implements domain.ImageCacheGC: the GC rules plus the
+// usage-tracking summary.
+func (s *ImageCacheService) GCStatus(ctx context.Context) (*domain.ImageCacheGCStatus, error) {
+	status := &domain.ImageCacheGCStatus{
+		GC:          s.GCRules(),
+		CollectedAt: rfc3339(time.Now()),
+	}
+	if s.usageRepo == nil {
+		return status, nil
+	}
+	count, oldest, err := s.usageRepo.UsageStats(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("image cache usage stats: %w", err)
+	}
+	status.TrackedTags = count
+	if !oldest.IsZero() {
+		status.OldestActivity = rfc3339(oldest)
+	}
+	return status, nil
+}
+
+// StartGCSweeper implements domain.ImageCacheGC. The ticker runs only on the
+// Raft leader: the GC performs destructive deletes against external mirrors,
+// so every node must not attempt them (ADR-079). No-op when disabled.
+func (s *ImageCacheService) StartGCSweeper(ctx context.Context, isLeader func() bool) (stop func()) {
+	if !s.gcCfg.Enabled {
+		return func() {}
+	}
+	if s.gcCfg.Schedule <= 0 {
+		s.logger.Warn("image cache gc schedule is non-positive; sweeper disabled")
+		return func() {}
+	}
+	ticker := time.NewTicker(s.gcCfg.Schedule)
+	done := make(chan struct{})
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-ticker.C:
+				if isLeader != nil && !isLeader() {
+					continue
+				}
+				if _, err := s.RunGC(ctx, "", nil); err != nil {
+					s.logger.WithError(err).Error("image cache gc run failed")
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
 }

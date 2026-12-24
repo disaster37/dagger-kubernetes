@@ -55,12 +55,46 @@ func (s *stubImageCacheService) PruneAll(_ context.Context, mirrorID string) (*d
 
 var _ domain.ImageCacheService = (*stubImageCacheService)(nil)
 
+// stubImageCacheGC is a configurable domain.ImageCacheGC for handler tests.
+type stubImageCacheGC struct {
+	status    *domain.ImageCacheGCStatus
+	statusErr error
+	summary   *domain.ImageCacheGCRunSummary
+	runErr    error
+
+	lastMirror    string
+	lastDryRun    *bool
+	lastRunCalled bool
+}
+
+func (s *stubImageCacheGC) RunGC(_ context.Context, mirrorID string, dryRunOverride *bool) (*domain.ImageCacheGCRunSummary, error) {
+	s.lastRunCalled = true
+	s.lastMirror, s.lastDryRun = mirrorID, dryRunOverride
+	return s.summary, s.runErr
+}
+
+func (s *stubImageCacheGC) GCRules() domain.ImageCacheGCRules {
+	return domain.ImageCacheGCRules{Enabled: true, MaxAge: "168h", Schedule: "1h"}
+}
+
+func (s *stubImageCacheGC) GCStatus(_ context.Context) (*domain.ImageCacheGCStatus, error) {
+	return s.status, s.statusErr
+}
+
+func (s *stubImageCacheGC) StartGCSweeper(_ context.Context, _ func() bool) (stop func()) {
+	return func() {}
+}
+
+var _ domain.ImageCacheGC = (*stubImageCacheGC)(nil)
+
 func newImageCacheEngine(s *Server) *route.Engine {
 	e := route.NewEngine(config.NewOptions(nil))
 	e.GET("/api/v1/image-cache", s.adminOnly(s.handleImageCacheInfo))
 	e.GET("/api/v1/image-cache/mirrors/:mirrorID/repositories/*repo", s.adminOnly(s.handleImageCacheRepository))
 	e.POST("/api/v1/image-cache/prune", s.adminOnly(s.handleImageCachePrune))
 	e.POST("/api/v1/image-cache/prune-all", s.adminOnly(s.handleImageCachePruneAll))
+	e.GET("/api/v1/image-cache/gc", s.adminOnly(s.handleImageCacheGCStatus))
+	e.POST("/api/v1/image-cache/gc/run", s.adminOnly(s.handleImageCacheGCRun))
 	return e
 }
 
@@ -296,6 +330,140 @@ func TestHandleImageCacheAdminOnly(t *testing.T) {
 		{"GET", "/api/v1/image-cache"},
 		{"POST", "/api/v1/image-cache/prune"},
 		{"POST", "/api/v1/image-cache/prune-all"},
+	} {
+		resp := ut.PerformRequest(e, req.method, req.path, nil, ut.Header{Key: "Authorization", Value: userBearer})
+		if resp.Result().StatusCode() != http.StatusForbidden {
+			t.Fatalf("%s %s status = %d, want 403 for non-admin", req.method, req.path, resp.Result().StatusCode())
+		}
+	}
+}
+
+func TestHandleImageCacheGCStatus(t *testing.T) {
+	stub := &stubImageCacheGC{status: &domain.ImageCacheGCStatus{
+		GC:             domain.ImageCacheGCRules{Enabled: true, MaxAge: "168h", Schedule: "1h"},
+		TrackedTags:    3,
+		OldestActivity: "2026-01-02T03:04:05Z",
+		CollectedAt:    "2026-01-02T03:04:05Z",
+	}}
+	env := newTestEnv(t)
+	env.server.imageCacheGC = stub
+	s, bearer := env.server, env.loginAsAdmin(t)
+
+	resp := ut.PerformRequest(newImageCacheEngine(s), "GET", "/api/v1/image-cache/gc", nil,
+		ut.Header{Key: "Authorization", Value: bearer})
+	if resp.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", resp.Result().StatusCode(), resp.Result().Body())
+	}
+	var status domain.ImageCacheGCStatus
+	if err := json.Unmarshal(resp.Result().Body(), &status); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if status.TrackedTags != 3 || !status.GC.Enabled {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestHandleImageCacheGCStatusNilService(t *testing.T) {
+	s, bearer := newTestServerForImageCacheEnv(t, nil)
+	resp := ut.PerformRequest(newImageCacheEngine(s), "GET", "/api/v1/image-cache/gc", nil,
+		ut.Header{Key: "Authorization", Value: bearer})
+	if resp.Result().StatusCode() != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.Result().StatusCode())
+	}
+}
+
+func TestHandleImageCacheGCRun(t *testing.T) {
+	stub := &stubImageCacheGC{summary: &domain.ImageCacheGCRunSummary{
+		StartedAt:  "2026-01-02T03:04:05Z",
+		FinishedAt: "2026-01-02T03:04:06Z",
+		Candidates: 2,
+		Pruned:     2,
+	}}
+	env := newTestEnv(t)
+	env.server.imageCacheGC = stub
+	s, bearer := env.server, env.loginAsAdmin(t)
+	e := newImageCacheEngine(s)
+
+	// Explicit mirror + dry_run override.
+	body := `{"mirror_id":"docker-io","dry_run":true}`
+	resp := ut.PerformRequest(e, "POST", "/api/v1/image-cache/gc/run",
+		&ut.Body{Body: strings.NewReader(body), Len: len(body)},
+		ut.Header{Key: "Authorization", Value: bearer}, ut.Header{Key: "Content-Type", Value: "application/json"})
+	if resp.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", resp.Result().StatusCode(), resp.Result().Body())
+	}
+	if !stub.lastRunCalled || stub.lastMirror != "docker-io" || stub.lastDryRun == nil || !*stub.lastDryRun {
+		t.Fatalf("service saw called=%v mirror=%q dryRun=%v", stub.lastRunCalled, stub.lastMirror, stub.lastDryRun)
+	}
+	var summary domain.ImageCacheGCRunSummary
+	if err := json.Unmarshal(resp.Result().Body(), &summary); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if summary.Candidates != 2 || summary.Pruned != 2 {
+		t.Fatalf("summary = %+v", summary)
+	}
+
+	// Empty body: all mirrors, no override.
+	stub.lastRunCalled = false
+	stub.lastMirror = ""
+	stub.lastDryRun = nil
+	resp = ut.PerformRequest(e, "POST", "/api/v1/image-cache/gc/run", nil,
+		ut.Header{Key: "Authorization", Value: bearer})
+	if resp.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("empty-body status = %d, want 200", resp.Result().StatusCode())
+	}
+	if !stub.lastRunCalled || stub.lastMirror != "" || stub.lastDryRun != nil {
+		t.Fatalf("service saw called=%v mirror=%q dryRun=%v, want all mirrors without override",
+			stub.lastRunCalled, stub.lastMirror, stub.lastDryRun)
+	}
+}
+
+func TestHandleImageCacheGCRunErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"concurrent run", domain.ErrImageCacheGCRunning, http.StatusConflict},
+		{"unknown mirror", domain.ErrImageCacheMirrorNotFound, http.StatusNotFound},
+		{"internal", context.DeadlineExceeded, http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := &stubImageCacheGC{runErr: tt.err}
+			env := newTestEnv(t)
+			env.server.imageCacheGC = stub
+			s, bearer := env.server, env.loginAsAdmin(t)
+			resp := ut.PerformRequest(newImageCacheEngine(s), "POST", "/api/v1/image-cache/gc/run", nil,
+				ut.Header{Key: "Authorization", Value: bearer})
+			if resp.Result().StatusCode() != tt.want {
+				t.Fatalf("status = %d, want %d", resp.Result().StatusCode(), tt.want)
+			}
+		})
+	}
+}
+
+func TestHandleImageCacheGCRunNilService(t *testing.T) {
+	s, bearer := newTestServerForImageCacheEnv(t, nil)
+	resp := ut.PerformRequest(newImageCacheEngine(s), "POST", "/api/v1/image-cache/gc/run", nil,
+		ut.Header{Key: "Authorization", Value: bearer})
+	if resp.Result().StatusCode() != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.Result().StatusCode())
+	}
+}
+
+func TestHandleImageCacheGCAdminOnly(t *testing.T) {
+	env := newTestEnv(t)
+	env.server.imageCacheGC = &stubImageCacheGC{status: &domain.ImageCacheGCStatus{}}
+	e := newImageCacheEngine(env.server)
+	userBearer, _ := env.createUserAndToken(t)
+
+	for _, req := range []struct {
+		method string
+		path   string
+	}{
+		{"GET", "/api/v1/image-cache/gc"},
+		{"POST", "/api/v1/image-cache/gc/run"},
 	} {
 		resp := ut.PerformRequest(e, req.method, req.path, nil, ut.Header{Key: "Authorization", Value: userBearer})
 		if resp.Result().StatusCode() != http.StatusForbidden {

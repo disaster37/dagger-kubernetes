@@ -15,6 +15,9 @@ import type {
   HistoryPurgeRequest,
   HistoryPurgeResult,
   ImageCacheInfo,
+  ImageCacheGCStatus,
+  ImageCacheGCRunRequest,
+  ImageCacheGCRunSummary,
   ImageCachePruneAllResult,
   ImageCachePruneRef,
   ImageCachePruneResult,
@@ -353,6 +356,18 @@ export async function pruneAllImageCache(mirrorId?: string): Promise<ImageCacheP
   // abort the UI long before the server finishes.
   const { data } = await api.post('/api/v1/image-cache/prune-all', { mirror_id: mirrorId ?? '' }, { timeout: 660000 })
   return data as ImageCachePruneAllResult
+}
+export async function fetchImageCacheGCStatus(): Promise<ImageCacheGCStatus> {
+  // 404 (no mirrors configured) is distinguished by callers via
+  // err.response?.status, not by message text.
+  const { data } = await api.get('/api/v1/image-cache/gc', { timeout: 60000 })
+  return data as ImageCacheGCStatus
+}
+export async function runImageCacheGC(payload: ImageCacheGCRunRequest): Promise<ImageCacheGCRunSummary> {
+  // The server-side per-mirror GC budget is 10 minutes (imageCacheGCTimeout);
+  // the 30s default would abort the UI long before the server finishes.
+  const { data } = await api.post('/api/v1/image-cache/gc/run', payload, { timeout: 660000 })
+  return data as ImageCacheGCRunSummary
 }
 
 // --- Connect-env snapshot ---

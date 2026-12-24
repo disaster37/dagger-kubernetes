@@ -395,10 +395,11 @@ func (m *DaggerKubernetes) Test(ctx context.Context) (*dagger.File, error) {
 // Implemented locally because the upstream golang module has no UI support.
 // Mirrors the Dockerfile: npm ci, typecheck, build (nuxt generate). It also
 // runs the Node harnesses (tests/auth-regression.mjs, tests/span-tree.mjs,
-// tests/log-preferences.mjs) so the interceptor/navigation, span-tree, and
-// log-preference contracts are enforced in CI — the Go integration
-// wrapper skips those harnesses when Node or the UI deps are absent, which is
-// always the case inside the `test` container.
+// tests/log-preferences.mjs, tests/image-cache-gc.mjs) so the
+// interceptor/navigation, span-tree, log-preference, and image-cache GC
+// contracts are enforced in CI — the Go integration wrapper skips those
+// harnesses when Node or the UI deps are absent, which is always the case
+// inside the `test` container.
 func (m *DaggerKubernetes) Ui(ctx context.Context) (*dagger.Directory, error) {
 	ctr := dag.Container().
 		From(nodeImage).
@@ -408,6 +409,7 @@ func (m *DaggerKubernetes) Ui(ctx context.Context) (*dagger.Directory, error) {
 		WithExec([]string{"node", "--experimental-vm-modules", "tests/auth-regression.mjs"}).
 		WithExec([]string{"node", "--experimental-vm-modules", "tests/span-tree.mjs"}).
 		WithExec([]string{"node", "--experimental-vm-modules", "tests/log-preferences.mjs"}).
+		WithExec([]string{"node", "--experimental-vm-modules", "tests/image-cache-gc.mjs"}).
 		WithExec([]string{"npm", "run", "typecheck"}).
 		WithExec([]string{"npm", "run", "build"})
 

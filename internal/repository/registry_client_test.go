@@ -11,7 +11,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -787,4 +789,333 @@ func TestLoadCertPool(t *testing.T) {
 			t.Error("LoadCertPool(garbage) = nil error, want error")
 		}
 	})
+}
+
+// manifestCreatedHandler serves a manifest for repo:tag plus the config blob,
+// routing on the request path like the real registry would.
+func manifestCreatedHandler(t *testing.T, manifestBody string, manifestStatus int, blobBody string, blobStatus int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/manifests/v1"):
+			w.WriteHeader(manifestStatus)
+			if manifestStatus == http.StatusOK {
+				w.Header().Set("Docker-Content-Digest", digestRepeat("a"))
+				_, _ = w.Write([]byte(manifestBody))
+			}
+		case strings.Contains(r.URL.Path, "/blobs/"):
+			w.WriteHeader(blobStatus)
+			if blobStatus == http.StatusOK {
+				_, _ = w.Write([]byte(blobBody))
+			}
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+}
+
+func TestDistributionClientManifestCreated(t *testing.T) {
+	configDigest := digestRepeat("c")
+	manifestWithConfig := fmt.Sprintf(`{"config":{"digest":%q,"size":10},"layers":[{"digest":%q,"size":20}]}`, configDigest, digestRepeat("d"))
+	created := "2026-01-02T03:04:05Z"
+	wantTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	tests := []struct {
+		name           string
+		manifestBody   string
+		manifestStatus int
+		blobBody       string
+		blobStatus     int
+		want           time.Time
+		wantErr        error
+	}{
+		{
+			name:           "ok",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobBody:       fmt.Sprintf(`{"created":%q}`, created),
+			blobStatus:     http.StatusOK,
+			want:           wantTime,
+		},
+		{
+			name:           "no-created-field",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobBody:       `{"architecture":"amd64"}`,
+			blobStatus:     http.StatusOK,
+			want:           time.Time{},
+		},
+		{
+			name:           "unparseable-created",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobBody:       `{"created":"not-a-timestamp"}`,
+			blobStatus:     http.StatusOK,
+			want:           time.Time{},
+		},
+		{
+			name:           "invalid-config-json",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobBody:       `{not json`,
+			blobStatus:     http.StatusOK,
+			want:           time.Time{},
+		},
+		{
+			name:           "manifest-not-found",
+			manifestStatus: http.StatusNotFound,
+			wantErr:        ErrManifestNotFound,
+		},
+		{
+			name:           "blob-not-found",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobStatus:     http.StatusNotFound,
+			wantErr:        ErrManifestNotFound,
+		},
+		{
+			name:           "blob-server-error",
+			manifestBody:   manifestWithConfig,
+			manifestStatus: http.StatusOK,
+			blobStatus:     http.StatusInternalServerError,
+			wantErr:        ErrRegistryUnreachable,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(t, manifestCreatedHandler(t, tc.manifestBody, tc.manifestStatus, tc.blobBody, tc.blobStatus))
+			got, err := c.ManifestCreated(context.Background(), "dagger-cache", "v1")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			if !got.Equal(tc.want) {
+				t.Fatalf("created = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// registryRoute is one canned registry response, keyed in a routeHandler's map
+// by "manifests/<ref>" or "blobs/<digest>".
+type registryRoute struct {
+	status int
+	body   string
+}
+
+// routeHandler serves canned responses for the declared paths and fails the
+// test on any other path, so an unexpected extra registry call cannot pass
+// silently. calls reports the requested keys in order.
+func routeHandler(t *testing.T, routes map[string]registryRoute) (handler http.HandlerFunc, calls func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []string
+	handler = func(w http.ResponseWriter, r *http.Request) {
+		key := ""
+		if idx := strings.LastIndex(r.URL.Path, "/manifests/"); idx >= 0 {
+			key = "manifests/" + r.URL.Path[idx+len("/manifests/"):]
+		} else if idx := strings.LastIndex(r.URL.Path, "/blobs/"); idx >= 0 {
+			key = "blobs/" + r.URL.Path[idx+len("/blobs/"):]
+		}
+		mu.Lock()
+		seen = append(seen, key)
+		mu.Unlock()
+
+		route, ok := routes[key]
+		if !ok {
+			t.Errorf("unexpected registry request %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(route.status)
+		if route.status == http.StatusOK {
+			_, _ = w.Write([]byte(route.body))
+		}
+	}
+	return handler, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), seen...)
+	}
+}
+
+// TestDistributionClientManifestCreatedIndex covers the image-index /
+// manifest-list resolution order: the OCI created annotation first, then a
+// representative child manifest (linux/amd64 preferred, attestations and
+// "unknown" platforms skipped), then the child's config blob, bounded by
+// maxIndexDepth. Anything unresolvable reports unknown age without an error.
+func TestDistributionClientManifestCreatedIndex(t *testing.T) {
+	const created = "2026-01-02T03:04:05Z"
+	wantTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	const otherCreated = "2025-12-01T00:00:00Z"
+	otherTime := time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	amd64, arm64 := digestRepeat("a"), digestRepeat("b")
+	attest, nested, deep := digestRepeat("c"), digestRepeat("d"), digestRepeat("e")
+	leafConfig, arm64Config := digestRepeat("f"), digestRepeat("1")
+
+	childEntry := func(dg, os, arch string) string {
+		return fmt.Sprintf(`{"digest":%q,"size":10,"platform":{"os":%q,"architecture":%q}}`, dg, os, arch)
+	}
+	attestEntry := fmt.Sprintf(
+		`{"digest":%q,"size":10,"platform":{"os":"unknown","architecture":"unknown"},"annotations":{%q:%q}}`,
+		attest, annotationReferenceType, referenceTypeAttestation)
+	directManifest := func(cfg string) string {
+		return fmt.Sprintf(`{"config":{"digest":%q,"size":10},"layers":[{"digest":%q,"size":20}]}`, cfg, digestRepeat("9"))
+	}
+	// index renders an image index; an empty mediaType renders the structural
+	// fallback shape registries emit when they omit mediaType.
+	index := func(mediaType, annotation string, entries ...string) string {
+		mt, ann := "", ""
+		if mediaType != "" {
+			mt = fmt.Sprintf(`"mediaType":%q,`, mediaType)
+		}
+		if annotation != "" {
+			ann = fmt.Sprintf(`"annotations":{%q:%q},`, annotationOCICreated, annotation)
+		}
+		return fmt.Sprintf(`{%s%s"manifests":[%s]}`, mt, ann, strings.Join(entries, ","))
+	}
+	configBody := func(created string) string {
+		return fmt.Sprintf(`{"created":%q}`, created)
+	}
+	ok := func(body string) registryRoute { return registryRoute{status: http.StatusOK, body: body} }
+
+	tests := []struct {
+		name   string
+		routes map[string]registryRoute
+		want   time.Time
+		// wantCalls pins the registry calls made (nil = don't care), proving
+		// the annotation short-circuits the child walk.
+		wantCalls []string
+	}{
+		{
+			name: "annotation-wins-over-child",
+			routes: map[string]registryRoute{
+				"manifests/v1": ok(index(ociIndexMediaType, created, childEntry(amd64, "linux", "amd64"))),
+			},
+			want:      wantTime,
+			wantCalls: []string{"manifests/v1"},
+		},
+		{
+			name: "invalid-annotation-falls-back-to-child",
+			routes: map[string]registryRoute{
+				"manifests/v1":        ok(index(ociIndexMediaType, "not-a-timestamp", childEntry(amd64, "linux", "amd64"))),
+				"manifests/" + amd64:  ok(directManifest(leafConfig)),
+				"blobs/" + leafConfig: ok(configBody(created)),
+			},
+			want:      wantTime,
+			wantCalls: []string{"manifests/v1", "manifests/" + amd64, "blobs/" + leafConfig},
+		},
+		{
+			name: "child-config-created",
+			routes: map[string]registryRoute{
+				"manifests/v1":        ok(index(ociIndexMediaType, "", childEntry(amd64, "linux", "amd64"))),
+				"manifests/" + amd64:  ok(directManifest(leafConfig)),
+				"blobs/" + leafConfig: ok(configBody(created)),
+			},
+			want: wantTime,
+		},
+		{
+			name: "structural-index-without-media-type",
+			routes: map[string]registryRoute{
+				"manifests/v1":        ok(index("", "", childEntry(amd64, "linux", "amd64"))),
+				"manifests/" + amd64:  ok(directManifest(leafConfig)),
+				"blobs/" + leafConfig: ok(configBody(created)),
+			},
+			want: wantTime,
+		},
+		{
+			name: "prefers-linux-amd64-and-skips-attestation",
+			routes: map[string]registryRoute{
+				"manifests/v1": ok(index(ociIndexMediaType, "",
+					attestEntry, childEntry(arm64, "linux", "arm64"), childEntry(amd64, "linux", "amd64"))),
+				"manifests/" + amd64:  ok(directManifest(leafConfig)),
+				"blobs/" + leafConfig: ok(configBody(created)),
+			},
+			want:      wantTime,
+			wantCalls: []string{"manifests/v1", "manifests/" + amd64, "blobs/" + leafConfig},
+		},
+		{
+			name: "falls-back-to-first-usable-child",
+			routes: map[string]registryRoute{
+				"manifests/v1": ok(index(ociIndexMediaType, "",
+					attestEntry, childEntry(attest, "linux", "unknown"), childEntry(arm64, "linux", "arm64"))),
+				"manifests/" + arm64:   ok(directManifest(arm64Config)),
+				"blobs/" + arm64Config: ok(configBody(otherCreated)),
+			},
+			want: otherTime,
+		},
+		{
+			name: "child-not-found-is-unknown",
+			routes: map[string]registryRoute{
+				"manifests/v1":       ok(index(ociIndexMediaType, "", childEntry(amd64, "linux", "amd64"))),
+				"manifests/" + amd64: {status: http.StatusNotFound},
+			},
+			want: time.Time{},
+		},
+		{
+			name: "child-blob-not-found-is-unknown",
+			routes: map[string]registryRoute{
+				"manifests/v1":        ok(index(ociIndexMediaType, "", childEntry(amd64, "linux", "amd64"))),
+				"manifests/" + amd64:  ok(directManifest(leafConfig)),
+				"blobs/" + leafConfig: {status: http.StatusNotFound},
+			},
+			want: time.Time{},
+		},
+		{
+			name: "child-config-without-created-is-unknown",
+			routes: map[string]registryRoute{
+				"manifests/v1":        ok(index(ociIndexMediaType, "", childEntry(amd64, "linux", "amd64"))),
+				"manifests/" + amd64:  ok(directManifest(leafConfig)),
+				"blobs/" + leafConfig: ok(`{"architecture":"amd64"}`),
+			},
+			want: time.Time{},
+		},
+		{
+			name: "only-attestation-children-is-unknown",
+			routes: map[string]registryRoute{
+				"manifests/v1": ok(index(ociIndexMediaType, "", attestEntry)),
+			},
+			want: time.Time{},
+		},
+		{
+			name: "nested-index-resolves-child-config",
+			routes: map[string]registryRoute{
+				"manifests/v1":        ok(index(ociIndexMediaType, "", childEntry(nested, "linux", "arm64"))),
+				"manifests/" + nested: ok(index("", "", childEntry(amd64, "linux", "amd64"))),
+				"manifests/" + amd64:  ok(directManifest(leafConfig)),
+				"blobs/" + leafConfig: ok(configBody(created)),
+			},
+			want: wantTime,
+		},
+		{
+			name: "nested-depth-exceeded-is-unknown",
+			routes: map[string]registryRoute{
+				"manifests/v1":        ok(index(ociIndexMediaType, "", childEntry(nested, "linux", "arm64"))),
+				"manifests/" + nested: ok(index(ociIndexMediaType, "", childEntry(deep, "linux", "arm64"))),
+				"manifests/" + deep:   ok(index(ociIndexMediaType, "", childEntry(amd64, "linux", "amd64"))),
+			},
+			want: time.Time{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, calls := routeHandler(t, tc.routes)
+			c := testClient(t, handler)
+			got, err := c.ManifestCreated(context.Background(), "dagger-cache", "v1")
+			if err != nil {
+				t.Fatalf("ManifestCreated: %v", err)
+			}
+			if !got.Equal(tc.want) {
+				t.Fatalf("created = %v, want %v", got, tc.want)
+			}
+			if tc.wantCalls != nil {
+				if got := calls(); !slices.Equal(got, tc.wantCalls) {
+					t.Fatalf("registry calls = %v, want %v", got, tc.wantCalls)
+				}
+			}
+		})
+	}
 }

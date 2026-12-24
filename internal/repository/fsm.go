@@ -88,6 +88,9 @@ const (
 	// Conditional (TokenVersion CAS) token-rotation upserts.
 	kindUpsertGitHubConnectionIfVersion    // 55
 	kindUpsertGitHubAccountSourceIfVersion // 56
+	// Image-cache TTL GC usage tracking (issue #84, ADR-079).
+	kindPutImageCacheUsage    // 57
+	kindDeleteImageCacheUsage // 58
 )
 
 // command is a single Raft log payload: a kind plus a JSON payload decoded by
@@ -221,6 +224,20 @@ type (
 
 	cmdDeleteTrace struct {
 		TraceID string `json:"trace_id"`
+	}
+
+	// cmdPutImageCacheUsage writes one image-cache GC usage record (issue
+	// #84). The entry is stored verbatim under its ImageCacheUsageKey.
+	cmdPutImageCacheUsage struct {
+		Entry domain.ImageCacheUsageEntry `json:"entry"`
+	}
+
+	// cmdDeleteImageCacheUsage removes one image-cache GC usage record.
+	// Idempotent: deleting a missing key is a no-op.
+	cmdDeleteImageCacheUsage struct {
+		MirrorID   string `json:"mirror_id"`
+		Repository string `json:"repository"`
+		Tag        string `json:"tag"`
 	}
 
 	// cmdUpsertSession registers (or re-registers) a session lease. The lease
@@ -857,6 +874,10 @@ type fsmState struct {
 
 	traces map[string]*domain.TraceMeta
 
+	// imageCacheUsage holds the image-cache TTL GC usage records (issue #84,
+	// ADR-079), keyed by domain.ImageCacheUsageKey (mirrorID\x00repo\x00tag).
+	imageCacheUsage map[string]*domain.ImageCacheUsageEntry
+
 	meta map[string]string
 
 	// sessionSink receives replicated session-lease state (domain.SessionStateSink,
@@ -902,6 +923,7 @@ func newState() *fsmState {
 		workflowRuns:             make(map[string]*domain.WorkflowRun),
 		workflowCounters:         make(map[string]int64),
 		traces:                   make(map[string]*domain.TraceMeta),
+		imageCacheUsage:          make(map[string]*domain.ImageCacheUsageEntry),
 		meta:                     make(map[string]string),
 	}
 	return st
@@ -1031,6 +1053,9 @@ func (f *FSM) applyCommand(cmd *command) (interface{}, error) {
 	}
 	if result, err, handled := s.applyTraceCacheCommand(cmd); handled {
 		return result, err
+	}
+	if err, handled := s.applyImageCacheUsageCommand(cmd); handled {
+		return nil, err
 	}
 	if err, handled := s.applySessionCommand(cmd); handled {
 		return nil, err
@@ -1286,6 +1311,26 @@ func (s *fsmState) applyTraceCacheCommand(cmd *command) (interface{}, error, boo
 		}), true
 	default:
 		return nil, nil, false
+	}
+}
+
+// applyImageCacheUsageCommand handles the image-cache TTL GC usage-record
+// commands (issue #84, ADR-079). The caller holds the state write lock.
+func (s *fsmState) applyImageCacheUsageCommand(cmd *command) (error, bool) {
+	switch cmd.Kind {
+	case kindPutImageCacheUsage:
+		return applyPayload(cmd, "put image cache usage", func(p cmdPutImageCacheUsage) error {
+			cp := p.Entry
+			s.imageCacheUsage[domain.ImageCacheUsageKey(cp.MirrorID, cp.Repository, cp.Tag)] = &cp
+			return nil
+		}), true
+	case kindDeleteImageCacheUsage:
+		return applyPayload(cmd, "delete image cache usage", func(p cmdDeleteImageCacheUsage) error {
+			delete(s.imageCacheUsage, domain.ImageCacheUsageKey(p.MirrorID, p.Repository, p.Tag))
+			return nil
+		}), true
+	default:
+		return nil, false
 	}
 }
 
@@ -3522,6 +3567,55 @@ func (f *FSM) readTrace(traceID string) (*domain.TraceMeta, error) {
 	}
 	cp := *m
 	return &cp, nil
+}
+
+// readImageCacheUsage returns a deep copy of one usage record, or
+// domain.ErrNotFound when no record exists for the key.
+func (f *FSM) readImageCacheUsage(key string) (*domain.ImageCacheUsageEntry, error) {
+	f.state.mu.RLock()
+	defer f.state.mu.RUnlock()
+	e, ok := f.state.imageCacheUsage[key]
+	if !ok {
+		return nil, fmt.Errorf("image cache usage %q: %w", key, domain.ErrNotFound)
+	}
+	cp := *e
+	return &cp, nil
+}
+
+// listImageCacheUsage returns deep copies of every usage record, optionally
+// filtered by mirrorID (empty = all mirrors), sorted by key for deterministic
+// output.
+func (f *FSM) listImageCacheUsage(mirrorID string) []*domain.ImageCacheUsageEntry {
+	f.state.mu.RLock()
+	defer f.state.mu.RUnlock()
+	out := make([]*domain.ImageCacheUsageEntry, 0, len(f.state.imageCacheUsage))
+	for _, e := range f.state.imageCacheUsage {
+		if mirrorID != "" && e.MirrorID != mirrorID {
+			continue
+		}
+		cp := *e
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a := domain.ImageCacheUsageKey(out[i].MirrorID, out[i].Repository, out[i].Tag)
+		b := domain.ImageCacheUsageKey(out[j].MirrorID, out[j].Repository, out[j].Tag)
+		return a < b
+	})
+	return out
+}
+
+// imageCacheUsageStats returns the total record count and the least-recent
+// LastActivityAt across all records (zero time when there are no records).
+func (f *FSM) imageCacheUsageStats() (int, time.Time) {
+	f.state.mu.RLock()
+	defer f.state.mu.RUnlock()
+	var oldest time.Time
+	for _, e := range f.state.imageCacheUsage {
+		if oldest.IsZero() || e.LastActivityAt.Before(oldest) {
+			oldest = e.LastActivityAt
+		}
+	}
+	return len(f.state.imageCacheUsage), oldest
 }
 
 // listTracesBefore returns trace_meta rows older than cutoff (by

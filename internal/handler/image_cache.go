@@ -95,6 +95,43 @@ func (s *Server) handleImageCachePruneAll(ctx context.Context, c *app.RequestCon
 	writeJSON(c, result)
 }
 
+// handleImageCacheGCStatus returns the image-cache TTL GC rules, the last run
+// summary, and the usage-tracking stats (GET /api/v1/image-cache/gc,
+// admin-only).
+func (s *Server) handleImageCacheGCStatus(ctx context.Context, c *app.RequestContext) {
+	if s.imageCacheGC == nil {
+		writeError(c, consts.StatusNotFound, "image cache GC not configured")
+		return
+	}
+	status, err := s.imageCacheGC.GCStatus(ctx)
+	if err != nil {
+		s.writeImageCacheError(c, err)
+		return
+	}
+	writeJSON(c, status)
+}
+
+// handleImageCacheGCRun triggers one GC sweep manually
+// (POST /api/v1/image-cache/gc/run, admin-only). The body may select a mirror
+// and override dry_run for this run; an empty body runs all mirrors with the
+// configured dry_run.
+func (s *Server) handleImageCacheGCRun(ctx context.Context, c *app.RequestContext) {
+	if s.imageCacheGC == nil {
+		writeError(c, consts.StatusNotFound, "image cache GC not configured")
+		return
+	}
+	var req domain.ImageCacheGCRunRequest
+	if !decodeOptionalBody(c, &req) {
+		return
+	}
+	summary, err := s.imageCacheGC.RunGC(ctx, req.MirrorID, req.DryRun)
+	if err != nil {
+		s.writeImageCacheError(c, err)
+		return
+	}
+	writeJSON(c, summary)
+}
+
 // decodeOptionalBody behaves like decodeBody but treats an absent/empty body as
 // an empty request rather than a decode error, so prune-all works with no body.
 func decodeOptionalBody(c *app.RequestContext, v any) bool {
@@ -125,6 +162,8 @@ func (s *Server) writeImageCacheError(c *app.RequestContext, err error) {
 		writeError(c, consts.StatusConflict, "image cache catalog is disabled")
 	case errors.Is(err, domain.ErrImageCacheUnreachable):
 		writeError(c, consts.StatusBadGateway, "image cache mirror unreachable")
+	case errors.Is(err, domain.ErrImageCacheGCRunning):
+		writeError(c, consts.StatusConflict, "image cache GC already in progress")
 	default:
 		s.logger.WithError(err).Error("image cache request failed")
 		writeError(c, consts.StatusInternalServerError, "image cache request failed")

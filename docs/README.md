@@ -487,6 +487,10 @@ inline comments. The sections below summarise the most important ones.
 |                 | `s3.access_key` / `s3.secret_key`         | `""`                                                     | S3 credentials (env/Secret only; empty falls back to the AWS env chain).                                                                      |
 | `image_cache`   | `mirrors`                                 | `[]` (chart: generated mirrors)                          | Read-only mirror endpoints `{id, host, upstream, internal_addr, external_addr, backend, tls}` rendered from the deployed Zot mirrors. `external_addr` is the node-reachable mirror ingress host used for engine-image routing; `tls: true` marks an HTTPS mirror and is the legacy engine-image routing fallback (see "Local image cache"). |
 |                 | `tls_ca_path`                             | `""`                                                     | PEM CA bundle used to verify HTTPS mirrors (`tls: true`); empty = system trust pool. Chart: mounted from `imageCache.tls.caSecretName` at `/etc/dagger-kubernetes/image-cache-ca/<key>`; a load failure fails startup. |
+|                 | `gc.enabled`                              | `false`                                                  | Master switch for the image-cache TTL garbage collector (opt-in; see "Automatic TTL prune" below and [ADR-079](design/ADR-079-image-cache-ttl-gc.md)). Requires at least one mirror. |
+|                 | `gc.max_age`                              | `168h`                                                   | Prune cached tags with no activity for this long (7d; minimum 1h). |
+|                 | `gc.schedule`                             | `1h`                                                     | Image-cache GC sweeper ticker interval (runs only on the Raft leader). |
+|                 | `gc.dry_run`                              | `false`                                                  | Report prune candidates without deleting manifests. Enable first to validate candidates. |
 | `history`       | `gc.enabled`                              | `false`                                                  | Master switch for the history auto-purge sweeper.                                                                                             |
 |                 | `gc.max_age`                              | `720h`                                                   | Purge traces whose last update is older than this (30d).                                                                                      |
 |                 | `gc.schedule`                             | `1h`                                                     | History sweeper ticker interval.                                                                                                              |
@@ -919,8 +923,9 @@ generated mirror addresses are merged into the engine's `engine.json`
 [ADR-033](design/ADR-033-local-image-mirror.md).
 
 Zot's `extensions.sync` fetches an upstream image on the first request
-(`onDemand: true`) and serves it from cache afterwards; there is **no TTL**.
-Invalidate explicitly with the admin image-cache prune (below).
+(`onDemand: true`) and serves it from cache afterwards; by default there is
+**no TTL** — invalidate explicitly with the admin image-cache prune (below), or
+opt in to the automatic TTL garbage collector ("Automatic TTL prune" below).
 
 ### Streaming cold pulls (default)
 
@@ -1110,11 +1115,58 @@ config block (`{id, host, upstream, internal_addr, backend}`). See
 - `POST /api/v1/image-cache/prune-all` — body `{mirror_id}` (empty = all
   mirrors); enumerates the catalog and deletes every tag-reachable manifest,
   returning aggregate totals plus per-item failures.
+- `GET /api/v1/image-cache/gc` — TTL GC status: the `image_cache.gc.*` rules,
+  the last run summary, and usage-tracking stats (tracked tag count, oldest
+  activity).
+- `POST /api/v1/image-cache/gc/run` — manually trigger one GC sweep; body
+  `{mirror_id?, dry_run?}` (empty = all mirrors with the configured
+  `dry_run`). A concurrent run answers 409.
+
+The `/image-cache` UI page includes a **GC panel** (admin-only) above the
+mirror list: it tracks the rules, dry-run state, last/next run, tracked tags
+and the last run summary with a per-mirror breakdown, and offers a manual
+"Run GC now" trigger with a mirror selector and a tri-state dry-run override
+(config default / force dry-run / force real delete) behind a
+destructive-aware confirm dialog. GC configuration itself stays
+file/Helm-driven — the panel never edits `image_cache.gc.*`.
 
 Pruning calls **only the mirror's API** — no workload scaling, PVC deletion,
 storage wipe, or rollout restart — so it is safe to run on a live mirror.
 Deleted manifests are re-fetched from upstream on the next request; blob bytes
 are reclaimed by Zot GC after `gcDelay` as described above.
+
+### Automatic TTL prune (opt-in)
+
+`image_cache.gc.*` (Helm: `supervisor.config.imageCache.gc.*`) enables a
+**usage-tracked garbage collector** that automatically prunes cached tags which
+show no activity for `max_age` ([ADR-079](design/ADR-079-image-cache-ttl-gc.md)).
+The OCI Distribution API has no "last accessed" concept, so activity is
+approximated by three observable signals — any one resets the tag's idle clock:
+
+1. **First sighting** — the tag appears in the catalog for the first time (the
+   first run after enabling never prunes: a built-in grace period).
+2. **Digest change** — the tag's manifest digest changed (a re-push).
+3. **Recent build** — the resolved image `created` timestamp is within
+   `max_age` (freshly-built images are never pruned). Multi-arch tags are
+   dated through their OCI image index: the
+   `org.opencontainers.image.created` annotation when present, otherwise a
+   representative child manifest (linux/amd64 preferred, attestations
+   skipped), otherwise a child config `created`.
+
+Every observed tag gets a usage record, including tags whose age cannot be
+resolved at all — those are counted as `skipped_unknown` in the run summary
+(rendered as `N unknown-age` in the UI) and start their idle clock at first
+sighting like any other tag, so an unknown age can no longer make a tag
+immune to the GC. Usage records persist in the Raft FSM (surviving restarts and
+consistent across HA nodes); the sweeper runs **only on the Raft leader**
+because it performs destructive deletes against the mirrors. Records for tags
+that disappear from the catalog are cleaned up after each complete walk.
+
+**Known limitation:** without Zot metrics, pull-based activity is not
+observable — an old image pulled frequently but never re-pushed will eventually
+be pruned. Zot re-syncs it from upstream on the next pull (the pull-through
+cache self-heals). Roll out safely: start with `dry_run: true`, inspect the
+candidates via `POST /api/v1/image-cache/gc/run`, then flip `dry_run` off.
 
 ### `engine.json` registry wiring
 

@@ -929,6 +929,10 @@ subchart values.
 | `supervisor.config.history.gc.enabled` | bool | `false` | Master switch for the history auto-purge sweeper. |
 | `supervisor.config.history.gc.maxAge` | string | `"720h"` | Purge traces older than this (30d default). Duration strings accept Go units plus `d` (day) and `w` (week), e.g. `7d`, `1w`. |
 | `supervisor.config.history.gc.schedule` | string | `"1h"` | History sweeper ticker interval. |
+| `supervisor.config.imageCache.gc.enabled` | bool | `false` | Master switch for the image-cache TTL garbage collector (ADR-079). Rendered into `image_cache.gc` only when `imageCache.enabled`. Activity = first sighting, digest change (re-push), or a resolved `created` timestamp within `maxAge` (multi-arch tags resolve it through the index annotation or a representative child manifest); every observed tag is tracked, and tags with an unresolvable age are counted as `skipped_unknown` for that run instead of being skipped forever. Usage records persist in the Raft FSM and the sweeper runs only on the Raft leader. Without Zot metrics, pull-based activity is not observable — an old image pulled frequently but never re-pushed will eventually be pruned (Zot re-syncs it from upstream on the next pull). |
+| `supervisor.config.imageCache.gc.maxAge` | string | `"168h"` | Prune cached tags with no activity for this long (7d default; minimum 1h). Duration strings accept Go units plus `d` (day) and `w` (week). |
+| `supervisor.config.imageCache.gc.schedule` | string | `"1h"` | Image-cache GC sweeper ticker interval (leader-only). |
+| `supervisor.config.imageCache.gc.dryRun` | bool | `false` | Report prune candidates without deleting manifests. Enable first to validate candidates before allowing deletion. |
 | `supervisor.config.fleet.maxReplicasPerVersion` | int | `3` | Maximum engine replicas per Dagger version. |
 | `supervisor.config.fleet.maxSessionsPerReplica` | int | `8` | Maximum concurrent sessions per engine replica. |
 | `supervisor.config.fleet.replicaIdleTtl` | string | `"5m"` | Idle TTL before scaling down an engine replica. |

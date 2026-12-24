@@ -225,6 +225,7 @@ type Deps struct {
 	CIWrapperPath         string // path to pre-built dagger-kubernetes-ci binary
 	StartupProvider       domain.StartupProvider
 	ImageCache            domain.ImageCacheService
+	ImageCacheGC          domain.ImageCacheGC           // nil = image-cache TTL GC not configured
 	EngineMetrics         *service.EngineMetricsService // nil = trace metrics endpoint disabled
 	FleetMetrics          *service.FleetMetricsService  // nil = fleet metrics endpoint disabled
 	// LeaderInfo is the Raft store view used by the leader-forward middleware
@@ -390,6 +391,7 @@ type Server struct {
 	cli               *service.CLIService
 	ciWrapperPath     string // path to pre-built dagger-kubernetes-ci binary
 	imageCache        domain.ImageCacheService
+	imageCacheGC      domain.ImageCacheGC
 	engineMetrics     *service.EngineMetricsService
 	fleetMetrics      *service.FleetMetricsService
 }
@@ -464,6 +466,7 @@ func NewServer(cfg *ServerConfig, deps *Deps) *Server {
 		cli:               deps.CLI,
 		ciWrapperPath:     deps.CIWrapperPath,
 		imageCache:        deps.ImageCache,
+		imageCacheGC:      deps.ImageCacheGC,
 		engineMetrics:     deps.EngineMetrics,
 		fleetMetrics:      deps.FleetMetrics,
 	}
@@ -888,6 +891,8 @@ func (s *Server) registerRoutes(h *server.Hertz, internal bool) {
 	h.GET("/api/v1/image-cache/mirrors/:mirrorID/repositories/*repo", s.adminOnly(s.handleImageCacheRepository))
 	h.POST("/api/v1/image-cache/prune", s.adminOnly(s.handleImageCachePrune))
 	h.POST("/api/v1/image-cache/prune-all", s.adminOnly(s.handleImageCachePruneAll))
+	h.GET("/api/v1/image-cache/gc", s.adminOnly(s.handleImageCacheGCStatus))
+	h.POST("/api/v1/image-cache/gc/run", s.adminOnly(s.handleImageCacheGCRun))
 	h.GET("/api/v1/remote-cache", s.handleRemoteCacheStats)
 	h.POST("/api/v1/remote-cache/purge", s.adminOnly(s.handleRemoteCachePurge))
 	h.GET("/api/v1/connect/env", s.handleConnectEnv)
