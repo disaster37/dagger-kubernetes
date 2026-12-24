@@ -41,14 +41,43 @@ Activity signals (any fires → `lastActivityAt = now`):
    run after enabling never prunes).
 2. **Digest change**: current manifest digest ≠ recorded digest → re-push
    detected → `lastActivityAt = now`.
-3. **Recent build**: manifest OCI config `created` timestamp within `max_age` →
+3. **Recent build**: resolved image `created` timestamp within `max_age` →
    `lastActivityAt = now` (protective: never prune freshly-built images).
 
 A tag still present with the same digest and an old `created` only refreshes
-`lastSeenAt`; idle time accumulates. Tags whose age is unknown (no usage record
-and no parseable `created` timestamp) are **skipped, never pruned**
-(conservative). Usage records for tags that disappear from the catalog are
-deleted after each complete mirror walk, bounding FSM growth.
+`lastSeenAt`; idle time accumulates. **Every** observed tag gets a usage record,
+including tags whose age is unknown: an unknown `created` timestamp only means
+"no recent-build signal for this run" (`skipped_unknown` counts those tags), it
+no longer skips tracking, so such a tag starts its idle clock at first sighting
+and ages into an ordinary candidate after `max_age`. Usage records for tags
+that disappear from the catalog are deleted after each complete mirror walk,
+bounding FSM growth.
+
+#### D1a — Resolving `created` for image indexes / manifest lists
+
+An OCI image index / Docker manifest list (the norm for multi-arch tags such as
+`engine:v1.x` or `alpine:3.x`) has no single config blob, so a naive "read the
+config `created`" returns unknown for almost every real-world tag. The resolver
+therefore walks, per tag:
+
+1. the top-level manifest — a **direct** manifest reads its config blob;
+2. for an **index**: the OCI pre-defined annotation
+   `org.opencontainers.image.created` (one parse, no extra request);
+3. otherwise a **representative child** manifest (linux/amd64 preferred,
+   attestation/SBOM entries and `unknown` platforms skipped), then that child's
+   config blob — recursing through at most `maxIndexDepth = 2` nested indexes;
+4. otherwise **unknown age**.
+
+A child-resolution failure (child manifest or blob vanished mid-scan, invalid
+child digest, nesting past the cap) reports unknown age, **never** an error: a
+partially broken index must not fail the GC sweep or re-create the
+"skipped forever" behavior through the error path. Only the top-level manifest
+faults (404 → `ErrManifestNotFound`, transport/5xx → `ErrRegistryUnreachable`)
+are errors. Because `created` is only ever used as a protection signal, a wrong
+or hostile annotation can at most delay pruning — the safe direction. The cost
+per tag is bounded by `maxIndexDepth` manifest GETs plus one config blob GET,
+each behind the existing 10 s per-request timeout, 16 MiB body cap, digest
+validation, and no-redirect policy.
 
 This requires **zero Zot configuration changes** and reuses the existing
 `DistributionClient` (extended with `ManifestCreated`, which reads the OCI
@@ -104,12 +133,37 @@ concurrent run returns `ErrImageCacheGCRunning` (mapped to 409).
 - `dagger_kubernetes_image_cache_gc_candidates{mirror}` — candidate count from
   the last run.
 
+## Amendment (2026-12-23, issue #84 follow-up: multi-arch / unknown-age tags)
+
+The first live dry-run of the GC reported `skipped_unknown: 45` of 46 tags:
+those tags were multi-arch indexes (no single config `created`), and the
+first-seen branch returned before writing a usage record, so they were never
+tracked and could never become candidates — the GC was effectively inert for
+exactly the tags it needs to manage. Two changes fix that without touching the
+config shape, API payloads, or the Raft FSM schema:
+
+1. **D1a**: indexes are dated via the OCI `created` annotation, then a
+   representative child's config `created` (bounded nested depth), then unknown.
+2. **D2**: the first-seen branch always writes a usage record, so unknown-age
+   tags are tracked with the same first-seen grace as any other tag.
+
+`skipped_unknown` keeps its JSON field name (wire compatibility) but now means
+"age unknown this run, tracked with first-seen grace" instead of "not tracked,
+never prunable". The UI renders that count as `N unknown-age`. Nothing else
+changes: dry-run still never deletes, `max_age` still has its 1 h floor, digest
+changes and recent builds still reset the idle clock, stale-record cleanup
+still requires a complete walk, and pull activity remains unobservable
+(Known limitation).
+
 ## Known limitation
 
 An old image that is pulled frequently but never re-pushed (e.g.
 `alpine:3.18` pulled daily for months) will eventually be pruned because no
 activity signal fires — the OCI Distribution API cannot observe pulls without
-Zot metrics. Operators who need pull-accurate tracking must enable Zot
+Zot metrics. Tags whose build timestamp cannot be resolved at all (no index
+annotation, no usable child config `created`) are still tracked, but only their
+first-sighting time and digest changes move their idle clock, so they are pruned
+by pure age. Operators who need pull-accurate tracking must enable Zot
 `extensions.metrics` (future work). The blast radius is limited: the GC is
 opt-in, supports `dry_run`, enforces a `max_age >= 1h` floor, protects
 recently-built images via the `created` timestamp, resets activity on re-push,
@@ -139,5 +193,11 @@ cache self-heals).
   after each complete walk.
 - ADR-034's "no TTL" statement is superseded by this ADR: invalidation is now
   explicit (prune) **or** automatic (TTL GC), both admin-controlled.
-- UI support (GC status panel, "Run GC now" button) is a follow-up; the admin
-  API is fully functional without it.
+- UI support landed as the follow-up: the admin `/image-cache` page renders a
+  GC panel (`ui/app/components/ImageCacheGCPanel.vue`) on top of
+  `GET /api/v1/image-cache/gc` and `POST /api/v1/image-cache/gc/run` — status
+  tracking (rules, dry-run badge, last/next run, tracked tags, last-run
+  summary with per-mirror breakdown) plus a manual trigger with mirror
+  selector and tri-state dry-run override behind a destructive-aware confirm
+  dialog. GC configuration remains file/Helm-driven; the panel never edits
+  `image_cache.gc.*`.

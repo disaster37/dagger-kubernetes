@@ -9,6 +9,8 @@
       <code>gcInterval</code> cycle.
     </p>
 
+    <ImageCacheGCPanel :mirrors="info?.mirrors ?? []" />
+
     <div class="mb-4 max-w-[320px]">
       <UInput
         v-model="query"
@@ -197,6 +199,8 @@ import type {
   ImageCachePruneResult,
   ImageCacheRepositoryDetail,
 } from '~/api/types'
+
+definePageMeta({ admin: true })
 
 const info = ref<ImageCacheInfo | null>(null)
 const loading = ref(true)

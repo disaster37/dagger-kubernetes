@@ -59,11 +59,17 @@ type DistributionClient interface {
 	// preferred); -1 = unknown when no child resolves.
 	ManifestSize(ctx context.Context, repo, tag string) (digest string, size, layers int64, err error)
 	DeleteManifest(ctx context.Context, repo, digest string) error
-	// ManifestCreated returns the OCI config "created" timestamp for
-	// repo:tag. It returns (time.Time{}, nil) when the timestamp is unknown
-	// (index manifest, missing config, absent or unparseable created field) —
-	// unknown age is never an error so the GC can stay conservative. An error
-	// is returned only on transport/registry failures.
+	// ManifestCreated returns the OCI "created" timestamp for repo:tag. A
+	// direct manifest is dated from its config blob; an image index / manifest
+	// list is dated from the org.opencontainers.image.created annotation or,
+	// failing that, from a representative child manifest (linux/amd64
+	// preferred, attestations skipped). It returns (time.Time{}, nil) when the
+	// timestamp is unknown (no annotation, no usable child, missing config,
+	// absent or unparseable created field) — unknown age is never an error so
+	// the GC can stay conservative, and a child-resolution failure means
+	// unknown age too. An error is returned only on transport/registry
+	// failures of the top-level manifest (and, for a direct manifest, of
+	// its config blob).
 	ManifestCreated(ctx context.Context, repo, tag string) (time.Time, error)
 }
 
@@ -247,7 +253,7 @@ type ImageCacheGCRunSummary struct {
 	Candidates     int                        `json:"candidates"` // tags past max_age
 	Pruned         int                        `json:"pruned"`     // actually deleted (0 in dry-run)
 	Errors         int                        `json:"errors"`
-	SkippedUnknown int                        `json:"skipped_unknown"` // no usage record / unknown age
+	SkippedUnknown int                        `json:"skipped_unknown"` // tags whose age is unknown this run (no parseable created even after index resolution); they are tracked with first-seen grace, not permanently skipped
 	Message        string                     `json:"message,omitempty"`
 }
 
@@ -259,7 +265,7 @@ type ImageCacheGCMirrorResult struct {
 	Candidates     int                      `json:"candidates"` // tags past max_age on this mirror
 	Pruned         int                      `json:"pruned"`
 	Errors         int                      `json:"errors"`
-	SkippedUnknown int                      `json:"skipped_unknown"`  // no usage record / unknown age
+	SkippedUnknown int                      `json:"skipped_unknown"`  // age unknown this run (tracked with first-seen grace, not permanently skipped)
 	Failed         []ImageCachePruneAllItem `json:"failed,omitempty"` // per-item failures (reuses the prune-all item type)
 	Error          string                   `json:"error,omitempty"`  // whole-mirror failure (unreachable)
 	Message        string                   `json:"message,omitempty"`

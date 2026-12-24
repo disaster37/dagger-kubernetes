@@ -766,14 +766,15 @@ func TestImageCacheGCRecentBuildProtected(t *testing.T) {
 	}
 }
 
-func TestImageCacheGCUnknownTimestampSkipped(t *testing.T) {
+func TestImageCacheGCUnknownAgeTrackedWithGrace(t *testing.T) {
 	client := &fakeImageCacheClient{
 		catalog: []string{"library/alpine"},
 		tags:    map[string][]string{"library/alpine": {"3.20"}},
 		manifests: map[string]fakeImageCacheManifest{
 			"library/alpine@3.20": {digest: digest('a')},
 		},
-		// no created timestamp: unknown age
+		// no created timestamp: unknown age (e.g. a multi-arch index that even
+		// child resolution could not date)
 	}
 	repo := newFakeUsageRepo()
 	svc := newGCTestService(client, repo, enabledGCConfig())
@@ -782,11 +783,143 @@ func TestImageCacheGCUnknownTimestampSkipped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunGC: %v", err)
 	}
-	if summary.SkippedUnknown != 1 || summary.Candidates != 0 {
-		t.Fatalf("summary = %+v, want 1 skipped-unknown and no candidates", summary)
+	// Unknown age is counted for the run but no longer skips tracking: the
+	// record is created so the first-seen grace applies from now on.
+	if summary.SkippedUnknown != 1 || summary.Candidates != 0 || summary.Pruned != 0 {
+		t.Fatalf("summary = %+v, want 1 unknown-age tag and no candidates", summary)
 	}
-	if repo.count() != 0 {
-		t.Fatalf("usage records = %d, want 0 (unknown-age tags are not tracked)", repo.count())
+	if repo.count() != 1 {
+		t.Fatalf("usage records = %d, want 1 first-seen record", repo.count())
+	}
+	entry, err := repo.GetUsage(context.Background(), "docker-io", "library/alpine", "3.20")
+	if err != nil {
+		t.Fatalf("GetUsage: %v", err)
+	}
+	if entry.Digest != digest('a') {
+		t.Fatalf("digest = %q, want the observed digest", entry.Digest)
+	}
+	if time.Since(entry.LastActivityAt) > time.Minute {
+		t.Fatalf("last_activity_at = %v, want the first-seen grace to start now", entry.LastActivityAt)
+	}
+
+	// A second run inside the grace window keeps it a non-candidate.
+	summary, err = svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC (second run): %v", err)
+	}
+	if summary.Candidates != 0 || summary.SkippedUnknown != 0 {
+		t.Fatalf("summary = %+v, want the tracked unknown-age tag inside its grace window", summary)
+	}
+}
+
+func TestImageCacheGCUnknownAgeAgedRecordIsCandidate(t *testing.T) {
+	// An unknown-age tag with a record idle past max_age is a normal
+	// candidate: the grace only protects the first max_age of observation.
+	old := time.Now().Add(-2 * time.Hour)
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('a')},
+		},
+	}
+	repo := newFakeUsageRepo()
+	if err := repo.PutUsage(context.Background(), &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+		Digest: digest('a'), FirstSeenAt: old, LastSeenAt: old, LastActivityAt: old,
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	cfg := enabledGCConfig()
+	cfg.DryRun = true
+	svc := newGCTestService(client, repo, cfg)
+
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if summary.Candidates != 1 || summary.Pruned != 0 || summary.SkippedUnknown != 0 {
+		t.Fatalf("summary = %+v, want 1 dry-run candidate and 0 pruned", summary)
+	}
+	if repo.count() != 1 {
+		t.Fatalf("usage records = %d, want the record kept in dry-run", repo.count())
+	}
+}
+
+func TestImageCacheGCUnknownAgeDigestChangeResetsActivity(t *testing.T) {
+	// First sighting records an unknown-age tag; a later re-push of that tag
+	// fires the digest-change activity signal and resets the idle clock.
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('a')},
+		},
+	}
+	repo := newFakeUsageRepo()
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	if _, err := svc.RunGC(context.Background(), "", nil); err != nil {
+		t.Fatalf("RunGC (first run): %v", err)
+	}
+
+	client.manifests["library/alpine@3.20"] = fakeImageCacheManifest{digest: digest('b')}
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC (second run): %v", err)
+	}
+	if summary.Candidates != 0 || summary.SkippedUnknown != 0 {
+		t.Fatalf("summary = %+v, want the re-pushed tag protected", summary)
+	}
+	entry, err := repo.GetUsage(context.Background(), "docker-io", "library/alpine", "3.20")
+	if err != nil {
+		t.Fatalf("GetUsage: %v", err)
+	}
+	if entry.Digest != digest('b') {
+		t.Fatalf("digest = %q, want the new digest recorded", entry.Digest)
+	}
+	if time.Since(entry.LastActivityAt) > time.Minute {
+		t.Fatalf("last_activity_at = %v, want the digest change to reset it", entry.LastActivityAt)
+	}
+}
+
+func TestImageCacheGCCreatedErrorKeepsRecordAndSkipsCandidate(t *testing.T) {
+	// A ManifestCreated failure is a transient registry problem: it counts as
+	// an error, the record survives, and the tag is never a candidate.
+	old := time.Now().Add(-2 * time.Hour)
+	client := &fakeImageCacheClient{
+		catalog: []string{"library/alpine"},
+		tags:    map[string][]string{"library/alpine": {"3.20"}},
+		manifests: map[string]fakeImageCacheManifest{
+			"library/alpine@3.20": {digest: digest('a')},
+		},
+		createdErr: map[string]error{"library/alpine@3.20": domain.ErrImageCacheUnreachable},
+	}
+	repo := newFakeUsageRepo()
+	if err := repo.PutUsage(context.Background(), &domain.ImageCacheUsageEntry{
+		MirrorID: "docker-io", Repository: "library/alpine", Tag: "3.20",
+		Digest: digest('a'), FirstSeenAt: old, LastSeenAt: old, LastActivityAt: old,
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	svc := newGCTestService(client, repo, enabledGCConfig())
+
+	summary, err := svc.RunGC(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if summary.Errors != 1 || summary.Candidates != 0 || summary.SkippedUnknown != 0 {
+		t.Fatalf("summary = %+v, want 1 error and no candidates", summary)
+	}
+	if summary.Mirrors[0].TagsScanned != 1 {
+		t.Fatalf("tags_scanned = %d, want the tag counted as observed", summary.Mirrors[0].TagsScanned)
+	}
+	entry, err := repo.GetUsage(context.Background(), "docker-io", "library/alpine", "3.20")
+	if err != nil {
+		t.Fatalf("usage record must survive a created-timestamp error: %v", err)
+	}
+	if !entry.LastActivityAt.Equal(old) {
+		t.Fatalf("last_activity_at = %v, want it left untouched", entry.LastActivityAt)
 	}
 }
 

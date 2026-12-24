@@ -754,12 +754,13 @@ func (s *ImageCacheService) gcScanTag(ctx context.Context, c domain.Distribution
 	}
 
 	if entry == nil {
-		// First sighting starts the idle clock (the built-in grace period).
-		// Without a parseable created timestamp the tag's age is unknown:
-		// skip it conservatively instead of pruning it after max_age.
+		// First sighting starts the idle clock (the built-in grace period),
+		// so the tag can never be a candidate on this run. An unknown created
+		// timestamp is counted as unknown-age for this run only: the record is
+		// still created, so the tag ages like any other instead of being
+		// skipped forever.
 		if created.IsZero() {
 			out.SkippedUnknown++
-			return false, true
 		}
 		entry = &domain.ImageCacheUsageEntry{
 			MirrorID:       mirrorID,

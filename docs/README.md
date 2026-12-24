@@ -1122,6 +1122,14 @@ config block (`{id, host, upstream, internal_addr, backend}`). See
   `{mirror_id?, dry_run?}` (empty = all mirrors with the configured
   `dry_run`). A concurrent run answers 409.
 
+The `/image-cache` UI page includes a **GC panel** (admin-only) above the
+mirror list: it tracks the rules, dry-run state, last/next run, tracked tags
+and the last run summary with a per-mirror breakdown, and offers a manual
+"Run GC now" trigger with a mirror selector and a tri-state dry-run override
+(config default / force dry-run / force real delete) behind a
+destructive-aware confirm dialog. GC configuration itself stays
+file/Helm-driven — the panel never edits `image_cache.gc.*`.
+
 Pruning calls **only the mirror's API** — no workload scaling, PVC deletion,
 storage wipe, or rollout restart — so it is safe to run on a live mirror.
 Deleted manifests are re-fetched from upstream on the next request; blob bytes
@@ -1138,13 +1146,21 @@ approximated by three observable signals — any one resets the tag's idle clock
 1. **First sighting** — the tag appears in the catalog for the first time (the
    first run after enabling never prunes: a built-in grace period).
 2. **Digest change** — the tag's manifest digest changed (a re-push).
-3. **Recent build** — the OCI config `created` timestamp is within `max_age`
-   (freshly-built images are never pruned).
+3. **Recent build** — the resolved image `created` timestamp is within
+   `max_age` (freshly-built images are never pruned). Multi-arch tags are
+   dated through their OCI image index: the
+   `org.opencontainers.image.created` annotation when present, otherwise a
+   representative child manifest (linux/amd64 preferred, attestations
+   skipped), otherwise a child config `created`.
 
-Usage records persist in the Raft FSM (surviving restarts and consistent
-across HA nodes); the sweeper runs **only on the Raft leader** because it
-performs destructive deletes against the mirrors. Records for tags that
-disappear from the catalog are cleaned up after each complete walk.
+Every observed tag gets a usage record, including tags whose age cannot be
+resolved at all — those are counted as `skipped_unknown` in the run summary
+(rendered as `N unknown-age` in the UI) and start their idle clock at first
+sighting like any other tag, so an unknown age can no longer make a tag
+immune to the GC. Usage records persist in the Raft FSM (surviving restarts and
+consistent across HA nodes); the sweeper runs **only on the Raft leader**
+because it performs destructive deletes against the mirrors. Records for tags
+that disappear from the catalog are cleaned up after each complete walk.
 
 **Known limitation:** without Zot metrics, pull-based activity is not
 observable — an old image pulled frequently but never re-pushed will eventually

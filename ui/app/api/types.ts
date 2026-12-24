@@ -483,6 +483,55 @@ export interface ImageCachePruneAllResult {
   message?: string
 }
 
+// --- Image-cache TTL garbage collector (issue #84, ADR-079) ---
+
+export interface ImageCacheGCRules {
+  enabled: boolean
+  max_age: string
+  schedule: string
+  dry_run: boolean
+  last_run_at?: string
+  last_run_summary?: ImageCacheGCRunSummary
+  next_run_at?: string
+}
+
+export interface ImageCacheGCMirrorResult {
+  mirror_id: string
+  repositories: number
+  tags_scanned: number
+  candidates: number
+  pruned: number
+  errors: number
+  skipped_unknown: number
+  failed?: ImageCachePruneAllItem[]
+  error?: string
+  message?: string
+}
+
+export interface ImageCacheGCRunSummary {
+  started_at: string
+  finished_at: string
+  dry_run: boolean
+  mirrors: ImageCacheGCMirrorResult[]
+  candidates: number
+  pruned: number
+  errors: number
+  skipped_unknown: number
+  message?: string
+}
+
+export interface ImageCacheGCStatus {
+  gc: ImageCacheGCRules
+  tracked_tags: number
+  oldest_activity?: string
+  collected_at: string
+}
+
+export interface ImageCacheGCRunRequest {
+  mirror_id?: string
+  dry_run?: boolean
+}
+
 // --- Cloud parity (orgs, environments, checks, workflows, artifacts, cache) ---
 export interface Org {
   id: string
