@@ -26,9 +26,12 @@ export function gcRunRequest(mirrorID: string, override: GCDryRunOverride): Imag
 
 // gcSummaryHeadline renders the one-line overall result of a GC run, passing
 // through the backend message (e.g. "image cache GC is disabled") when present.
+// skipped_unknown counts tags whose age could not be resolved (no parseable
+// created even after multi-arch index resolution): they are tracked with
+// first-seen grace, not skipped permanently, so the label says "unknown-age".
 export function gcSummaryHeadline(s: ImageCacheGCRunSummary): string {
   const mode = s.dry_run ? 'Dry-run' : 'Run'
-  let headline = `${mode}: ${s.candidates} candidate(s), ${s.pruned} pruned, ${s.errors} error(s), ${s.skipped_unknown} skipped`
+  let headline = `${mode}: ${s.candidates} candidate(s), ${s.pruned} pruned, ${s.errors} error(s), ${s.skipped_unknown} unknown-age`
   if (s.message) headline += ` — ${s.message}`
   return headline
 }
@@ -36,7 +39,7 @@ export function gcSummaryHeadline(s: ImageCacheGCRunSummary): string {
 // gcMirrorHeadline renders the one-line per-mirror result of a GC run.
 export function gcMirrorHeadline(m: ImageCacheGCMirrorResult): string {
   if (m.error) return `${m.mirror_id}: error — ${m.error}`
-  let headline = `${m.mirror_id}: ${m.repositories} repo(s), ${m.tags_scanned} tag(s) scanned, ${m.candidates} candidate(s), ${m.pruned} pruned, ${m.errors} error(s), ${m.skipped_unknown} skipped`
+  let headline = `${m.mirror_id}: ${m.repositories} repo(s), ${m.tags_scanned} tag(s) scanned, ${m.candidates} candidate(s), ${m.pruned} pruned, ${m.errors} error(s), ${m.skipped_unknown} unknown-age`
   const failed = m.failed?.length ?? 0
   if (failed > 0) headline += `, ${failed} failed item(s)`
   if (m.message) headline += ` — ${m.message}`

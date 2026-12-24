@@ -353,9 +353,13 @@ image_cache:
   # --- Image cache TTL garbage collector (issue #84, ADR-079) ---------------
   # Automatically prunes repo:tag manifests from the Zot mirrors when they
   # show no activity for max_age. Activity = first time the tag is seen in
-  # the catalog, a digest change (re-push), or a recently-built image (OCI
-  # config created timestamp within max_age). Usage records are persisted in
-  # the Raft FSM; the sweeper runs only on the Raft leader.
+  # the catalog, a digest change (re-push), or a recently-built image (resolved
+  # created timestamp within max_age; for multi-arch tags resolved through the
+  # index annotation or a representative child manifest's config). Every
+  # observed tag is tracked, including tags whose age cannot be resolved
+  # (counted as skipped_unknown for that run), so they age into candidates
+  # instead of being skipped forever. Usage records are persisted in the Raft
+  # FSM; the sweeper runs only on the Raft leader.
   # Limitation: without Zot metrics, pull-based activity is not observable —
   # an old image pulled frequently but never re-pushed will eventually be
   # pruned (Zot re-syncs it from upstream on the next pull). Use

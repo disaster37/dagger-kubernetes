@@ -89,28 +89,28 @@ const gc = await import(pathToFileURL(join(harnessDir, 'imageCacheGC.mjs')).href
   }
   check(
     'gcSummaryHeadline(dry-run) says Dry-run with counts',
-    gc.gcSummaryHeadline(base) === 'Dry-run: 12 candidate(s), 0 pruned, 1 error(s), 3 skipped',
+    gc.gcSummaryHeadline(base) === 'Dry-run: 12 candidate(s), 0 pruned, 1 error(s), 3 unknown-age',
     gc.gcSummaryHeadline(base),
   )
   check(
     'gcSummaryHeadline(real run) says Run',
-    gc.gcSummaryHeadline({ ...base, dry_run: false, pruned: 12, errors: 0 }) === 'Run: 12 candidate(s), 12 pruned, 0 error(s), 3 skipped',
+    gc.gcSummaryHeadline({ ...base, dry_run: false, pruned: 12, errors: 0 }) === 'Run: 12 candidate(s), 12 pruned, 0 error(s), 3 unknown-age',
     gc.gcSummaryHeadline({ ...base, dry_run: false, pruned: 12, errors: 0 }),
   )
   check(
     'gcSummaryHeadline(zero candidates) renders zeros',
-    gc.gcSummaryHeadline({ ...base, candidates: 0, errors: 0, skipped_unknown: 0 }) === 'Dry-run: 0 candidate(s), 0 pruned, 0 error(s), 0 skipped',
+    gc.gcSummaryHeadline({ ...base, candidates: 0, errors: 0, skipped_unknown: 0 }) === 'Dry-run: 0 candidate(s), 0 pruned, 0 error(s), 0 unknown-age',
     gc.gcSummaryHeadline({ ...base, candidates: 0, errors: 0, skipped_unknown: 0 }),
   )
   check(
     'gcSummaryHeadline passes the backend message through',
     gc.gcSummaryHeadline({ ...base, message: 'image cache GC is disabled' }) ===
-      'Dry-run: 12 candidate(s), 0 pruned, 1 error(s), 3 skipped — image cache GC is disabled',
+      'Dry-run: 12 candidate(s), 0 pruned, 1 error(s), 3 unknown-age — image cache GC is disabled',
     gc.gcSummaryHeadline({ ...base, message: 'image cache GC is disabled' }),
   )
   check(
-    'gcSummaryHeadline surfaces skipped_unknown',
-    gc.gcSummaryHeadline({ ...base, skipped_unknown: 7 }).includes('7 skipped'),
+    'gcSummaryHeadline surfaces skipped_unknown as unknown-age',
+    gc.gcSummaryHeadline({ ...base, skipped_unknown: 7 }).includes('7 unknown-age'),
     gc.gcSummaryHeadline({ ...base, skipped_unknown: 7 }),
   )
 }
@@ -129,7 +129,7 @@ const gc = await import(pathToFileURL(join(harnessDir, 'imageCacheGC.mjs')).href
   }
   check(
     'gcMirrorHeadline renders the per-mirror counts',
-    gc.gcMirrorHeadline(mirror) === 'mirror-a: 4 repo(s), 40 tag(s) scanned, 5 candidate(s), 0 pruned, 1 error(s), 2 skipped',
+    gc.gcMirrorHeadline(mirror) === 'mirror-a: 4 repo(s), 40 tag(s) scanned, 5 candidate(s), 0 pruned, 1 error(s), 2 unknown-age',
     gc.gcMirrorHeadline(mirror),
   )
   check(

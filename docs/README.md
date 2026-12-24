@@ -1146,13 +1146,21 @@ approximated by three observable signals — any one resets the tag's idle clock
 1. **First sighting** — the tag appears in the catalog for the first time (the
    first run after enabling never prunes: a built-in grace period).
 2. **Digest change** — the tag's manifest digest changed (a re-push).
-3. **Recent build** — the OCI config `created` timestamp is within `max_age`
-   (freshly-built images are never pruned).
+3. **Recent build** — the resolved image `created` timestamp is within
+   `max_age` (freshly-built images are never pruned). Multi-arch tags are
+   dated through their OCI image index: the
+   `org.opencontainers.image.created` annotation when present, otherwise a
+   representative child manifest (linux/amd64 preferred, attestations
+   skipped), otherwise a child config `created`.
 
-Usage records persist in the Raft FSM (surviving restarts and consistent
-across HA nodes); the sweeper runs **only on the Raft leader** because it
-performs destructive deletes against the mirrors. Records for tags that
-disappear from the catalog are cleaned up after each complete walk.
+Every observed tag gets a usage record, including tags whose age cannot be
+resolved at all — those are counted as `skipped_unknown` in the run summary
+(rendered as `N unknown-age` in the UI) and start their idle clock at first
+sighting like any other tag, so an unknown age can no longer make a tag
+immune to the GC. Usage records persist in the Raft FSM (surviving restarts and
+consistent across HA nodes); the sweeper runs **only on the Raft leader**
+because it performs destructive deletes against the mirrors. Records for tags
+that disappear from the catalog are cleaned up after each complete walk.
 
 **Known limitation:** without Zot metrics, pull-based activity is not
 observable — an old image pulled frequently but never re-pushed will eventually
