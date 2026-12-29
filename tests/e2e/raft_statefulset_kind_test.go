@@ -27,6 +27,9 @@ const (
 	// bootstrapOrg is the slug of the bootstrap organization created by
 	// EnsureBootstrap (domain.DefaultOrgName).
 	bootstrapOrg = "default"
+	// authenticatedMetricsScrape reads the mounted token inside the pod so
+	// the credential does not appear in the kubectl command or CI logs.
+	authenticatedMetricsScrape = `token=$(cat /etc/dagger-kubernetes/metrics-token/token) && wget --no-check-certificate -qO- --header="Authorization: Bearer ${token}" https://127.0.0.1:8080/metrics`
 	// writeInterval is the cadence of one group create+delete pair in the
 	// E2E-10/E2E-11 write loops, matching the 250ms live rollout write loop
 	// (plan §6).
@@ -258,10 +261,9 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 			sawCommitted := false
 			for _, pod := range pods {
 				metrics, err := c.Run(ctx, "kubectl", "exec", "-n", c.Namespace, pod, "--",
-					"wget", "--no-check-certificate", "-qO-", "https://127.0.0.1:8080/metrics")
+					"sh", "-c", authenticatedMetricsScrape)
 				if err != nil {
-					t.Logf("scrape %s skipped: %v", pod, err)
-					continue
+					t.Fatalf("authenticated scrape %s: %v", pod, err)
 				}
 				if strings.Contains(metrics, "dagger_kubernetes_raft_committed_configuration_available 1") {
 					sawCommitted = true
