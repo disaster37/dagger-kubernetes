@@ -7,6 +7,7 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
+	"github.com/sirupsen/logrus"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
@@ -35,6 +36,18 @@ func (s *Server) resolveIdentity(ctx context.Context, c *app.RequestContext) (*d
 			return nil, false
 		}
 		s.writeServiceError(c, err)
+		return nil, false
+	}
+	if machineRouteDenied(id, string(c.Method()), c.FullPath(), c) {
+		s.logger.WithFields(logrus.Fields{
+			"method":      string(c.Method()),
+			"path":        c.FullPath(),
+			"method_kind": string(id.Method),
+			"account":     id.AccountType,
+			"scope":       id.ServiceScope,
+			"run_id":      id.RunID,
+		}).Warn("machine credential denied by route allowlist")
+		writeError(c, consts.StatusForbidden, "credential not permitted on this route")
 		return nil, false
 	}
 	c.Set(identityKey, id)
@@ -76,6 +89,10 @@ func (s *Server) requireAuthWithQueryFallback(ctx context.Context, c *app.Reques
 			return false
 		}
 		s.writeServiceError(c, err)
+		return false
+	}
+	if machineRouteDenied(id, string(c.Method()), c.FullPath(), c) {
+		writeError(c, consts.StatusForbidden, "credential not permitted on this route")
 		return false
 	}
 	c.Set(identityKey, id)

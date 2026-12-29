@@ -177,7 +177,7 @@ func TestDeviceAuthServiceExchangeDeviceCode(t *testing.T) {
 		{
 			name: "expired_approved_unconsumed",
 			setup: func(f *deviceAuthFixture) (string, error) {
-				u, err := f.users.Create(ctx, "u-exp", "password123", domain.RoleUser)
+				u, err := f.users.Create(ctx, CreateUserParams{Username: "u-exp", Password: "password123", Role: domain.RoleUser})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -188,7 +188,7 @@ func TestDeviceAuthServiceExchangeDeviceCode(t *testing.T) {
 		{
 			name: "approved_valid",
 			setup: func(f *deviceAuthFixture) (string, error) {
-				u, err := f.users.Create(ctx, "u-ok", "password123", domain.RoleUser)
+				u, err := f.users.Create(ctx, CreateUserParams{Username: "u-ok", Password: "password123", Role: domain.RoleUser})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -210,7 +210,7 @@ func TestDeviceAuthServiceExchangeDeviceCode(t *testing.T) {
 		{
 			name: "replay_already_consumed",
 			setup: func(f *deviceAuthFixture) (string, error) {
-				u, err := f.users.Create(ctx, "u-rep", "password123", domain.RoleUser)
+				u, err := f.users.Create(ctx, CreateUserParams{Username: "u-rep", Password: "password123", Role: domain.RoleUser})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -235,7 +235,7 @@ func TestDeviceAuthServiceExchangeDeviceCode(t *testing.T) {
 		{
 			name: "approved_user_disabled",
 			setup: func(f *deviceAuthFixture) (string, error) {
-				u, err := f.users.Create(ctx, "u-dis", "password123", domain.RoleUser)
+				u, err := f.users.Create(ctx, CreateUserParams{Username: "u-dis", Password: "password123", Role: domain.RoleUser})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -275,7 +275,7 @@ func TestDeviceAuthServiceExchangeDeviceCode(t *testing.T) {
 func TestDeviceAuthServiceConcurrentExchange(t *testing.T) {
 	ctx := context.Background()
 	f := newDeviceAuthFixture(t)
-	u, err := f.users.Create(ctx, "u-race", "password123", domain.RoleUser)
+	u, err := f.users.Create(ctx, CreateUserParams{Username: "u-race", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatal(err)
 	}

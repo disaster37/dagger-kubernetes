@@ -21,15 +21,12 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
-	"github.com/cloudwego/hertz/pkg/common/adaptor"
-	"github.com/cloudwego/hertz/pkg/common/config"
 	"github.com/cloudwego/hertz/pkg/protocol"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/disaster37/go-raft/httpext"
 	rafttransport "github.com/disaster37/go-raft/transport"
 	"github.com/disaster37/go-secguard"
 	"github.com/hertz-contrib/reverseproxy"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sync/semaphore"
 
@@ -192,7 +189,6 @@ type Deps struct {
 	Projects              *service.ProjectService
 	Orgs                  *service.OrgService
 	DeviceAuth            *service.DeviceAuthService
-	CIOIDC                *service.CIOIDCService
 	CloudGraphQL          *repository.CloudGraphQL
 	OTLPStream            *service.OTLPStreamService
 	RemoteCache           *service.RemoteCacheService
@@ -255,7 +251,6 @@ type ServerConfig struct {
 	DataListener    net.Listener
 	DataHost        string
 	CollectorURL    string
-	VictoriaURL     string
 	CertPath        string
 	KeyPath         string
 	PipelineURL     string // base for pipeline-view links (= server.public_url, absolute http(s))
@@ -274,6 +269,22 @@ type ServerConfig struct {
 	OTelMaxInflightBytes int64
 	// MaxDataConns bounds concurrent data-plane tunnels. 0 = default (2048).
 	MaxDataConns int
+	// ControlReadTimeout / ControlWriteTimeout / ControlIdleTimeout /
+	// ControlKeepAliveTimeout bound control-plane connections (SEC-004). A
+	// non-positive value leaves Hertz's default in place.
+	ControlReadTimeout      time.Duration
+	ControlWriteTimeout     time.Duration
+	ControlIdleTimeout      time.Duration
+	ControlKeepAliveTimeout time.Duration
+	// MaxControlConns caps concurrent control-plane connections. 0 = no cap.
+	MaxControlConns int
+	// MetricsRequireAuth requires a bearer token on the public /metrics
+	// endpoint; MetricsAuthTokenFile is the file holding it (SEC-005).
+	MetricsRequireAuth   bool
+	MetricsAuthTokenFile string
+	// OTelIngestPerAccountRPM bounds OTLP ingest per account and repository.
+	// 0 disables the limit.
+	OTelIngestPerAccountRPM int
 	// CLIIncludePrereleases includes vX.Y.Z-beta.* in "latest" resolution.
 	CLIIncludePrereleases bool
 	// InternalControlURL / InternalDataHost are the in-cluster endpoints
@@ -336,13 +347,19 @@ type Server struct {
 	relayListener       net.Listener
 	relayInPort         int
 	dataConnSem         chan struct{}
-	traceViewSem        chan struct{}
-	otelSem             *semaphore.Weighted
-	leaderInfo          leaderInfo
-	forwardTLSProvider  *rafttransport.DynamicTLSProvider
-	forwarder           *httpext.Forwarder
-	forwarderPort       int
-	forwarderMu         sync.Mutex
+	// guardMu guards the lazily created control-plane connection guards. The
+	// guards are created by guardFor on the listener path (not only in
+	// NewServer) so no construction path can silently disable the SEC-004 cap.
+	guardMu            sync.Mutex
+	publicConnGuard    *connGuard
+	internalConnGuard  *connGuard
+	traceViewSem       chan struct{}
+	otelSem            *semaphore.Weighted
+	leaderInfo         leaderInfo
+	forwardTLSProvider *rafttransport.DynamicTLSProvider
+	forwarder          *httpext.Forwarder
+	forwarderPort      int
+	forwarderMu        sync.Mutex
 	// forwardFn overrides the forward primitive in tests. nil uses forwarder.
 	forwardFn forwardFunc
 
@@ -357,7 +374,6 @@ type Server struct {
 	projects              *service.ProjectService
 	orgs                  *service.OrgService
 	deviceAuth            *service.DeviceAuthService
-	ciOIDC                *service.CIOIDCService
 	cloudGraphQL          *repository.CloudGraphQL
 	otlpStream            *service.OTLPStreamService
 	remoteCache           *service.RemoteCacheService
@@ -379,8 +395,9 @@ type Server struct {
 	oauthProvider         string
 	guard                 *secguard.Guard
 
-	otelProxy     *reverseproxy.ReverseProxy
-	victoriaProxy *reverseproxy.ReverseProxy
+	otelProxy *reverseproxy.ReverseProxy
+	// otelLimiter bounds OTLP ingest per account and repository (SEC-001).
+	otelLimiter *service.IngestRateLimiter
 
 	engineCachePurger domain.EngineCachePurger
 	historyStats      domain.HistoryStatsProvider
@@ -422,6 +439,7 @@ func NewServer(cfg *ServerConfig, deps *Deps) *Server {
 		dataConnSem:        make(chan struct{}, maxConns),
 		traceViewSem:       make(chan struct{}, defaultMaxTraceViews),
 		otelSem:            semaphore.NewWeighted(inflight),
+		otelLimiter:        service.NewIngestRateLimiter(cfg.OTelIngestPerAccountRPM),
 		leaderInfo:         deps.LeaderInfo,
 		forwardTLSProvider: deps.ForwardTLSProvider,
 
@@ -435,7 +453,6 @@ func NewServer(cfg *ServerConfig, deps *Deps) *Server {
 		projects:              deps.Projects,
 		orgs:                  deps.Orgs,
 		deviceAuth:            deps.DeviceAuth,
-		ciOIDC:                deps.CIOIDC,
 		cloudGraphQL:          deps.CloudGraphQL,
 		otlpStream:            deps.OTLPStream,
 		remoteCache:           deps.RemoteCache,
@@ -742,23 +759,25 @@ func tlsVersionName(v uint16) string {
 func (s *Server) configure() (*server.Hertz, error) {
 	s.buildProxies()
 
-	var opts []config.Option
-	if s.cfg.ControlListener != nil {
-		opts = append(opts, server.WithListener(s.cfg.ControlListener))
-	} else {
-		opts = append(opts, server.WithHostPorts(s.cfg.ControlAddr))
+	// Bind the control listener here (or take the pre-bound one) and wrap it
+	// with the SEC-004 connection guard before Hertz sees it: the wrapper must
+	// sit below tls.Server, which the standard transporter applies per
+	// connection above the listener.
+	ln := s.cfg.ControlListener
+	if ln == nil {
+		if s.cfg.ControlAddr == "" {
+			return nil, fmt.Errorf("control listen: no control address configured")
+		}
+		var err error
+		ln, err = net.Listen("tcp", s.cfg.ControlAddr)
+		if err != nil {
+			return nil, fmt.Errorf("control listen: %w", err)
+		}
 	}
-	opts = append(opts,
-		// Read timeout disabled: long-lived OTLP/telemetry streams can be slow
-		// to produce a complete body. Control-API request bodies are still
-		// capped per-handler via readBoundedBody/maxControlBody.
-		server.WithReadTimeout(0),
-		// Stream request bodies so large OTLP payloads are not buffered (or
-		// rejected by the 4 MiB MaxRequestBodySize default) before the handler
-		// reads them. Small control-API bodies are still read eagerly and
-		// capped per-handler.
-		server.WithStreamBody(true),
-	)
+	opts, err := s.controlServerOptions(s.guardFor(false).wrapListener(ln))
+	if err != nil {
+		return nil, err
+	}
 	if cfg, err := s.controlTLSConfig(); err != nil {
 		return nil, err
 	} else if cfg != nil {
@@ -876,7 +895,6 @@ func (s *Server) registerRoutes(h *server.Hertz, internal bool) {
 	h.GET("/v1/logs/:traceID", s.handleOTLPStream("logs"))
 	h.GET("/v1/metrics/:traceID", s.handleOTLPStream("metrics"))
 	h.GET("/v1/engine", s.handleRemoteCacheWS)
-	h.POST("/v1/oidc", s.handleCIOIDC)
 	h.POST("/query", s.handleCloudGraphQL)
 
 	h.GET("/api/v1/fleet", s.handleFleetInfo)
@@ -965,9 +983,6 @@ func (s *Server) registerRoutes(h *server.Hertz, internal bool) {
 	h.GET("/api/v1/orgs/:org/fleet/:version/purge-cache", s.handleFleetPurgeStatus)
 	h.GET("/api/v1/orgs/:org/remote-cache", s.handleRemoteCacheStats)
 	h.POST("/api/v1/orgs/:org/remote-cache/purge", s.handleRemoteCachePurge)
-	h.GET("/api/v1/orgs/:org/token", s.handleOrgTokenMeta)
-	h.POST("/api/v1/orgs/:org/token", s.handleOrgTokenGenerate)
-	h.DELETE("/api/v1/orgs/:org/token", s.handleOrgTokenRevoke)
 	h.GET("/api/v1/orgs/:org/integrations", s.handleForgeSourcesList)
 	h.POST("/api/v1/orgs/:org/integrations", s.handleForgeSourceCreate)
 	h.DELETE("/api/v1/orgs/:org/integrations/:sourceID", s.handleForgeSourceDelete)
@@ -1038,14 +1053,11 @@ func (s *Server) registerRoutes(h *server.Hertz, internal bool) {
 	h.GET("/api/v1/traces/:traceID/live", s.handleTracesLive)
 	h.GET("/api/v1/traces/:traceID/metrics", s.handleTraceMetrics)
 
-	h.GET("/api/v1/metrics", s.handleMetricsProxy)
-	h.Any("/api/v1/metrics/*s", s.handleMetricsProxy)
-
 	h.GET("/livez", s.handleLivez)
 	h.GET("/healthz", s.handleHealthz)
 	h.GET("/readyz", s.handleReadyz)
 	h.GET("/startup", s.handleStartup)
-	h.GET("/metrics", adaptor.HertzHandler(promhttp.Handler()))
+	h.GET("/metrics", s.handleMetrics)
 
 	h.NoRoute(s.handleNoRoute)
 }
@@ -1063,7 +1075,7 @@ func (s *Server) buildProxies() {
 				req.URI().SetScheme(target.Scheme)
 				req.URI().SetHost(target.Host)
 				req.Header.SetHostBytes([]byte(target.Host))
-			}, "collector")
+			})
 			if p != nil {
 				p.SetErrorHandler(func(c *app.RequestContext, err error) {
 					sig, _ := c.Get(otelSignalKey)
@@ -1077,40 +1089,15 @@ func (s *Server) buildProxies() {
 			}
 		}
 	}
-
-	if s.cfg.VictoriaURL != "" {
-		target, err := url.Parse(s.cfg.VictoriaURL)
-		if err != nil {
-			s.logger.WithError(err).Error("invalid victoria url")
-		} else {
-			p := s.newHertzProxy(s.cfg.VictoriaURL, func(req *protocol.Request) {
-				req.Header.Del("Authorization")
-				path := strings.TrimPrefix(string(req.URI().Path()), "/api/v1/metrics")
-				if path == "" || path == "/" {
-					path = "/api/v1/query"
-				}
-				req.URI().SetScheme(target.Scheme)
-				req.URI().SetHost(target.Host)
-				req.URI().SetPath(path)
-				req.Header.SetHostBytes([]byte(target.Host))
-			}, "victoria")
-			if p != nil {
-				p.SetErrorHandler(func(c *app.RequestContext, err error) {
-					s.logger.WithError(err).Error("victoria proxy error")
-					writeError(c, consts.StatusBadGateway, "metrics query failed")
-				})
-				s.victoriaProxy = p
-			}
-		}
-	}
 }
 
-// newHertzProxy constructs a reverse proxy for the given target URL. The
-// optional director customises request rewriting; pass nil for pass-through.
-func (s *Server) newHertzProxy(targetURL string, director func(*protocol.Request), name string) *reverseproxy.ReverseProxy {
+// newHertzProxy constructs the collector reverse proxy for the given target URL.
+// The optional director customises request rewriting; pass nil for
+// pass-through.
+func (s *Server) newHertzProxy(targetURL string, director func(*protocol.Request)) *reverseproxy.ReverseProxy {
 	p, err := reverseproxy.NewSingleHostReverseProxy(targetURL)
 	if err != nil {
-		s.logger.WithError(err).WithField("url", targetURL).Error(fmt.Sprintf("invalid %s proxy URL", name))
+		s.logger.WithError(err).WithField("url", targetURL).Error("invalid collector proxy URL")
 		return nil
 	}
 	if director != nil {
@@ -1214,7 +1201,10 @@ func (s *Server) handleEngines(ctx context.Context, c *app.RequestContext) {
 		setQuotaWarning(c, warning)
 	}
 	start := time.Now()
-	result, err := s.fleetManager.AcquireForOrg(provisionCtx, org.ID, verStr)
+	// SEC-003: a fork run credential provisions the dedicated credential-free
+	// fork fleet; no other credential type can select it. The quota is still
+	// charged to the real organization.
+	result, err := s.fleetManager.AcquireForScope(provisionCtx, org.ID, verStr, credForkScope(c))
 	if err != nil {
 		s.metrics.EngineAcquireTotal.WithLabelValues(org.ID, verStr, engineAcquireErrorOutcome(err)).Inc()
 		s.writeEngineProvisionError(c, err)
@@ -1523,6 +1513,34 @@ func (s *Server) handleOTel(signal string) app.HandlerFunc {
 			batch = service.ExtractOTLPBatch(signal, body)
 		}
 
+		// SEC-001 telemetry ingest policy (§4.5): a telemetry service account
+		// may only export telemetry for its own repositories, and its ingest
+		// is budgeted per account and repository. The budget applies to the
+		// telemetry credential class only: trusted engine and run credentials
+		// keep their existing body-size and memory bounds.
+		telemetry := domain.ServiceScope(id.ServiceScope) == domain.ServiceScopeTelemetry
+		ingestRepo := string(c.Request.Header.Peek("X-Dagger-Repo"))
+		if telemetry {
+			if signal == "metrics" {
+				// The metrics body is not decoded, so the repository binding
+				// comes from the required header.
+				if !telemetryRepoAllowed(id, ingestRepo) {
+					s.metrics.OTelIngestTotal.WithLabelValues(signal, "rejected").Inc()
+					writeError(c, consts.StatusForbidden, "repository not allowed for this credential")
+					return
+				}
+			} else if !telemetryBatchAllowed(id, &batch) {
+				s.metrics.OTelIngestTotal.WithLabelValues(signal, "rejected").Inc()
+				writeError(c, consts.StatusForbidden, "repository not allowed for this credential")
+				return
+			}
+			if !s.otelLimiter.Allow(otelAccountKey(id), ingestRepo) {
+				s.metrics.OTelIngestTotal.WithLabelValues(signal, "rejected").Inc()
+				writeError(c, consts.StatusTooManyRequests, "otel ingest rate limit exceeded")
+				return
+			}
+		}
+
 		// Weighted memory gate: reject cleanly when buffered OTLP bodies would
 		// exceed the configured heap budget instead of OOM-killing the leader.
 		if len(body) > 0 {
@@ -1542,7 +1560,10 @@ func (s *Server) handleOTel(signal string) app.HandlerFunc {
 				s.otlpStream.Ingest(ctx, org.ID, traceID, signal, body)
 			}
 		}
-		if s.remoteCache != nil {
+		// SEC-001: a telemetry credential cannot write cache entries. The OTLP
+		// cache path is denied outright rather than inspected and skipped, so
+		// no cache root or cache event from this credential is ever recorded.
+		if s.remoteCache != nil && !telemetry {
 			if len(batch.CacheEvents) > 0 {
 				s.remoteCache.IngestCacheEvents(ctx, s.remoteCacheNamespaceFor(org.ID), batch.CacheEvents)
 			}
@@ -1556,7 +1577,9 @@ func (s *Server) handleOTel(signal string) app.HandlerFunc {
 				sums := batch.Summaries[i]
 				s.attribution.Ingest(ctx, org.ID, sums.TraceID, attributionUserID(id), sums.CIRepo, sums.GitRemote, sums.CIProvider, sums.Version, sums.Status, sums.DurationMS, sums.StartedAt)
 			}
-			if s.checks != nil {
+			// SEC-001: a telemetry credential never mutates check attribution
+			// or trace origin.
+			if s.checks != nil && !telemetry {
 				// Issue #91 D9: classify trace origin after check attribution.
 				checkCorrelated := make(map[string]bool)
 				for _, cs := range batch.CheckSpans {
@@ -2054,4 +2077,51 @@ func clampLimit(raw string) int {
 		return domain.MaxTraceLimit
 	}
 	return n
+}
+
+// otelAccountKey is the rate-limit account key for an OTLP ingest identity. It
+// is only consulted for telemetry service accounts, so the budget is charged to
+// the account itself; the organization is the fallback when no user id is
+// present.
+func otelAccountKey(id *domain.Identity) string {
+	if id == nil {
+		return ""
+	}
+	if id.UserID != "" {
+		return id.UserID
+	}
+	return id.OrgID
+}
+
+// telemetryRepoAllowed reports whether repo is one of the telemetry service
+// account's bound repositories. Comparison is case-insensitive on the owner/name
+// slug so "Owner/Repo" and "owner/repo" are the same repository.
+func telemetryRepoAllowed(id *domain.Identity, repo string) bool {
+	if id == nil {
+		return false
+	}
+	for _, allowed := range id.ServiceRepos {
+		if domain.EqualRepoSlug(allowed, repo) {
+			return true
+		}
+	}
+	return false
+}
+
+// telemetryBatchAllowed reports whether every repository named by the decoded
+// OTLP batch is bound to the telemetry credential. A trace/log entry with no
+// repository attribute is rejected: without a binding the export cannot be
+// attributed to a permitted repository.
+func telemetryBatchAllowed(id *domain.Identity, batch *service.OTLPBatch) bool {
+	for i := range batch.Summaries {
+		sums := batch.Summaries[i]
+		repo := sums.CIRepo
+		if repo == "" {
+			repo = sums.GitRemote
+		}
+		if !telemetryRepoAllowed(id, repo) {
+			return false
+		}
+	}
+	return true
 }

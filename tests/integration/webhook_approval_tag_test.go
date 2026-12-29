@@ -215,8 +215,8 @@ func TestWebhookApprovalTag(t *testing.T) {
 		env.github.setPermission("owner", "admin")
 		holdFork(t, sha, 115)
 
-		env.github.setFailure(false, false, false, true)
-		t.Cleanup(func() { env.github.setFailure(false, false, false, false) })
+		env.github.setFailure(false, true)
+		t.Cleanup(func() { env.github.setFailure(false, false) })
 		before := checkRunner.count()
 		resp, body := env.post(t, "issue_comment", //nolint:bodyclose // post closes the body
 			issueCommentPayload(repoName, sha, "owner", "OWNER", "/dagger-approve include-secrets", 115))
@@ -239,6 +239,48 @@ func TestWebhookApprovalTag(t *testing.T) {
 			if reason := ignoredReason(t, resp.StatusCode, body); reason != "not_approval_tag" {
 				t.Fatalf("comment %q: ignored reason = %q, want not_approval_tag", comment, reason)
 			}
+		}
+	})
+
+	t.Run("maintain permission is excluded from fork approval", func(t *testing.T) {
+		// ADR-077 revision: the fork approval roles are {admin, write} only.
+		// A forge maintainer cannot start an untrusted fork pipeline.
+		const sha = "maintaindeniedsha"
+		env.github.setPermission("maintrole", "maintain")
+		holdFork(t, sha, 120)
+
+		before := checkRunner.count()
+		resp, body := env.post(t, "issue_comment", //nolint:bodyclose // post closes the body
+			issueCommentPayload(repoName, sha, "maintrole", "MEMBER", "/dagger-approve", 120))
+		if reason := ignoredReason(t, resp.StatusCode, body); reason != "approval_unauthorized" {
+			t.Fatalf("ignored reason = %q, want approval_unauthorized", reason)
+		}
+		if got := checkRunner.count() - before; got != 0 {
+			t.Fatalf("a maintainer approval dispatched %d jobs, want 0", got)
+		}
+		if record := env.checkRun(t, checkRunID(sha)); record.Status != "waiting_approval" {
+			t.Fatalf("status = %q, want waiting_approval", record.Status)
+		}
+	})
+
+	t.Run("tag on a different pull request is rejected", func(t *testing.T) {
+		// The same head SHA can appear on several PRs; the tag must bind to the
+		// PR it was written on, never to a same-SHA record from another PR.
+		const sha = "crossprbindsha01"
+		env.github.setPermission("owner", "admin")
+		holdFork(t, sha, 121)
+
+		before := checkRunner.count()
+		resp, body := env.post(t, "issue_comment", //nolint:bodyclose // post closes the body
+			issueCommentPayload(repoName, sha, "owner", "OWNER", "/dagger-approve", 122))
+		if reason := ignoredReason(t, resp.StatusCode, body); reason != "approval_pr_mismatch" {
+			t.Fatalf("ignored reason = %q, want approval_pr_mismatch", reason)
+		}
+		if got := checkRunner.count() - before; got != 0 {
+			t.Fatalf("a cross-PR tag dispatched %d jobs, want 0", got)
+		}
+		if record := env.checkRun(t, checkRunID(sha)); record.Status != "waiting_approval" {
+			t.Fatalf("status = %q, want waiting_approval", record.Status)
 		}
 	})
 

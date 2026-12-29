@@ -71,7 +71,7 @@ func (l *WebhookRateLimiter) allowLocked(m map[string]*windowCounter, key string
 	c, ok := m[key]
 	if !ok || now.Sub(c.windowStart) >= webhookRateLimitWindow {
 		if !ok && len(m) >= webhookRateLimitMaxEntries {
-			l.evictOldest(m)
+			evictOldestWindow(m)
 		}
 		m[key] = &windowCounter{count: 1, windowStart: now}
 		return true
@@ -81,19 +81,4 @@ func (l *WebhookRateLimiter) allowLocked(m map[string]*windowCounter, key string
 	}
 	c.count++
 	return true
-}
-
-// evictOldest removes the entry with the oldest windowStart from m.
-func (l *WebhookRateLimiter) evictOldest(m map[string]*windowCounter) {
-	var oldestKey string
-	var oldestTime time.Time
-	for k, v := range m {
-		if oldestKey == "" || v.windowStart.Before(oldestTime) {
-			oldestKey = k
-			oldestTime = v.windowStart
-		}
-	}
-	if oldestKey != "" {
-		delete(m, oldestKey)
-	}
 }

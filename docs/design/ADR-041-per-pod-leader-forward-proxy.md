@@ -1,5 +1,17 @@
 # ADR-041: Per-pod leader-forward proxy (drop label-based leader routing)
 
+> **Revision (2026-12-28, ADR-080 / SEC-006):** the internal-only listener now
+> **requires client certificates unconditionally**
+> (`tls.RequireAndVerifyClientCert` + the minting-CA pool, on the static path and
+> on the dynamic `GetConfigForClient` provider) and every dialer presents a
+> minting-CA client leaf. There is **no optional mode and no configuration key**:
+> a cert-less handshake is rejected. Because a new required-mode leader rejects
+> cert-less handshakes from old followers, the upgrade is a **coordinated
+> cutover** — a maintenance window with a full simultaneous restart of every
+> supervisor pod — not a rolling update. A NetworkPolicy additionally restricts
+> the internal listener to supervisor pods.
+
+
 > **Revision (2026-11-15, ADR-050):** §3's `hertz-contrib/reverseproxy` leader
 > router is replaced by `go-raft/httpext.Forwarder` + `DynamicTLSProvider`,
 > preserving incremental SSE streaming and 64 MiB OTLP request-body streaming

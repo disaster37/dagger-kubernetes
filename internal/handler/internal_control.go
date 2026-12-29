@@ -59,6 +59,14 @@ func (s *Server) startInternalControlListener() {
 			MinVersion:   tls.VersionTLS12,
 		}
 	}
+	// SEC-006: the internal listener is pod-to-pod only and requires a
+	// client certificate chaining to the minting CA. There is no optional or
+	// TOFU mode: an unauthenticated peer is rejected during the handshake, so a
+	// workload that can reach the port but holds no minting-CA client leaf
+	// cannot reach a single route (including the /metrics bypass).
+	tlsCfg = tlsCfg.Clone()
+	tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+	tlsCfg.ClientCAs = s.mintingCA.CertPool()
 
 	var ln net.Listener
 	if s.cfg.InternalListener != nil {
@@ -71,14 +79,18 @@ func (s *Server) startInternalControlListener() {
 			return
 		}
 	}
+	// SEC-004: the internal listener gets its own guard (independent semaphore,
+	// per-listener in-use gauge) wrapped below tls.Server.
+	ln = s.guardFor(true).wrapListener(ln)
 	s.internalListener = ln
 
-	internal := server.Default(
-		server.WithListener(ln),
-		server.WithReadTimeout(0),
-		server.WithStreamBody(true),
-		server.WithTLS(tlsCfg),
-	)
+	opts, err := s.controlServerOptions(ln)
+	if err != nil {
+		s.logger.WithError(err).Error("internal control listener disabled: options failed")
+		_ = ln.Close()
+		return
+	}
+	internal := server.Default(append(opts, server.WithTLS(tlsCfg))...)
 	s.registerRoutes(internal, true)
 	s.internalHertz = internal
 

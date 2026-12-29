@@ -26,52 +26,164 @@ func NewUserService(users domain.UserRepository, groups domain.GroupRepository, 
 	return &UserService{users: users, groups: groups, logger: logger}
 }
 
-// Create creates a new user with the given credentials and role.
-func (s *UserService) Create(ctx context.Context, username, password string, role domain.Role) (*domain.User, error) {
-	if err := validateUsername(username); err != nil {
+// CreateUserParams is the account-creation payload. ServiceScope, ServiceRepos
+// and AssignedOrgID are only meaningful for AccountType service.
+type CreateUserParams struct {
+	Username      string
+	Password      string
+	Role          domain.Role
+	AccountType   string
+	ServiceScope  string
+	ServiceRepos  []string
+	AssignedOrgID string
+}
+
+// Create creates a new account (human by default) with the given credentials,
+// role and, for service accounts, scope/repository/org assignment.
+//
+//nolint:gocritic // CreateUserParams is value-semantic, mirroring the other service inputs
+func (s *UserService) Create(ctx context.Context, in CreateUserParams) (*domain.User, error) {
+	if err := validateUsername(in.Username); err != nil {
 		return nil, err
 	}
-	if err := validatePassword(password); err != nil {
+	if err := validatePassword(in.Password); err != nil {
 		return nil, err
 	}
-	if _, err := domain.ParseRole(string(role)); err != nil {
+	if _, err := domain.ParseRole(string(in.Role)); err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrValidation, err)
 	}
-	hash, err := hashPassword(password)
+	accountType, err := domain.ParseAccountType(in.AccountType)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrValidation, err)
+	}
+	u := &domain.User{
+		ID:            newID(),
+		Username:      in.Username,
+		Role:          in.Role,
+		AssignedOrgID: in.AssignedOrgID,
+		ServiceRepos:  append([]string(nil), in.ServiceRepos...),
+	}
+	if err := applyAccountType(u, &in, accountType); err != nil {
+		return nil, err
+	}
+	if err := u.ValidateAccountShape(); err != nil {
+		return nil, err
+	}
+	if err := s.validateServiceAccountOrg(ctx, u); err != nil {
+		return nil, err
+	}
+	hash, err := hashPassword(in.Password)
 	if err != nil {
 		return nil, err
 	}
-
-	u := &domain.User{
-		ID:           newID(),
-		Username:     username,
-		Role:         role,
-		PasswordHash: hash,
-	}
+	u.PasswordHash = hash
 	if err := s.users.Create(ctx, u); err != nil {
 		return nil, err
 	}
 	s.logger.WithFields(logrus.Fields{
-		"user_id":  u.ID,
-		"username": u.Username,
+		"user_id":      u.ID,
+		"username":     u.Username,
+		"account_type": u.AccountType,
+		"scope":        u.ServiceScope,
 	}).Info("user created")
 
-	// Auto-assign to the bootstrap org's default group (best-effort, never
-	// blocks user creation).
-	orgID := s.bootstrapOrgID(ctx)
-	if orgID != "" {
-		if g, err := s.groups.GetByName(ctx, orgID, "default"); err == nil {
-			if err := addGroupMember(ctx, s.groups, g.ID, u.ID); err != nil {
-				s.logger.WithError(err).WithFields(logrus.Fields{
-					"user_id":  u.ID,
-					"username": u.Username,
-				}).Warn("auto-assign to default group failed")
-			}
-		}
-	} else if g, err := s.groups.GetByName(ctx, "", "default"); err == nil {
-		_ = addGroupMember(ctx, s.groups, g.ID, u.ID)
+	// Service accounts are bound to exactly one organization and never join a
+	// group: skip the bootstrap default-group auto-assign.
+	if u.IsServiceAccount() {
+		return u, nil
 	}
 
+	s.autoAssignDefaultGroup(ctx, u)
+	return u, nil
+}
+
+// applyAccountType validates the requested account type onto u. A human account
+// must not carry service-account fields, and a service account must name a
+// valid scope.
+func applyAccountType(u *domain.User, in *CreateUserParams, accountType domain.AccountType) error {
+	if accountType != domain.AccountTypeService {
+		if in.ServiceScope != "" || len(in.ServiceRepos) > 0 || in.AssignedOrgID != "" {
+			return fmt.Errorf("%w: human accounts cannot carry a service scope, service repos or an assigned organization", domain.ErrValidation)
+		}
+		return nil
+	}
+	if _, err := domain.ParseServiceScope(in.ServiceScope); err != nil {
+		return fmt.Errorf("%w: %v", domain.ErrValidation, err)
+	}
+	u.AccountType = string(domain.AccountTypeService)
+	u.ServiceScope = in.ServiceScope
+	return nil
+}
+
+// validateServiceAccountOrg requires a service account's assigned organization
+// to exist; human accounts are skipped.
+func (s *UserService) validateServiceAccountOrg(ctx context.Context, u *domain.User) error {
+	if !u.IsServiceAccount() {
+		return nil
+	}
+	if s.orgs == nil {
+		return fmt.Errorf("%w: organization lookup unavailable", domain.ErrValidation)
+	}
+	if _, err := s.orgs.Get(ctx, u.AssignedOrgID); err != nil {
+		if isNotFound(err) {
+			return fmt.Errorf("%w: assigned organization %q does not exist", domain.ErrValidation, u.AssignedOrgID)
+		}
+		return err
+	}
+	return nil
+}
+
+// autoAssignDefaultGroup adds u to the bootstrap org's default group
+// (best-effort: it never blocks user creation).
+func (s *UserService) autoAssignDefaultGroup(ctx context.Context, u *domain.User) {
+	orgID := s.bootstrapOrgID(ctx)
+	g, err := s.groups.GetByName(ctx, orgID, "default")
+	if err != nil {
+		return
+	}
+	if orgID == "" {
+		_ = addGroupMember(ctx, s.groups, g.ID, u.ID)
+		return
+	}
+	if err := addGroupMember(ctx, s.groups, g.ID, u.ID); err != nil {
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"user_id":  u.ID,
+			"username": u.Username,
+		}).Warn("auto-assign to default group failed")
+	}
+}
+
+// UpdateServiceAccount re-scopes an existing service account. The account type is
+// immutable: converting a human account to a service account (or back) is
+// rejected instead of silently changing a live credential's capabilities.
+func (s *UserService) UpdateServiceAccount(ctx context.Context, id, scope string, repos []string, orgID string) (*domain.User, error) {
+	u, err := s.users.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !u.IsServiceAccount() {
+		return nil, fmt.Errorf("%w: account %s is not a service account", domain.ErrValidation, id)
+	}
+	if _, err := domain.ParseServiceScope(scope); err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrValidation, err)
+	}
+	if orgID != "" && orgID != u.AssignedOrgID {
+		return nil, fmt.Errorf("%w: a service account cannot be reassigned to another organization", domain.ErrValidation)
+	}
+	if s.orgs == nil {
+		return nil, fmt.Errorf("%w: organization lookup unavailable", domain.ErrValidation)
+	}
+	if _, err := s.orgs.Get(ctx, u.AssignedOrgID); err != nil {
+		return nil, err
+	}
+	u.ServiceScope = scope
+	u.ServiceRepos = append([]string(nil), repos...)
+	if err := u.ValidateAccountShape(); err != nil {
+		return nil, err
+	}
+	if err := s.users.Update(ctx, u); err != nil {
+		return nil, err
+	}
 	return u, nil
 }
 

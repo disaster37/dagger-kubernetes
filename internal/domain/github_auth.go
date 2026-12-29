@@ -424,18 +424,10 @@ type GitHubAPIClient interface {
 	GetRepository(ctx context.Context, apiBaseURL, token, owner, repo string) (*GitHubRemoteRepo, error)
 }
 
-// GitHubActionsPublicKey is the repo's Actions secrets public key.
-type GitHubActionsPublicKey struct {
-	KeyID     string `json:"key_id"`
-	PublicKey string `json:"key"`
-}
-
 // GitHubActionsAPI is the outbound GitHub Actions secrets/variables + repo
 // content adapter (implemented in repository). Used by telemetry provisioning
 // (issue #91 use case 3) and the approval-tag permission check (D6).
 type GitHubActionsAPI interface {
-	GetActionsPublicKey(ctx context.Context, apiBaseURL, token, owner, repo string) (*GitHubActionsPublicKey, error)
-	PutActionsSecret(ctx context.Context, apiBaseURL, token, owner, repo, name, valuePlaintext string, key *GitHubActionsPublicKey) error
 	CreateActionsVariable(ctx context.Context, apiBaseURL, token, owner, repo, name, value string) error
 	UpdateActionsVariable(ctx context.Context, apiBaseURL, token, owner, repo, name, value string) error
 	DeleteActionsSecret(ctx context.Context, apiBaseURL, token, owner, repo, name string) error

@@ -68,7 +68,7 @@ func ImportTokensFile(ctx context.Context, path, orgID string, users *UserServic
 
 		// Create the user with a random (never-disclosed) password.
 		randomPW := randomPassword()
-		u, err := users.Create(ctx, username, randomPW, domain.RoleUser)
+		u, err := users.Create(ctx, CreateUserParams{Username: username, Password: randomPW, Role: domain.RoleUser})
 		if err != nil {
 			logger.WithError(err).WithField("username", username).Warn("legacy import: create user failed")
 			result.Skipped++

@@ -91,7 +91,7 @@ func TestOrgTenancyIsolation(t *testing.T) {
 
 	// charlie belongs to all three orgs; resolution is ambiguous without a
 	// selector and exact with one.
-	charlie, err := usersSvc.Create(ctx, "charlie", "password123", domain.RoleUser)
+	charlie, err := usersSvc.Create(ctx, service.CreateUserParams{Username: "charlie", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatal(err)
 	}

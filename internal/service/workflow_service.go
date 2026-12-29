@@ -57,6 +57,10 @@ type WorkflowService struct {
 	runner    domain.WorkflowJobRunner
 	secrets   *SecretService
 	cfg       WorkflowServiceConfig
+	// scoped mints per-run credentials (SEC-001). Without it a job cannot be
+	// dispatched: no long-lived credential is substituted.
+	scoped    domain.ScopedCredentialRepository
+	scopedTTL time.Duration
 	enabled   atomic.Bool
 	logger    *logrus.Logger
 
@@ -91,6 +95,16 @@ func NewWorkflowService(
 	}
 	svc.enabled.Store(true)
 	return svc
+}
+
+// WithScopedCredentials wires the per-run credential store used at dispatch.
+// runTimeout bounds how long a minted credential stays valid.
+func (s *WorkflowService) WithScopedCredentials(repo domain.ScopedCredentialRepository, runTimeout time.Duration) *WorkflowService {
+	s.scoped = repo
+	if runTimeout > 0 {
+		s.scopedTTL = runTimeout + runCredentialTTLSlack
+	}
+	return s
 }
 
 // WithEnabled gates workflow run creation. Reads always work.
@@ -153,6 +167,9 @@ func (s *WorkflowService) Start(ctx context.Context, in StartWorkflowInput) (*do
 		run.Number = 1
 		s.runs[run.ID] = run
 		s.mu.Unlock()
+	}
+	if err := s.registerRunToken(ctx, run, runToken); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	s.runTokens[run.ID] = runToken
@@ -224,7 +241,11 @@ func (s *WorkflowService) advanceDAG(ctx context.Context, run *domain.WorkflowRu
 		s.executeJob(ctx, run, name, &job, jr.ApprovedAt != nil, evalRoot)
 	}
 	s.finishRun(run)
-	return s.persist(ctx, run)
+	if err := s.persist(ctx, run); err != nil {
+		return err
+	}
+	s.revokeTerminalRunCredential(ctx, run)
+	return nil
 }
 
 func (s *WorkflowService) approvalDeadline(ctx context.Context, orgID string, job *domain.WorkflowJob, now time.Time) *time.Time {
@@ -309,13 +330,9 @@ func (s *WorkflowService) executeJob(ctx context.Context, run *domain.WorkflowRu
 		}
 		outputs[k] = v
 	}
-	token := ""
-	if s.orgs != nil {
-		token, _ = s.orgs.EnsureToken(ctx, run.OrgID)
-	}
 	cloneToken := ""
 	cloneURL := ""
-	if s.sources != nil && s.secrets != nil {
+	if !run.IsFork && s.sources != nil && s.secrets != nil {
 		if srcs, err := s.sources.ListByOrg(ctx, run.OrgID); err == nil {
 			for _, src := range srcs {
 				if src.Repo == run.Git.Repo {
@@ -326,11 +343,18 @@ func (s *WorkflowService) executeJob(ctx context.Context, run *domain.WorkflowRu
 			}
 		}
 	}
+	// Per-run credential (SEC-003): the job's cloud bearer and its callback
+	// secret are the same short-lived run credential. Fork runs get no clone
+	// credential at all.
 	runToken, err := s.ensureRunToken(ctx, run)
 	if err != nil {
 		s.setJobStatus(run, name, "failed", err.Error())
 		return
 	}
+	if run.IsFork {
+		cloneToken = ""
+	}
+	token := runToken
 	spec := &domain.WorkflowCallSpec{
 		RunID: run.ID, OrgID: run.OrgID, ProjectID: run.ProjectID, JobName: name,
 		Call: call, Environment: job.Environment, Timeout: job.Timeout,
@@ -488,6 +512,7 @@ func (s *WorkflowService) Approve(ctx context.Context, runID, jobName string, ca
 		s.skipDependents(run, jobName)
 		s.finishRun(run)
 		_ = s.persist(ctx, run)
+		s.revokeTerminalRunCredential(ctx, run)
 		return run, fmt.Errorf("%w: approval deadline expired", domain.ErrValidation)
 	}
 	jr.Status = "running"
@@ -531,6 +556,7 @@ func (s *WorkflowService) Reject(ctx context.Context, runID, jobName string, cal
 	if err := s.persist(ctx, run); err != nil {
 		return nil, err
 	}
+	s.revokeTerminalRunCredential(ctx, run)
 	return run, nil
 }
 
@@ -700,6 +726,7 @@ func (s *WorkflowService) sweepApprovals(ctx context.Context) {
 		}
 		s.finishRun(run)
 		_ = s.persist(ctx, run)
+		s.revokeTerminalRunCredential(ctx, run)
 	}
 }
 
@@ -788,8 +815,39 @@ func (s *WorkflowService) ensureRunToken(ctx context.Context, run *domain.Workfl
 	if err := s.persist(ctx, run); err != nil {
 		return "", fmt.Errorf("persist workflow run token: %w", err)
 	}
+	if err := s.registerRunToken(ctx, run, token); err != nil {
+		return "", err
+	}
 	s.runTokens[run.ID] = token
 	return token, nil
+}
+
+// registerRunToken publishes a workflow run's credential in the replicated
+// per-run store so the API can resolve it on any pod (SEC-001). The previous
+// hash keeps resolving until its own entry expires so jobs dispatched before a
+// re-mint can still report completion.
+func (s *WorkflowService) registerRunToken(ctx context.Context, run *domain.WorkflowRun, plaintext string) error {
+	if s.scoped == nil {
+		return fmt.Errorf("%w: per-run credential store is not configured", domain.ErrValidation)
+	}
+	ttl := s.scopedTTL
+	if ttl <= 0 {
+		ttl = defaultRunCredentialTTL
+	}
+	cred := &domain.ScopedCredential{
+		Hash:      HashRunCredential(plaintext),
+		RunID:     run.ID,
+		Kind:      RunKindWorkflow,
+		OrgID:     run.OrgID,
+		Repo:      run.Git.Repo,
+		IsFork:    run.IsFork,
+		CreatedAt: time.Now().UTC(),
+		ExpiresAt: time.Now().UTC().Add(ttl),
+	}
+	if err := s.scoped.Put(ctx, cred); err != nil {
+		return fmt.Errorf("store run credential: %w", err)
+	}
+	return nil
 }
 
 // ListDefs lists the indexed workflow catalog.
@@ -959,6 +1017,52 @@ func (s *WorkflowService) finishRun(run *domain.WorkflowRun) {
 	}
 	run.Status = status
 	run.UpdatedAt = time.Now().UTC()
+	// Once EVERY job is terminal the run's callback credential is dead: no
+	// job can legitimately report after this point, so the stored hashes are
+	// cleared (the handlers' X-Dagger-Run-Token fallback rejects an empty
+	// hash) and the caller revokes the credential after persisting. The
+	// all-jobs-terminal check matters: a fail-fast "failed" run may still
+	// have independent jobs in flight whose callbacks must keep working —
+	// revoking on run.Status alone would lock them out of completion, the
+	// exact defect the check-run RecordLoad hotfix removed.
+	if workflowRunFinished(run) {
+		run.RunTokenHash = ""
+		run.PreviousRunTokenHash = ""
+	}
+}
+
+// workflowRunFinished reports whether the workflow run has reached a state
+// where no job can still legitimately report: every job is terminal AND the
+// run status is terminal. Run status alone is not sufficient (fail-fast).
+func workflowRunFinished(run *domain.WorkflowRun) bool {
+	if run.Status != "success" && run.Status != "failed" {
+		return false
+	}
+	for _, jr := range run.Jobs { //nolint:gocritic // map values are not addressable
+		switch jr.Status {
+		case "success", "failed", "skipped", "rejected":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// revokeTerminalRunCredential deletes the per-run credential and drops the
+// in-memory token once every job of the run is terminal (SEC-001/SEC-003):
+// the secret dies with the run instead of relying on its TTL. Call after the
+// run (with its cleared token hashes) has been persisted. Best effort: the TTL
+// and the expired-credential sweeper are the backstop.
+func (s *WorkflowService) revokeTerminalRunCredential(ctx context.Context, run *domain.WorkflowRun) {
+	if !workflowRunFinished(run) {
+		return
+	}
+	s.mu.Lock()
+	delete(s.runTokens, run.ID)
+	s.mu.Unlock()
+	if err := revokeRunCredentials(ctx, s.scoped, run.ID); err != nil {
+		s.logger.WithError(err).WithField("run_id", run.ID).Warn("revoke workflow run credential failed")
+	}
 }
 
 // buildGitContext derives the git context from a start input.

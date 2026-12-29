@@ -48,7 +48,7 @@ func newSecguardFixture(t *testing.T, cfg sgconfig.Config) *secguardFixture { //
 	jwtSvc := service.NewJWTService([]byte("integration-secret-32-bytes-ok!!"), 15*time.Minute, 168*time.Hour)
 	authSvc := service.NewAuthService(usersSvc, groupRepo, tokensSvc, jwtSvc, nil, logger)
 
-	if _, err := usersSvc.Create(context.Background(), "admin", "password123", domain.RoleAdmin); err != nil {
+	if _, err := usersSvc.Create(context.Background(), service.CreateUserParams{Username: "admin", Password: "password123", Role: domain.RoleAdmin}); err != nil {
 		t.Fatalf("create admin: %v", err)
 	}
 

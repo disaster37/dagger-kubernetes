@@ -23,6 +23,23 @@ data:
       data_hostname: {{ include "dagger-kubernetes.dataHostname" . | quote }}
       public_url: {{ include "dagger-kubernetes.publicUrl" . | quote }}
       max_data_conns: 2048
+      # SEC-004: bounded control-plane connections.
+      control_read_timeout: {{ .Values.supervisor.config.server.controlReadTimeout | quote }}
+      control_write_timeout: {{ .Values.supervisor.config.server.controlWriteTimeout | quote }}
+      control_idle_timeout: {{ .Values.supervisor.config.server.controlIdleTimeout | quote }}
+      control_keep_alive_timeout: {{ .Values.supervisor.config.server.controlKeepAliveTimeout | quote }}
+      max_control_conns: {{ .Values.supervisor.config.server.maxControlConns }}
+      # SEC-005: the public /metrics endpoint requires a bearer token read from
+      # the mounted secret; in-cluster scrapers on the internal mTLS listener
+      # bypass it.
+      metrics_require_auth: {{ .Values.supervisor.config.server.metricsRequireAuth }}
+      {{- if .Values.supervisor.config.server.metricsRequireAuth }}
+      metrics_auth_token_file: "/etc/dagger-kubernetes/metrics-token/token"
+      {{- else }}
+      metrics_auth_token_file: ""
+      {{- end }}
+      # SEC-001: OTLP ingest budget per telemetry account and repository.
+      otel_ingest_per_account_rpm: {{ .Values.supervisor.config.server.otelIngestPerAccountRpm }}
       internal_control_url: {{ printf "https://%s-control.%s.svc:%v" (include "dagger-kubernetes.fullname" .) (include "dagger-kubernetes.namespace" .) .Values.service.control.port | quote }}
       internal_data_host: {{ printf "%s-data.%s.svc:%v" (include "dagger-kubernetes.fullname" .) (include "dagger-kubernetes.namespace" .) .Values.service.data.port | quote }}
       # Bounded follower->leader retry (P2-7). Non-idempotent writes are only
@@ -319,9 +336,9 @@ data:
         {{- else }} []
         {{- end }}
       timeout: {{ .Values.supervisor.config.checks.timeout | quote }}
-      github_oidc_issuer: {{ .Values.supervisor.config.checks.githubOidcIssuer | quote }}
-      gitlab_oidc_issuer: {{ .Values.supervisor.config.checks.gitlabOidcIssuer | quote }}
-      oidc_audience: {{ .Values.supervisor.config.checks.oidcAudience | quote }}
+      # SEC-007: webhook delivery deduplication.
+      webhook_dedup_processing_timeout: {{ .Values.supervisor.config.checks.webhookDedupProcessingTimeout | quote }}
+      webhook_dedup_retention: {{ .Values.supervisor.config.checks.webhookDedupRetention | quote }}
       silent: {{ .Values.supervisor.config.checks.silent }}
       affected_only: {{ .Values.supervisor.config.checks.affectedOnly }}
     workflows:

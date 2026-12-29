@@ -704,7 +704,7 @@ func TestOrgServiceOrgsForUserPaths(t *testing.T) {
 	}
 }
 
-func TestOrgServiceTokens(t *testing.T) {
+func TestOrgServiceEngineToken(t *testing.T) {
 	ctx := context.Background()
 	repo := newPathOrgRepo()
 	groups := newPathGroupRepo()
@@ -715,79 +715,44 @@ func TestOrgServiceTokens(t *testing.T) {
 	tokens := NewTokenService(newStubTokenRepo(), logrus.New(), []byte("0123456789abcdef0123456789abcdef"))
 	svc := NewOrgService(repo, groups, tokens, logrus.New())
 
-	if _, _, err := NewOrgService(repo, groups, nil, logrus.New()).GenerateToken(ctx, o.ID); err == nil {
+	if _, err := NewOrgService(repo, groups, nil, logrus.New()).EnsureEngineToken(ctx, o.ID); err == nil {
 		t.Fatal("expected token-service-unavailable error")
-	}
-	if _, _, err := svc.GenerateToken(ctx, "missing"); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("err = %v, want ErrNotFound", err)
 	}
 	var changedOrg string
 	svc.SetOnTokenChange(func(_ context.Context, orgID, _ string) { changedOrg = orgID })
-	pt, meta, err := svc.GenerateToken(ctx, o.ID)
-	if err != nil || pt == "" || meta == nil || changedOrg != o.ID {
-		t.Fatalf("token=%q meta=%+v err=%v changed=%q", pt, meta, err, changedOrg)
+	pt, err := svc.EnsureEngineToken(ctx, o.ID)
+	if err != nil || pt == "" || changedOrg != o.ID {
+		t.Fatalf("token=%q err=%v changed=%q", pt, err, changedOrg)
+	}
+	if !strings.HasPrefix(pt, "dge_acme_") {
+		t.Fatalf("engine token prefix = %q, want dge_acme_", pt)
 	}
 	if strings.Contains(pt, "org-") {
 		t.Fatalf("token plaintext leaks the org id: %q", pt)
 	}
-
-	if got, err := svc.EnsureToken(ctx, o.ID); err != nil || got == "" {
-		t.Fatalf("EnsureToken = %q err=%v", got, err)
+	if again, err := svc.EnsureEngineToken(ctx, o.ID); err != nil || again != pt {
+		t.Fatalf("EnsureEngineToken not idempotent: %q err=%v", again, err)
 	}
-	if m, err := svc.TokenMeta(ctx, o.ID); err != nil || m.Prefix == "" {
-		t.Fatalf("TokenMeta = %+v err=%v", m, err)
+	if err := svc.RevokeEngineToken(ctx, o.ID); err != nil || changedOrg != o.ID {
+		t.Fatalf("RevokeEngineToken = %v changed=%q", err, changedOrg)
 	}
-	if err := svc.RevokeToken(ctx, o.ID); err != nil || changedOrg != o.ID {
-		t.Fatalf("RevokeToken = %v changed=%q", err, changedOrg)
-	}
-	if m, err := NewOrgService(repo, groups, nil, logrus.New()).TokenMeta(ctx, o.ID); !errors.Is(err, domain.ErrNotFound) || m != nil {
-		t.Fatalf("nil tokens TokenMeta = %+v err=%v", m, err)
-	}
-	if err := NewOrgService(repo, groups, nil, logrus.New()).RevokeToken(ctx, o.ID); err != nil {
-		t.Fatalf("nil tokens RevokeToken = %v", err)
+	if err := NewOrgService(repo, groups, nil, logrus.New()).RevokeEngineToken(ctx, o.ID); err != nil {
+		t.Fatalf("nil tokens RevokeEngineToken = %v", err)
 	}
 }
 
-func TestOrgServiceEnsureTokenErrors(t *testing.T) {
-	ctx := context.Background()
-	if _, err := NewOrgService(newPathOrgRepo(), newPathGroupRepo(), nil, logrus.New()).EnsureToken(ctx, "org-1111111111111111"); err == nil {
-		t.Fatal("expected token-service-unavailable error")
-	}
-}
-
-func TestParseOrgToken(t *testing.T) {
-	cases := []struct {
-		token  string
-		want   string
-		wantOK bool
-	}{
-		{"dag_acme_deadbeef", "acme", true},
-		{"dag_team-a-b_0123", "team-a-b", true},
-		{"dct_deadbeef", "", false},
-		{"dag_", "", false},
-		{"dag_acme_", "", false},
-		{"_deadbeef", "", false},
-	}
-	for _, tc := range cases {
-		got, ok := ParseOrgToken(tc.token)
-		if got != tc.want || ok != tc.wantOK {
-			t.Fatalf("ParseOrgToken(%q) = %q, %v; want %q, %v", tc.token, got, ok, tc.want, tc.wantOK)
-		}
-	}
-}
-
-func TestOrgServiceResolveOrgScopedTokenFailures(t *testing.T) {
+func TestOrgServiceResolveOrgPinnedIdentityFailures(t *testing.T) {
 	ctx := context.Background()
 	repo := newPathOrgRepo()
 	if err := repo.Create(ctx, &domain.Org{ID: "org-0000000000000001", Name: domain.DefaultOrgName}); err != nil {
 		t.Fatal(err)
 	}
 	svc := NewOrgService(repo, newPathGroupRepo(), nil, logrus.New())
-	if _, err := svc.ResolveForIdentity(ctx, &domain.Identity{UserID: "org:org-3333333333333333", OrgID: "org-3333333333333333"}, ""); !errors.Is(err, domain.ErrUnauthenticated) {
-		t.Fatalf("deleted org token = %v, want ErrUnauthenticated", err)
+	if _, err := svc.ResolveForIdentity(ctx, &domain.Identity{UserID: "run-1", OrgID: "org-3333333333333333"}, ""); !errors.Is(err, domain.ErrUnauthenticated) {
+		t.Fatalf("deleted org binding = %v, want ErrUnauthenticated", err)
 	}
 	repo.getErr = errors.New("boom")
-	if _, err := svc.ResolveForIdentity(ctx, &domain.Identity{UserID: "org:org-0000000000000001", OrgID: "org-0000000000000001"}, ""); !errors.Is(err, domain.ErrUnauthenticated) {
+	if _, err := svc.ResolveForIdentity(ctx, &domain.Identity{UserID: "run-1", OrgID: "org-0000000000000001"}, ""); !errors.Is(err, domain.ErrUnauthenticated) {
 		t.Fatalf("store error = %v, want ErrUnauthenticated", err)
 	}
 }

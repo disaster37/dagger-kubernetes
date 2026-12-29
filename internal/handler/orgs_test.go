@@ -67,7 +67,7 @@ func TestOrgMembersListEnriched(t *testing.T) {
 	ctx := context.Background()
 
 	bearer := env.loginAsAdmin(t)
-	alice, err := env.users.Create(ctx, "alice", "password123", "user")
+	alice, err := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: "user"})
 	if err != nil {
 		t.Fatalf("create alice: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestOrgMembersExcludesForeignOrgGroups(t *testing.T) {
 	ctx := context.Background()
 
 	bearer := env.loginAsAdmin(t)
-	alice, err := env.users.Create(ctx, "alice", "password123", "user")
+	alice, err := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: "user"})
 	if err != nil {
 		t.Fatalf("create alice: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestOrgSetMemberReturnsRow(t *testing.T) {
 	ctx := context.Background()
 
 	bearer := env.loginAsAdmin(t)
-	alice, err := env.users.Create(ctx, "alice", "password123", "user")
+	alice, err := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: "user"})
 	if err != nil {
 		t.Fatalf("create alice: %v", err)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -926,5 +927,167 @@ func TestSweepForOrgNoErrorsReturnsNil(t *testing.T) {
 	m := NewManager(provider, NewStore(5*time.Minute), ManagerConfig{}, observ.NewTestLogger(), observ.NewMetrics(nil))
 	if err := m.SweepForOrg(context.Background(), ""); err != nil {
 		t.Fatalf("SweepForOrg = %v, want nil", err)
+	}
+}
+
+// TestAcquireForScopeForkUsesForkFleet proves SEC-003's fleet split: a fork run
+// credential provisions onto the dedicated fork scope only, while the quota and
+// session accounting keep using the real organization ID.
+func TestAcquireForScopeForkUsesForkFleet(t *testing.T) {
+	provider := repository.NewStubProvider()
+	sessions := NewStore(5 * time.Minute)
+
+	var quotaOrgs []string
+	m := NewManager(provider, sessions, ManagerConfig{
+		MaxReplicasPerVersion: 3,
+		MaxSessionsPerReplica: 8,
+		ReplicaIdleTTL:        5 * time.Minute,
+		Isolation:             "per_org",
+	}, observ.NewTestLogger(), observ.NewMetrics(nil)).
+		WithEngineQuota(func(_ context.Context, orgID string) (int64, error) {
+			quotaOrgs = append(quotaOrgs, orgID)
+			return 0, nil
+		})
+
+	const orgID = "org-0123456789abcdef"
+	const version = "v0.21.4"
+
+	result, err := m.AcquireForScope(context.Background(), orgID, version, true)
+	if err != nil {
+		t.Fatalf("AcquireForScope(fork): %v", err)
+	}
+	if !strings.HasPrefix(result.PodName, domain.EnginePodName(domain.ForkScope(orgID), version, 0)) {
+		t.Fatalf("fork acquire returned pod %q, want the fork fleet pod name", result.PodName)
+	}
+
+	scopes, err := provider.AllScopes()
+	if err != nil {
+		t.Fatalf("AllScopes: %v", err)
+	}
+	if len(scopes) != 1 {
+		t.Fatalf("scopes = %+v, want exactly the fork scope", scopes)
+	}
+	if scopes[0].OrgID != domain.ForkScope(orgID) {
+		t.Fatalf("fork acquire provisioned scope %q, want %q", scopes[0].OrgID, domain.ForkScope(orgID))
+	}
+	if parsed, fork := domain.ParseForkScope(scopes[0].OrgID); !fork || parsed != orgID {
+		t.Fatalf("fork scope %q must parse back to org %q", scopes[0].OrgID, orgID)
+	}
+	if len(quotaOrgs) != 1 || quotaOrgs[0] != orgID {
+		t.Fatalf("engine quota must be evaluated against the real org, got %v", quotaOrgs)
+	}
+
+	// A trusted acquire must not reuse the fork fleet.
+	trusted, err := m.AcquireForScope(context.Background(), orgID, version, false)
+	if err != nil {
+		t.Fatalf("AcquireForScope(trusted): %v", err)
+	}
+	if !strings.HasPrefix(trusted.PodName, domain.EnginePodName(orgID, version, 0)) {
+		t.Fatalf("trusted acquire returned pod %q, want the trusted fleet pod name", trusted.PodName)
+	}
+	scopes, err = provider.AllScopes()
+	if err != nil {
+		t.Fatalf("AllScopes: %v", err)
+	}
+	if len(scopes) != 2 {
+		t.Fatalf("scopes = %+v, want the fork and trusted scopes", scopes)
+	}
+}
+
+// TestAcquireForScopeForkNeverSharesTheTrustedFleet proves a fork acquire stays
+// on a dedicated fork StatefulSet even when fleet.isolation is "shared": fork
+// pods are credential-free, so they must never join the trusted shared fleet.
+func TestAcquireForScopeForkNeverSharesTheTrustedFleet(t *testing.T) {
+	provider := repository.NewStubProvider()
+	m := NewManager(provider, NewStore(5*time.Minute), ManagerConfig{
+		MaxReplicasPerVersion: 3,
+		MaxSessionsPerReplica: 8,
+		ReplicaIdleTTL:        5 * time.Minute,
+		Isolation:             "shared",
+	}, observ.NewTestLogger(), observ.NewMetrics(nil))
+
+	const orgID = "org-0123456789abcdef"
+	const version = "v0.21.4"
+
+	if _, err := m.AcquireForScope(context.Background(), orgID, version, true); err != nil {
+		t.Fatalf("AcquireForScope(fork): %v", err)
+	}
+	scopes, err := provider.AllScopes()
+	if err != nil {
+		t.Fatalf("AllScopes: %v", err)
+	}
+	if len(scopes) != 1 || scopes[0].OrgID != domain.ForkScope(orgID) {
+		t.Fatalf("scopes = %+v, want the dedicated fork scope %q", scopes, domain.ForkScope(orgID))
+	}
+
+	if _, err := m.AcquireForScope(context.Background(), orgID, version, false); err != nil {
+		t.Fatalf("AcquireForScope(trusted): %v", err)
+	}
+	scopes, err = provider.AllScopes()
+	if err != nil {
+		t.Fatalf("AllScopes: %v", err)
+	}
+	if len(scopes) != 2 {
+		t.Fatalf("scopes = %+v, want the trusted shared scope plus the fork scope", scopes)
+	}
+}
+
+// TestAcquireForScopeSharedIsolationQuotaAccounting pins the quota accounting
+// split (plan §6.2): under fleet.isolation=shared a TRUSTED acquire keeps its
+// pre-existing behavior and consults the engine quota with the effective
+// (isolation-collapsed, i.e. "") org, while a FORK acquire is charged to the
+// real organization that owns the PR.
+func TestAcquireForScopeSharedIsolationQuotaAccounting(t *testing.T) {
+	provider := repository.NewStubProvider()
+	sessions := NewStore(5 * time.Minute)
+
+	var quotaOrgs []string
+	m := NewManager(provider, sessions, ManagerConfig{
+		MaxReplicasPerVersion: 3,
+		MaxSessionsPerReplica: 8,
+		ReplicaIdleTTL:        5 * time.Minute,
+		Isolation:             "shared",
+	}, observ.NewTestLogger(), observ.NewMetrics(nil)).
+		WithEngineQuota(func(_ context.Context, orgID string) (int64, error) {
+			quotaOrgs = append(quotaOrgs, orgID)
+			return 0, nil
+		})
+
+	const orgA = "org-aaaaaaaaaaaaaaaa"
+	const version = "v0.21.4"
+
+	// Trusted acquire from org A: quota stays keyed on the effective shared
+	// scope (""), exactly as before the fork-scope change.
+	if _, err := m.AcquireForScope(context.Background(), orgA, version, false); err != nil {
+		t.Fatalf("trusted AcquireForScope: %v", err)
+	}
+	if len(quotaOrgs) != 1 || quotaOrgs[0] != "" {
+		t.Fatalf("trusted engine quota must be evaluated against the effective shared org %q, got %v", "", quotaOrgs)
+	}
+
+	// Fork acquire from org A: the dedicated fork fleet is charged to the real
+	// organization that owns the PR.
+	if _, err := m.AcquireForScope(context.Background(), orgA, version, true); err != nil {
+		t.Fatalf("fork AcquireForScope: %v", err)
+	}
+	if len(quotaOrgs) != 2 || quotaOrgs[1] != orgA {
+		t.Fatalf("fork engine quota must be evaluated against the real org %q, got %v", orgA, quotaOrgs)
+	}
+
+	// The fork fleet never joins the shared trusted fleet.
+	scopes, err := provider.AllScopes()
+	if err != nil {
+		t.Fatalf("AllScopes: %v", err)
+	}
+	want := map[string]bool{"": false, domain.ForkScope(orgA): false}
+	for _, sc := range scopes {
+		if _, ok := want[sc.OrgID]; ok {
+			want[sc.OrgID] = true
+		}
+	}
+	for scope, seen := range want {
+		if !seen {
+			t.Fatalf("scope %q was not provisioned; scopes = %+v", scope, scopes)
+		}
 	}
 }

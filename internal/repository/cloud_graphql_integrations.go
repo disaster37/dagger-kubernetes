@@ -212,8 +212,13 @@ func (o *graphqlOrg) Checks(ctx context.Context, args struct {
 	if err != nil {
 		return nil, err
 	}
+	// SEC-001: a machine credential is limited to its own repo (and, for a fork
+	// run, its own run) regardless of the repos argument it sends.
 	nodes := make([]*graphqlCheckCommit, 0, len(rows))
 	for _, rec := range rows {
+		if !machineRecordVisible(ctx, rec.Repo, rec.ID) {
+			continue
+		}
 		if args.Repos != nil && len(*args.Repos) > 0 && !repoFilterMatches(*args.Repos, rec.Repo) {
 			continue
 		}
@@ -275,6 +280,9 @@ func (o *graphqlOrg) ModuleChecks(ctx context.Context, args struct {
 	}
 	out := make([]*graphqlCheckCommit, 0)
 	for _, rec := range rows {
+		if !machineRecordVisible(ctx, rec.Repo, rec.ID) {
+			continue
+		}
 		if !sameNormalizedRepo(canonicalCheckModuleRef(rec), target) {
 			continue
 		}

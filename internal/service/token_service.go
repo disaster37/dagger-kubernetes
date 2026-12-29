@@ -67,7 +67,8 @@ func (s *TokenService) Generate(ctx context.Context, userID string) (string, *do
 }
 
 // GenerateFor issues a token with a dynamic prefix for a synthetic subject
-// (used for org-scoped dag_<org>_ tokens). The plaintext is returned once.
+// (used for the trusted engine token dge_<org>_, which only ever lives in a
+// trusted engine pod). The plaintext is returned once.
 func (s *TokenService) GenerateFor(ctx context.Context, subject, prefix string) (string, *domain.APIToken, error) {
 	if s.sealerErr != nil {
 		return "", nil, fmt.Errorf("encrypt token: %w", s.sealerErr)

@@ -135,6 +135,11 @@ func (r *graphqlRoot) Trace(ctx context.Context, args struct {
 	if orgID == "" || !r.canAccessOrg(ctx, id, orgID) {
 		return nil, nil
 	}
+	// SEC-001: a repository-bound machine credential cannot read a trace from
+	// another repository, even by guessing its ID.
+	if bound := machineRepoBinding(ctx); bound != "" && !domain.EqualRepoSlug(m.CIRepo, bound) {
+		return nil, nil
+	}
 	tr := &graphqlTrace{meta: m, sender: r.usernameFor(ctx, m.UserID)}
 	return tr, nil
 }
@@ -213,11 +218,16 @@ func (o *graphqlOrg) Traces(ctx context.Context, args struct {
 		return nil, err
 	}
 
-	rows, err := o.root.traces.List(ctx, &domain.TraceFilter{
+	filter := &domain.TraceFilter{
 		OrgID:             o.org.ID,
 		IncludeUnassigned: true,
 		Limit:             domain.MaxTraceLimit,
-	})
+	}
+	// SEC-001: a repository-bound machine credential only sees its own repo.
+	if bound := machineRepoBinding(ctx); bound != "" {
+		filter.CIRepo = bound
+	}
+	rows, err := o.root.traces.List(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -225,6 +235,18 @@ func (o *graphqlOrg) Traces(ctx context.Context, args struct {
 	filtered, err := o.applyTraceFilter(ctx, rows, args.Filter, page.afterTime)
 	if err != nil {
 		return nil, err
+	}
+	// The repository filter is a substring match; keep only exact bindings so a
+	// repository-bound credential never sees a neighbour whose slug merely
+	// contains its own.
+	if bound := machineRepoBinding(ctx); bound != "" {
+		kept := filtered[:0]
+		for _, row := range filtered {
+			if domain.EqualRepoSlug(row.CIRepo, bound) {
+				kept = append(kept, row)
+			}
+		}
+		filtered = kept
 	}
 	if sortMode == "DURATION" {
 		sortTracesByDuration(filtered)
@@ -393,11 +415,16 @@ func sortTracesByDuration(rows []*domain.TraceListResult) {
 // Org.LastUserTrace returns the caller's most recent trace in the org (or the
 // newest org trace when the caller has none).
 func (o *graphqlOrg) LastUserTrace(ctx context.Context) (*graphqlTrace, error) {
-	rows, err := o.root.traces.List(ctx, &domain.TraceFilter{
+	filter := &domain.TraceFilter{
 		OrgID:             o.org.ID,
 		IncludeUnassigned: true,
 		Limit:             domain.MaxTraceLimit,
-	})
+	}
+	// SEC-001: a repository-bound machine credential only sees its own repo.
+	if bound := machineRepoBinding(ctx); bound != "" {
+		filter.CIRepo = bound
+	}
+	rows, err := o.root.traces.List(ctx, filter)
 	if err != nil || len(rows) == 0 {
 		return nil, nil
 	}

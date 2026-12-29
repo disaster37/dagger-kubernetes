@@ -368,3 +368,49 @@ func TestJobArgsCarryWorkflowPaths(t *testing.T) {
 		t.Fatalf("args missing configured workflow path: %v", args)
 	}
 }
+
+// TestK8sJobRunnerForkRunCarriesNoCloneToken proves SEC-003's post-approval
+// credential scrub: a fork run's job Secret carries the per-run credential and
+// no forge/org clone token at all, while a trusted run still receives one.
+func TestK8sJobRunnerForkRunCarriesNoCloneToken(t *testing.T) {
+	cases := []struct {
+		name      string
+		isFork    bool
+		cloneTok  string
+		wantClone bool
+	}{
+		{name: "fork run has no clone token", isFork: true, cloneTok: "", wantClone: false},
+		{name: "trusted run keeps its clone token", isFork: false, cloneTok: "forge-clone-token", wantClone: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := fake.NewSimpleClientset()
+			r := NewK8sJobRunner(cs, "ns", "runner:latest", time.Minute, "https://example.com", "", "")
+			spec := &domain.CheckRunSpec{
+				ID: "check-fork-" + refHash(tc.name), OrgID: "acme", ProjectID: "proj", SourceID: "src-1",
+				Provider: domain.ForgeGitHub, Repo: "acme/repo", SHA: "abc", Ref: "refs/heads/feat",
+				Token: "run-credential", RunToken: "run-credential", CloneToken: tc.cloneTok,
+				CloneURL: "https://github.com/fork/repo.git", IsFork: tc.isFork,
+			}
+			if err := r.Run(context.Background(), spec); err != nil {
+				t.Fatal(err)
+			}
+			secret, err := cs.CoreV1().Secrets("ns").Get(context.Background(), "check-env-"+refHash(spec.ID), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotToken, hasToken := secret.StringData["GIT_CLONE_TOKEN"]
+			if hasToken != tc.wantClone {
+				t.Fatalf("GIT_CLONE_TOKEN present = %v, want %v (value=%q)", hasToken, tc.wantClone, gotToken)
+			}
+			if secret.StringData["DAGGER_RUN_TOKEN"] != "run-credential" {
+				t.Fatalf("DAGGER_RUN_TOKEN = %q, want the per-run credential", secret.StringData["DAGGER_RUN_TOKEN"])
+			}
+			for _, value := range secret.StringData {
+				if strings.HasPrefix(value, "dag_") || strings.HasPrefix(value, "dge_") {
+					t.Fatalf("job Secret must never carry a long-lived org credential: %q", value)
+				}
+			}
+		})
+	}
+}

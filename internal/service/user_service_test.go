@@ -22,7 +22,7 @@ func TestUserServiceCreateAndAuthenticate(t *testing.T) {
 	svc := newUserService(t)
 	ctx := context.Background()
 
-	u, err := svc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, err := svc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestUserServiceAuthenticateFailures(t *testing.T) {
 		t.Fatalf("unknown user: %v, want ErrInvalidCredential", err)
 	}
 
-	svc.Create(ctx, "bob", "password123", domain.RoleUser)
+	svc.Create(ctx, CreateUserParams{Username: "bob", Password: "password123", Role: domain.RoleUser})
 	if _, err := svc.Authenticate(ctx, "bob", "wrong"); err != domain.ErrInvalidCredential {
 		t.Fatalf("wrong password: %v, want ErrInvalidCredential", err)
 	}
@@ -80,7 +80,7 @@ func TestUserServiceValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := svc.Create(ctx, tc.username, tc.password, tc.role); err == nil {
+			if _, err := svc.Create(ctx, CreateUserParams{Username: tc.username, Password: tc.password, Role: tc.role}); err == nil {
 				t.Fatal("expected validation error")
 			}
 		})
@@ -90,8 +90,8 @@ func TestUserServiceValidation(t *testing.T) {
 func TestUserServiceDuplicateUsername(t *testing.T) {
 	svc := newUserService(t)
 	ctx := context.Background()
-	svc.Create(ctx, "alice", "password123", domain.RoleUser)
-	if _, err := svc.Create(ctx, "Alice", "password123", domain.RoleUser); err == nil {
+	svc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
+	if _, err := svc.Create(ctx, CreateUserParams{Username: "Alice", Password: "password123", Role: domain.RoleUser}); err == nil {
 		t.Fatal("expected duplicate error")
 	}
 }
@@ -100,7 +100,7 @@ func TestUserServiceCRUD(t *testing.T) {
 	svc := newUserService(t)
 	ctx := context.Background()
 
-	u, _ := svc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := svc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 
 	updated, err := svc.UpdateRole(ctx, u.ID, domain.RoleAdmin)
 	if err != nil {
@@ -151,7 +151,7 @@ func TestUserServiceCRUD(t *testing.T) {
 
 	// Add a second active administrator so the last-admin guard does not reject
 	// the delete (u was promoted above).
-	if _, err := svc.Create(ctx, "root", "password123", domain.RoleAdmin); err != nil {
+	if _, err := svc.Create(ctx, CreateUserParams{Username: "root", Password: "password123", Role: domain.RoleAdmin}); err != nil {
 		t.Fatalf("create second admin: %v", err)
 	}
 	if err := svc.Delete(ctx, "", u.ID); err != nil {
@@ -171,7 +171,7 @@ func TestUserServiceEnsureOAuthUserCollision(t *testing.T) {
 	ctx := context.Background()
 
 	// Pre-create a user named "ghuser" so the OAuth user must suffix.
-	svc.Create(ctx, "ghuser", "password123", domain.RoleUser)
+	svc.Create(ctx, CreateUserParams{Username: "ghuser", Password: "password123", Role: domain.RoleUser})
 
 	u1, created1, err := svc.EnsureOAuthUser(ctx, "github", "1", "ghuser")
 	if err != nil {
@@ -221,7 +221,7 @@ func TestUserServiceCreateAutoAssignDefault(t *testing.T) {
 		t.Fatalf("create default group: %v", err)
 	}
 
-	u, err := usvc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, err := usvc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -251,7 +251,7 @@ func TestUserServiceCreateNoDefaultGroup(t *testing.T) {
 	ctx := context.Background()
 
 	// Do NOT create a "default" group.
-	u, err := usvc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, err := usvc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -294,7 +294,7 @@ func TestUserServiceIncrementTokenVersion(t *testing.T) {
 	svc := newUserService(t)
 	ctx := context.Background()
 
-	u, err := svc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, err := svc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -331,7 +331,7 @@ func TestUserServicePasswordChangeBumpsTokenVersion(t *testing.T) {
 	svc := newUserService(t)
 	ctx := context.Background()
 
-	u, err := svc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, err := svc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}

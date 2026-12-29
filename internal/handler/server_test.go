@@ -147,25 +147,6 @@ func TestHandleEnginesBadVersion(t *testing.T) {
 	}
 }
 
-func TestHandleMetricsProxyNoVictora(t *testing.T) {
-	s, bearer := newTestServer(t)
-	e := newTestEngine(s)
-	e.GET("/api/v1/metrics", s.handleMetricsProxy)
-
-	resp := ut.PerformRequest(e, "GET", "/api/v1/metrics", nil, ut.Header{Key: "Authorization", Value: bearer})
-	if resp.Result().StatusCode() != http.StatusOK {
-		t.Fatalf("expected 200, got %d", resp.Result().StatusCode())
-	}
-
-	var help map[string]interface{}
-	if err := json.Unmarshal(resp.Result().Body(), &help); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if help["fleet"] == nil {
-		t.Fatal("expected fleet endpoint in help response")
-	}
-}
-
 func TestWriteError(t *testing.T) {
 	e := route.NewEngine(config.NewOptions(nil))
 	e.GET("/test-error", func(ctx context.Context, c *app.RequestContext) {
@@ -231,7 +212,7 @@ func TestHandleOTelBodyLimit(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer collector.Close()
-	s.otelProxy = s.newHertzProxy(collector.URL, nil, "collector")
+	s.otelProxy = s.newHertzProxy(collector.URL, nil)
 	s.cfg.OTelMaxBodyBytes = 1024
 
 	e := route.NewEngine(config.NewOptions(nil))

@@ -95,7 +95,7 @@ func newTestEnvFull(t *testing.T, guard *secguard.Guard, corsOrigins []string) *
 	jwtSvc := service.NewJWTService([]byte("test-secret-32-bytes-long-enough!!"), 15*time.Minute, 168*time.Hour)
 
 	// Bootstrap an admin user so admin routes work in tests.
-	admin, err := usersSvc.Create(context.Background(), "admin", "password123", domain.RoleAdmin)
+	admin, err := usersSvc.Create(context.Background(), service.CreateUserParams{Username: "admin", Password: "password123", Role: domain.RoleAdmin})
 	if err != nil {
 		t.Fatalf("bootstrap admin: %v", err)
 	}
@@ -176,7 +176,7 @@ func newTestEnvFull(t *testing.T, guard *secguard.Guard, corsOrigins []string) *
 		},
 		HistoryPurger:      &stubHistoryPurger{result: &domain.HistoryPurgeResult{}},
 		StatusProvider:     &stubStatusProvider{status: &domain.PlatformStatus{State: domain.ServiceOK, Services: []domain.ServiceStatus{}}},
-		Connect:            connectSvc.WithOrgService(orgsSvc),
+		Connect:            connectSvc,
 		LiveHub:            liveHub,
 		Lifecycle:          pipelineLifecycle,
 		LeaderInfo:         store,
@@ -219,7 +219,7 @@ func (e *testEnv) loginAsAdmin(t *testing.T) string {
 // returns the bearer header.
 func (e *testEnv) createUserAndToken(t *testing.T) (string, *domain.User) {
 	t.Helper()
-	u, err := e.users.Create(context.Background(), "alice", "password123", domain.RoleUser)
+	u, err := e.users.Create(context.Background(), service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}

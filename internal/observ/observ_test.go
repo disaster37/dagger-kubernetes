@@ -156,6 +156,46 @@ func TestNewMetricsRegisters(t *testing.T) {
 	}
 }
 
+// TestControlConnectionsInUsePerListener pins the SEC-004 in-use gauge: it is
+// registered, carries the listener label, and reports the public and internal
+// control listeners independently.
+func TestControlConnectionsInUsePerListener(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewMetrics(reg)
+
+	m.ControlConnectionsInUse.WithLabelValues("public").Set(2)
+	m.ControlConnectionsInUse.WithLabelValues("internal").Set(1)
+
+	fam, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	var found bool
+	for _, f := range fam {
+		if f.GetName() != "dagger_kubernetes_control_connections_in_use" {
+			continue
+		}
+		found = true
+		got := map[string]float64{}
+		for _, metric := range f.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "listener" {
+					got[label.GetValue()] = metric.GetGauge().GetValue()
+				}
+			}
+		}
+		if got["public"] != 2 {
+			t.Fatalf("public in-use gauge = %v, want 2", got["public"])
+		}
+		if got["internal"] != 1 {
+			t.Fatalf("internal in-use gauge = %v, want 1", got["internal"])
+		}
+	}
+	if !found {
+		t.Fatal("dagger_kubernetes_control_connections_in_use metric not registered")
+	}
+}
+
 func TestNewMetricsNilRegistry(t *testing.T) {
 	m := NewMetrics(nil)
 	// Counters must still be usable without registration (no panic).

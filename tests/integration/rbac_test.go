@@ -50,7 +50,7 @@ func newRBACEnv(t *testing.T) *rbacEnv {
 	jwtSvc := service.NewJWTService([]byte("rbac-integration-secret-32-bytes!"), 15*time.Minute, 168*time.Hour)
 
 	// Bootstrap admin + API token.
-	admin, _ := usersSvc.Create(context.Background(), "admin", "password123", domain.RoleAdmin)
+	admin, _ := usersSvc.Create(context.Background(), service.CreateUserParams{Username: "admin", Password: "password123", Role: domain.RoleAdmin})
 	adminToken, _, _ := tokensSvc.Generate(context.Background(), admin.ID)
 
 	authSvc := service.NewAuthService(usersSvc, groupRepo, tokensSvc, jwtSvc, nil, logger)
@@ -137,7 +137,7 @@ func TestRBACQuotaAndVisibility(t *testing.T) {
 	}
 
 	// Create a user + membership.
-	u, err := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, err := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestRBACQuotaAndVisibility(t *testing.T) {
 
 	// Non-member gets 404 on detail (authorizeTrace fail-closed, before any
 	// backend lookup).
-	other, _ := env.users.Create(ctx, "bob", "password123", domain.RoleUser)
+	other, _ := env.users.Create(ctx, service.CreateUserParams{Username: "bob", Password: "password123", Role: domain.RoleUser})
 	otherToken, _, _ := env.tokens.Generate(ctx, other.ID)
 	otherBearer := "Bearer " + otherToken
 	if code := getTrace(t, env.baseURL, otherBearer, "aa11bb22cc33dd44ee55ff6600112233"); code != http.StatusNotFound {
@@ -219,7 +219,7 @@ func TestRBACNoGroupsForbidden(t *testing.T) {
 	env := newRBACEnv(t)
 	ctx := context.Background()
 
-	u, _ := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	token, _, _ := env.tokens.Generate(ctx, u.ID)
 	bearer := "Bearer " + token
 
@@ -256,7 +256,7 @@ func TestTraceDetailIncludesUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create group: %v", err)
 	}
-	u, err := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, err := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}

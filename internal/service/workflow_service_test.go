@@ -132,7 +132,8 @@ func (f *fakeEnvRepo) Delete(context.Context, string, string) error { return nil
 func newWorkflowServiceForTest(t *testing.T, wf *domain.Workflow, runner *fakeWorkflowRunner, envs *fakeEnvRepo) (*WorkflowService, *fakeWorkflowRepo) {
 	t.Helper()
 	repo := newFakeWorkflowRepo()
-	svc := NewWorkflowService(repo, envs, nil, nil, nil, &fakeWorkflowParser{wf: wf}, &fakeEvaluator{}, &fakeArtifactStore{}, runner, nil, WorkflowServiceConfig{DefaultTimeout: 0, MaxParallel: 1}, logrus.New())
+	svc := NewWorkflowService(repo, envs, nil, nil, nil, &fakeWorkflowParser{wf: wf}, &fakeEvaluator{}, &fakeArtifactStore{}, runner, nil, WorkflowServiceConfig{DefaultTimeout: 0, MaxParallel: 1}, logrus.New()).
+		WithScopedCredentials(newMemScopedCreds(), 0)
 	return svc, repo
 }
 
@@ -177,7 +178,8 @@ func TestWorkflowServiceStart(t *testing.T) {
 }
 
 func TestEnsureRunTokenReMintPreservesPreviousHash(t *testing.T) {
-	svc := NewWorkflowService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, WorkflowServiceConfig{}, logrus.New())
+	svc := NewWorkflowService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, WorkflowServiceConfig{}, logrus.New()).
+		WithScopedCredentials(newMemScopedCreds(), 0)
 	oldToken, oldHash := newRunToken()
 	run := &domain.WorkflowRun{ID: "run-1", RunTokenHash: oldHash}
 
@@ -429,5 +431,127 @@ func TestWorkflowServiceDisabledGatesRunCreation(t *testing.T) {
 	}
 	if runner.calls != 0 {
 		t.Fatalf("disabled service must not dispatch: calls=%d", runner.calls)
+	}
+}
+
+// TestWorkflowRunCredentialDiesAtTerminalCompletion pins the workflow half of
+// the per-run credential model: once every job of a run is terminal, the
+// credential is revoked and both stored callback-token hashes are cleared, so
+// no callback path can mutate or keep using the terminal run. Removing the
+// terminal revocation (or the hash clearing) fails this.
+func TestWorkflowRunCredentialDiesAtTerminalCompletion(t *testing.T) {
+	wf := &domain.Workflow{
+		Name: "release",
+		Jobs: map[string]domain.WorkflowJob{"build": {Call: "build"}},
+	}
+	runner := &fakeWorkflowRunner{}
+	scoped := newMemScopedCreds()
+	repo := newFakeWorkflowRepo()
+	svc := NewWorkflowService(repo, &fakeEnvRepo{envs: map[string]*domain.Environment{}}, nil, nil, nil, &fakeWorkflowParser{wf: wf}, &fakeEvaluator{}, &fakeArtifactStore{}, runner, nil, WorkflowServiceConfig{DefaultTimeout: 0, MaxParallel: 1}, logrus.New()).
+		WithScopedCredentials(scoped, 0)
+	ctx := context.Background()
+
+	run, err := svc.Start(ctx, StartWorkflowInput{
+		Workflow: wf, OrgID: "acme", ProjectID: "p1", SHA: "sha", Ref: "refs/heads/main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := runner.specs[0].RunToken
+	if token == "" {
+		t.Fatal("workflow dispatch must mint a per-run credential")
+	}
+	if _, err := scoped.GetByHash(ctx, HashRunCredential(token)); err != nil {
+		t.Fatalf("credential unresolvable after start: %v", err)
+	}
+
+	// Completing the only job makes the run terminal: the credential must die
+	// with it and the callback-token hashes must be cleared.
+	if _, err := svc.CompleteJob(ctx, run.ID, "build", map[string]string{"out": "ok"}, nil, ""); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+	if _, err := scoped.GetByHash(ctx, HashRunCredential(token)); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("credential survived terminal workflow completion: %v", err)
+	}
+	if n := scoped.deleteCalls(run.ID); n != 1 {
+		t.Fatalf("revocations for the run = %d, want exactly 1", n)
+	}
+	stored, err := svc.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if stored.Status != "success" {
+		t.Fatalf("terminal status = %s, want success", stored.Status)
+	}
+	if stored.RunTokenHash != "" || stored.PreviousRunTokenHash != "" {
+		t.Fatal("terminal workflow run must not retain callback-token hashes")
+	}
+}
+
+// TestFailFastRunKeepsCredentialWhileJobsInFlight pins the workflow analogue
+// of the RecordLoad hotfix: a fail-fast "failed" run may still have
+// independent jobs in flight, and their callback credential must survive
+// until EVERY job is terminal. Revoking on run.Status alone would lock a
+// legitimate job out of its own completion.
+func TestFailFastRunKeepsCredentialWhileJobsInFlight(t *testing.T) {
+	wf := &domain.Workflow{
+		Name: "matrix",
+		Jobs: map[string]domain.WorkflowJob{
+			"build": {Call: "build"},
+			"test":  {Call: "test"}, // independent of build
+		},
+	}
+	runner := &fakeWorkflowRunner{}
+	scoped := newMemScopedCreds()
+	repo := newFakeWorkflowRepo()
+	svc := NewWorkflowService(repo, &fakeEnvRepo{envs: map[string]*domain.Environment{}}, nil, nil, nil, &fakeWorkflowParser{wf: wf}, &fakeEvaluator{}, &fakeArtifactStore{}, runner, nil, WorkflowServiceConfig{DefaultTimeout: 0, MaxParallel: 1}, logrus.New()).
+		WithScopedCredentials(scoped, 0)
+	ctx := context.Background()
+
+	run, err := svc.Start(ctx, StartWorkflowInput{
+		Workflow: wf, OrgID: "acme", ProjectID: "p1", SHA: "sha", Ref: "refs/heads/main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.specs) != 2 {
+		t.Fatalf("dispatched jobs = %d, want 2", len(runner.specs))
+	}
+	token := runner.specs[0].RunToken
+	if token == "" {
+		t.Fatal("workflow dispatch must mint a per-run credential")
+	}
+
+	// build fails while test is still running: the run status is already
+	// "failed" (fail-fast), but test's callback credential must survive.
+	failed, err := svc.CompleteJob(ctx, run.ID, "build", nil, nil, "boom")
+	if err != nil {
+		t.Fatalf("complete build: %v", err)
+	}
+	if failed.Status != "failed" {
+		t.Fatalf("fail-fast status = %s, want failed", failed.Status)
+	}
+	if _, err := scoped.GetByHash(ctx, HashRunCredential(token)); err != nil {
+		t.Fatalf("credential revoked while a job is still in flight: %v", err)
+	}
+	stored, err := svc.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.RunTokenHash == "" {
+		t.Fatal("callback-token hash cleared while a job is still in flight")
+	}
+
+	// The last in-flight job can still report; only then does the credential
+	// die with the now fully terminal run.
+	done, err := svc.CompleteJob(ctx, run.ID, "test", map[string]string{"out": "ok"}, nil, "")
+	if err != nil {
+		t.Fatalf("complete test: %v", err)
+	}
+	if done.Status != "failed" {
+		t.Fatalf("terminal status = %s, want failed", done.Status)
+	}
+	if _, err := scoped.GetByHash(ctx, HashRunCredential(token)); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("credential survived a fully terminal run: %v", err)
 	}
 }

@@ -835,7 +835,7 @@ func newOIDCServiceStub(t *testing.T, cfg *domain.OAuthConfig) (*OIDCOAuthServic
 func seedOIDCUser(t *testing.T, svc *OIDCOAuthService, cred *goauthoauth.Credential) *domain.User {
 	t.Helper()
 	ctx := context.Background()
-	u, err := svc.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, err := svc.users.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}

@@ -185,7 +185,7 @@ func TestOAuthCompleteUsernameCollision(t *testing.T) {
 	ctx := context.Background()
 
 	// Pre-create a user named "ghuser".
-	usvc.Create(ctx, "ghuser", "password123", domain.RoleUser)
+	usvc.Create(ctx, CreateUserParams{Username: "ghuser", Password: "password123", Role: domain.RoleUser})
 
 	_, _, u, err := svc.Complete(ctx, "code")
 	if err != nil {

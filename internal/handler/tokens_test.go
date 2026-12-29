@@ -9,6 +9,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/ut"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
+	"github.com/disaster/dagger-kubernetes/internal/service"
 )
 
 func TestMyTokenCreateAndMeta(t *testing.T) {
@@ -40,7 +41,7 @@ func TestMyTokenMetaMissing(t *testing.T) {
 	e := newAuthEngine(env.server)
 
 	// Create a user but log in via JWT (no API token).
-	u, _ := env.users.Create(context.Background(), "alice", "password123", domain.RoleUser)
+	u, _ := env.users.Create(context.Background(), service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	access, _, _, _ := env.auth.Login(context.Background(), "alice", "password123")
 	bearer := "Bearer " + access
 	_ = u
@@ -55,7 +56,7 @@ func TestMyTokenCreateFromJWT(t *testing.T) {
 	env := newTestEnv(t)
 	e := newAuthEngine(env.server)
 
-	env.users.Create(context.Background(), "alice", "password123", domain.RoleUser)
+	env.users.Create(context.Background(), service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	access, _, _, _ := env.auth.Login(context.Background(), "alice", "password123")
 	bearer := "Bearer " + access
 

@@ -87,3 +87,4 @@ the decision.
 | 077  | [External PR approval tag and webhook rate limiting](ADR-077-external-pr-approval-tag.md) |
 | 078  | [Dagger v1.0.0 compatibility — changelog support matrix (beta.30 → v1.0.0)](ADR-078-dagger-changelog-support-matrix-beta30-1.0.0.md) |
 | 079  | [Image cache TTL garbage collector (usage-tracked automatic prune)](ADR-079-image-cache-ttl-gc.md) |
+| 080  | [Internet-exposure security resolutions (SEC-001 … SEC-007)](ADR-080-internet-exposure-security-resolutions.md) |

@@ -1,5 +1,18 @@
 # ADR-076: Remote-CI telemetry provisioning
 
+> **Revision (2026-12-28, ADR-080 / SEC-001, plan §4.5):** **automatic token
+> distribution is removed.** Provisioning no longer mints a credential of any
+> kind and never calls the GitHub Actions secrets API: it writes only the two
+> non-secret variables `DAGGER_KUBERNETES_URL` and `DAGGER_KUBERNETES_ORG`
+> (OTLP export settings are generated in the workflow snippet). A telemetry
+> service account (`dct_`, scope `telemetry`, bound to an explicit repository
+> allowlist) is created by an administrator, and its token is placed **manually**
+> in the repository's Actions secret `DAGGER_TELEMETRY_TOKEN`. Repositories
+> provisioned before this change hold the legacy `DAGGER_KUBERNETES_TOKEN`
+> secret; run `Deprovision` (or delete it at the forge) after revoking the old
+> `dag_` token.
+
+
 ## Status
 Accepted
 

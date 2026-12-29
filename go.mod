@@ -26,6 +26,7 @@ require (
 	github.com/subosito/gotenv v1.6.0
 	github.com/tidwall/gjson v1.14.4
 	github.com/urfave/cli/v2 v2.27.7
+	github.com/vektah/gqlparser/v2 v2.5.21
 	go.etcd.io/bbolt v1.4.3
 	go.opentelemetry.io/proto/otlp v1.5.0
 	golang.org/x/crypto v0.57.0

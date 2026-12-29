@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
-	"strings"
 	"sync"
 	"time"
 
@@ -263,14 +262,21 @@ func (q *QuotaService) CheckEngineAccess(ctx context.Context, orgID string, id *
 	if err != nil {
 		return warning, err
 	}
-	if len(gs) == 0 && id.OrgID != "" && strings.HasPrefix(id.UserID, "org:") {
+	// A machine credential pinned to one organization (a per-run credential or a
+	// service account) has no group membership of its own: it is an org-level
+	// principal, so every group in the organization contributes its
+	// max_runner_sessions budget and an org without groups imposes no per-group
+	// ceiling (SEC-001: the org-wide org token that used to play this role was
+	// removed).
+	orgPinned := id.OrgID != "" && id.IsMachineCredential()
+	if len(gs) == 0 && orgPinned {
 		gs, err = q.groups.ListByOrg(ctx, orgID)
 		if err != nil {
 			return warning, err
 		}
 	}
 	if len(gs) == 0 {
-		if id.OrgID != "" && strings.HasPrefix(id.UserID, "org:") {
+		if orgPinned {
 			return warning, nil
 		}
 		return warning, domain.ErrNoGroups

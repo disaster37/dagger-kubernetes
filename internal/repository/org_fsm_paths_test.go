@@ -510,7 +510,7 @@ func TestFSMDeleteOrgCascadeRemovesEveryChild(t *testing.T) {
 		{kindSyncProjectWorkflowDefs, &cmdSyncProjectWorkflowDefs{OrgID: orgID, ProjectID: "p1", Defs: []*domain.WorkflowDef{{OrgID: orgID, ProjectID: "p1", Workflow: domain.Workflow{Name: "build"}}}}},
 		{kindCreateWorkflowRun, &cmdWorkflowRun{Run: domain.WorkflowRun{OrgID: orgID, ProjectID: "p1", Workflow: "build"}}},
 		{kindUpsertTraceProvision, &cmdUpsertTraceProvision{TraceID: "t1", OrgID: orgID, UserID: "u1", UpdatedAt: time.Now().UTC()}},
-		{kindUpsertToken, &cmdToken{ID: "tok", UserID: "org:" + orgID, TokenHash: "h"}},
+		{kindUpsertToken, &cmdToken{ID: "tok", UserID: "engine:" + orgID, TokenHash: "h"}},
 	}
 	for _, step := range steps {
 		if err := applyCmd(t, f, step.kind, step.payload); err != nil {

@@ -12,6 +12,17 @@ import (
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
 
+// engineTokenSubjectPrefix is the synthetic token subject of a dge_ engine
+// token: the token belongs to an organization's engine fleet, not a user.
+const engineTokenSubjectPrefix = "engine:"
+
+// OrgMembershipChecker re-checks organization membership at resolve time. A
+// service account pinned to an organization loses access the moment its
+// membership is removed.
+type OrgMembershipChecker interface {
+	IsOrgMember(ctx context.Context, orgID, userID string) (bool, error)
+}
+
 // AuthService resolves bearer tokens to identities and handles login/refresh.
 type AuthService struct {
 	users       *UserService
@@ -22,6 +33,10 @@ type AuthService struct {
 	legacy      domain.TokenValidator // nil when no tokens_file
 	logger      *logrus.Logger
 	revalidator *OAuthRevalidator // nil = revalidation disabled
+	// scoped resolves short-lived per-run credentials (nil = disabled).
+	scoped domain.ScopedCredentialRepository
+	// membership re-checks org membership for service accounts (nil = deny).
+	membership OrgMembershipChecker
 }
 
 // NewAuthService returns an AuthService. legacy may be nil when no tokens_file
@@ -44,19 +59,34 @@ func NewAuthService(
 	}
 }
 
-// SetOrgRepository wires organization lookups for org-scoped tokens.
+// SetOrgRepository wires organization lookups for org-scoped credentials.
 func (a *AuthService) SetOrgRepository(orgs domain.OrgRepository) { a.orgs = orgs }
+
+// SetScopedCredentialRepository wires the per-run credential store. Without it
+// per-run credentials never resolve.
+func (a *AuthService) SetScopedCredentialRepository(repo domain.ScopedCredentialRepository) {
+	a.scoped = repo
+}
+
+// SetOrgMembership wires the membership re-check used by service accounts.
+// Without it, service-account resolution fails closed.
+func (a *AuthService) SetOrgMembership(checker OrgMembershipChecker) { a.membership = checker }
 
 // SetOAuthRevalidator wires the OAuth membership revalidator. nil (default)
 // disables revalidation; only wired when OAuth is the configured provider.
 func (a *AuthService) SetOAuthRevalidator(r *OAuthRevalidator) { a.revalidator = r }
 
 // Resolve maps a bearer token to an Identity. Resolution order:
-// 1. empty bearer -> ErrUnauthenticated
-// 2. dct_ prefix -> API token
-// 3. JWT access token
-// 4. legacy flat-file fallback
-// 5. ErrUnauthenticated
+//  1. empty bearer -> ErrUnauthenticated
+//  2. dct_ prefix -> API token (human or service account)
+//  3. dge_ prefix -> engine token (trusted engine pods only)
+//  4. no known prefix -> per-run credential hash lookup
+//  5. JWT access token
+//  6. legacy flat-file fallback
+//
+// Prefix branches return immediately on failure so a malformed dct_/dge_
+// bearer never falls through to another method. A dag_ bearer (removed org
+// token, SEC-001) matches no branch and fails closed.
 func (a *AuthService) Resolve(ctx context.Context, bearer string) (*domain.Identity, error) {
 	if bearer == "" {
 		return nil, domain.ErrUnauthenticated
@@ -71,27 +101,18 @@ func (a *AuthService) Resolve(ctx context.Context, bearer string) (*domain.Ident
 		return a.identityForUser(ctx, tok.UserID, domain.AuthAPIToken, 0)
 	}
 
-	if _, ok := ParseOrgToken(bearer); ok {
-		tok, err := a.tokens.Validate(ctx, bearer)
-		if err != nil {
-			a.logger.WithError(err).Debug("org token validate failed")
-			return nil, domain.ErrUnauthenticated
+	if strings.HasPrefix(bearer, "dge_") {
+		return a.resolveEngineToken(ctx, bearer)
+	}
+
+	// Per-run credentials carry no prefix. A JWT is dot-separated, so the
+	// store lookup is skipped for anything that looks like one.
+	if !strings.Contains(bearer, ".") {
+		if id, err := a.resolveScopedCredential(ctx, bearer); err != nil {
+			return nil, err
+		} else if id != nil {
+			return id, nil
 		}
-		orgID, found := strings.CutPrefix(tok.UserID, "org:")
-		if !found || orgID == "" || a.orgs == nil {
-			return nil, domain.ErrUnauthenticated
-		}
-		org, err := a.orgs.Get(ctx, orgID)
-		if err != nil {
-			return nil, domain.ErrUnauthenticated
-		}
-		return &domain.Identity{
-			UserID:   tok.UserID,
-			Username: org.Name,
-			Role:     domain.RoleUser,
-			Method:   domain.AuthAPIToken,
-			OrgID:    org.ID,
-		}, nil
 	}
 
 	if claims, err := a.jwt.ParseAccess(bearer); err == nil {
@@ -111,6 +132,59 @@ func (a *AuthService) Resolve(ctx context.Context, bearer string) (*domain.Ident
 
 	a.logger.Debug("unauthenticated: no matching credential")
 	return nil, domain.ErrUnauthenticated
+}
+
+// resolveEngineToken maps a dge_ engine token to an org-scoped engine identity.
+// Engine tokens belong to an organization's trusted engine fleet: they carry an
+// OrgID but no user, and their route allowlist is limited to the engine cache
+// and OTLP ingest endpoints.
+func (a *AuthService) resolveEngineToken(ctx context.Context, bearer string) (*domain.Identity, error) {
+	tok, err := a.tokens.Validate(ctx, bearer)
+	if err != nil {
+		a.logger.WithError(err).Debug("engine token validate failed")
+		return nil, domain.ErrUnauthenticated
+	}
+	orgID, found := strings.CutPrefix(tok.UserID, engineTokenSubjectPrefix)
+	if !found || orgID == "" || a.orgs == nil {
+		return nil, domain.ErrUnauthenticated
+	}
+	org, err := a.orgs.Get(ctx, orgID)
+	if err != nil {
+		return nil, domain.ErrUnauthenticated
+	}
+	return &domain.Identity{
+		Username: fmt.Sprintf("%s%s", engineTokenSubjectPrefix, org.Name),
+		Role:     domain.RoleUser,
+		Method:   domain.AuthEngineToken,
+		OrgID:    org.ID,
+		Repo:     "",
+	}, nil
+}
+
+// resolveScopedCredential looks up a per-run credential by hash. Unknown or
+// expired credentials return (nil, nil) so the caller can continue down the
+// chain; an operational store failure is propagated.
+func (a *AuthService) resolveScopedCredential(ctx context.Context, bearer string) (*domain.Identity, error) {
+	if a.scoped == nil {
+		return nil, nil
+	}
+	cred, err := a.scoped.GetByHash(ctx, HashRunCredential(bearer))
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("resolve run credential: %w", err)
+	}
+	return &domain.Identity{
+		Username:  fmt.Sprintf("run:%s", cred.RunID),
+		Role:      domain.RoleUser,
+		Method:    domain.AuthRunCredential,
+		OrgID:     cred.OrgID,
+		RunID:     cred.RunID,
+		RunKind:   cred.Kind,
+		Repo:      cred.Repo,
+		IsForkRun: cred.IsFork,
+	}, nil
 }
 
 // identityForUser loads a fresh user + group membership from the DB (claims
@@ -144,6 +218,9 @@ func (a *AuthService) identityForUser(ctx context.Context, userID string, method
 		}).Debug("stale jwt token version; session revoked")
 		return nil, domain.ErrSessionRevoked
 	}
+	if u.IsServiceAccount() {
+		return a.serviceAccountIdentity(ctx, u, method)
+	}
 	gids, err := a.loadAuthorizedGroups(ctx, u)
 	if err != nil {
 		return nil, err
@@ -154,6 +231,53 @@ func (a *AuthService) identityForUser(ctx context.Context, userID string, method
 		Role:     u.Role,
 		GroupIDs: gids,
 		Method:   method,
+	}, nil
+}
+
+// serviceAccountIdentity builds the identity of an explicit least-privilege
+// service account. ResolveForIdentity pins id.OrgID without a membership check,
+// so membership is re-checked here: removing the account from its assigned
+// organization revokes access immediately. Every failure is a deny.
+func (a *AuthService) serviceAccountIdentity(ctx context.Context, u *domain.User, method domain.AuthMethod) (*domain.Identity, error) {
+	if u.AssignedOrgID == "" || a.orgs == nil || a.membership == nil {
+		a.logger.WithField("user_id", u.ID).Warn("service account has no assigned organization or resolver")
+		return nil, domain.ErrUnauthenticated
+	}
+	if _, err := domain.ParseServiceScope(u.ServiceScope); err != nil {
+		a.logger.WithError(err).WithField("user_id", u.ID).Warn("service account has an invalid scope")
+		return nil, domain.ErrUnauthenticated
+	}
+	org, err := a.orgs.Get(ctx, u.AssignedOrgID)
+	if err != nil {
+		a.logger.WithError(err).WithField("user_id", u.ID).Debug("service account organization missing")
+		return nil, domain.ErrUnauthenticated
+	}
+	member, err := a.membership.IsOrgMember(ctx, org.ID, u.ID)
+	if err != nil {
+		return nil, fmt.Errorf("service account membership %s: %w", u.ID, err)
+	}
+	if !member {
+		a.logger.WithFields(logrus.Fields{
+			"user_id": u.ID,
+			"org_id":  org.ID,
+		}).Debug("service account is no longer an organization member")
+		return nil, domain.ErrUnauthenticated
+	}
+	// Scope enforcement is flag-based, so a JWT session of a service account
+	// carries the same flags and is restricted to the self-service allowlist.
+	resolved := method
+	if method == domain.AuthAPIToken {
+		resolved = domain.AuthServiceAccountToken
+	}
+	return &domain.Identity{
+		UserID:       u.ID,
+		Username:     u.Username,
+		Role:         u.Role,
+		Method:       resolved,
+		OrgID:        org.ID,
+		AccountType:  u.AccountType,
+		ServiceScope: u.ServiceScope,
+		ServiceRepos: append([]string(nil), u.ServiceRepos...),
 	}, nil
 }
 

@@ -9,12 +9,17 @@ import (
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
+	"github.com/disaster/dagger-kubernetes/internal/service"
 )
 
 type userRow struct {
 	ID            string         `json:"id"`
 	Username      string         `json:"username"`
 	Role          domain.Role    `json:"role"`
+	AccountType   string         `json:"account_type,omitempty"`
+	ServiceScope  string         `json:"service_scope,omitempty"`
+	ServiceRepos  []string       `json:"service_repos,omitempty"`
+	AssignedOrgID string         `json:"assigned_org_id,omitempty"`
 	OAuthProvider string         `json:"oauth_provider,omitempty"`
 	OAuthGroups   []string       `json:"oauth_groups,omitempty"`
 	Groups        []groupSummary `json:"groups"`
@@ -33,13 +38,20 @@ type tokenMeta struct {
 }
 
 type createUserRequest struct {
-	Username string      `json:"username"`
-	Password string      `json:"password"`
-	Role     domain.Role `json:"role"`
+	Username      string      `json:"username"`
+	Password      string      `json:"password"`
+	Role          domain.Role `json:"role"`
+	AccountType   string      `json:"account_type"`
+	ServiceScope  string      `json:"service_scope"`
+	ServiceRepos  []string    `json:"service_repos"`
+	AssignedOrgID string      `json:"assigned_org_id"`
 }
 
 type updateUserRequest struct {
-	Role domain.Role `json:"role"`
+	Role          domain.Role `json:"role"`
+	ServiceScope  string      `json:"service_scope"`
+	ServiceRepos  []string    `json:"service_repos"`
+	AssignedOrgID string      `json:"assigned_org_id"`
 }
 
 type resetPasswordRequest struct {
@@ -77,7 +89,15 @@ func (s *Server) handleUserCreate(ctx context.Context, c *app.RequestContext) {
 	if !decodeBody(c, &req) {
 		return
 	}
-	u, err := s.users.Create(ctx, req.Username, req.Password, req.Role)
+	u, err := s.users.Create(ctx, service.CreateUserParams{
+		Username:      req.Username,
+		Password:      req.Password,
+		Role:          req.Role,
+		AccountType:   req.AccountType,
+		ServiceScope:  req.ServiceScope,
+		ServiceRepos:  req.ServiceRepos,
+		AssignedOrgID: req.AssignedOrgID,
+	})
 	if err != nil {
 		s.writeServiceError(c, err)
 		return
@@ -96,11 +116,31 @@ func (s *Server) handleUserGet(ctx context.Context, c *app.RequestContext) {
 	c.JSON(consts.StatusOK, s.toUserRow(ctx, u))
 }
 
-// handleUserUpdate updates a user's role.
+// handleUserUpdate updates a user's role, or re-scopes a service account. The
+// account type itself is immutable: a service account is re-scoped through
+// UserService.UpdateServiceAccount, and a human account never becomes one.
 func (s *Server) handleUserUpdate(ctx context.Context, c *app.RequestContext) {
 	id := c.Param("id")
 	var req updateUserRequest
 	if !decodeBody(c, &req) {
+		return
+	}
+	current, err := s.users.Get(ctx, id)
+	if err != nil {
+		s.writeServiceError(c, err)
+		return
+	}
+	if current.IsServiceAccount() {
+		u, err := s.users.UpdateServiceAccount(ctx, id, req.ServiceScope, req.ServiceRepos, req.AssignedOrgID)
+		if err != nil {
+			s.writeServiceError(c, err)
+			return
+		}
+		c.JSON(consts.StatusOK, s.toUserRow(ctx, u))
+		return
+	}
+	if req.ServiceScope != "" || len(req.ServiceRepos) > 0 || req.AssignedOrgID != "" {
+		writeError(c, consts.StatusBadRequest, "human accounts cannot carry a service scope, service repos or an assigned organization")
 		return
 	}
 	u, err := s.users.UpdateRole(ctx, id, req.Role)
@@ -217,6 +257,10 @@ func (s *Server) toUserRow(ctx context.Context, u *domain.User) userRow {
 		ID:            u.ID,
 		Username:      u.Username,
 		Role:          u.Role,
+		AccountType:   u.AccountType,
+		ServiceScope:  u.ServiceScope,
+		ServiceRepos:  u.ServiceRepos,
+		AssignedOrgID: u.AssignedOrgID,
 		OAuthProvider: u.OAuthProvider,
 		OAuthGroups:   u.OAuthGroups,
 		CreatedAt:     formatTime(u.CreatedAt),

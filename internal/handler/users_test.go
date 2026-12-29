@@ -91,7 +91,7 @@ func TestUserGetAndUpdate(t *testing.T) {
 	ctx := context.Background()
 
 	bearer := env.loginAsAdmin(t)
-	u, _ := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 
 	resp := ut.PerformRequest(e, "GET", "/api/v1/users/"+u.ID, nil, ut.Header{Key: "Authorization", Value: bearer})
 	if resp.Result().StatusCode() != http.StatusOK {
@@ -142,7 +142,7 @@ func TestUserDelete(t *testing.T) {
 	ctx := context.Background()
 
 	bearer := env.loginAsAdmin(t)
-	u, _ := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	resp := ut.PerformRequest(e, "DELETE", "/api/v1/users/"+u.ID, nil, ut.Header{Key: "Authorization", Value: bearer})
 	if resp.Result().StatusCode() != http.StatusNoContent {
 		t.Fatalf("delete: %d, want 204", resp.Result().StatusCode())
@@ -155,7 +155,7 @@ func TestUserResetPassword(t *testing.T) {
 	ctx := context.Background()
 
 	bearer := env.loginAsAdmin(t)
-	u, _ := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	body := `{"password":"newpassword123"}`
 	resp := ut.PerformRequest(e, "PUT", "/api/v1/users/"+u.ID+"/password", &ut.Body{Body: strings.NewReader(body), Len: len(body)},
 		ut.Header{Key: "Authorization", Value: bearer},
@@ -171,7 +171,7 @@ func TestUserGroups(t *testing.T) {
 	ctx := context.Background()
 
 	bearer := env.loginAsAdmin(t)
-	u, _ := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	g, _ := env.groups.Create(ctx, env.orgID, service.GroupInput{Name: "G1", AgentAvailable: true})
 
 	body := `{"group_ids":["` + g.ID + `"]}`
@@ -194,7 +194,7 @@ func TestUserTokenMetaAdmin(t *testing.T) {
 	ctx := context.Background()
 
 	bearer := env.loginAsAdmin(t)
-	u, _ := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	env.tokens.Generate(ctx, u.ID)
 
 	resp := ut.PerformRequest(e, "GET", "/api/v1/users/"+u.ID+"/token", nil, ut.Header{Key: "Authorization", Value: bearer})
@@ -214,7 +214,7 @@ func TestUserTokenMetaMissing(t *testing.T) {
 	ctx := context.Background()
 
 	bearer := env.loginAsAdmin(t)
-	u, _ := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	resp := ut.PerformRequest(e, "GET", "/api/v1/users/"+u.ID+"/token", nil, ut.Header{Key: "Authorization", Value: bearer})
 	if resp.Result().StatusCode() != http.StatusNotFound {
 		t.Fatalf("token meta missing: %d, want 404", resp.Result().StatusCode())
@@ -227,7 +227,7 @@ func TestUserTokenRevokeAdmin(t *testing.T) {
 	ctx := context.Background()
 
 	bearer := env.loginAsAdmin(t)
-	u, _ := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	env.tokens.Generate(ctx, u.ID)
 	resp := ut.PerformRequest(e, "DELETE", "/api/v1/users/"+u.ID+"/token", nil, ut.Header{Key: "Authorization", Value: bearer})
 	if resp.Result().StatusCode() != http.StatusNoContent {

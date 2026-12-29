@@ -60,6 +60,18 @@ type ChecksService struct {
 	silent        atomic.Bool
 	affectedOnly  atomic.Bool
 	logger        *logrus.Logger
+	// deliveries is the replicated delivery-dedup gate (SEC-007). nil disables
+	// delivery de-duplication; the record guard keeps dispatch idempotent.
+	deliveries domain.WebhookDeliveryRepository
+	// webhookDedupProcessingTimeout overrides the stale-processing window.
+	webhookDedupProcessingTimeout time.Duration
+	// webhookDedupRetention bounds how long terminal delivery records are kept.
+	webhookDedupRetention time.Duration
+	// scoped mints and revokes per-run credentials (SEC-001/SEC-003). nil
+	// disables dispatch, which never mints a long-lived credential instead.
+	scoped domain.ScopedCredentialRepository
+	// runCredentialTTL bounds a minted per-run credential.
+	runCredentialTTL time.Duration
 
 	// pendingApprovals holds out-of-order issue_comment approvals keyed by
 	// (orgID, repo, prNumber, sha) until the matching pull_request event
@@ -134,6 +146,66 @@ func (s *ChecksService) WithSilent(silent bool) *ChecksService {
 func (s *ChecksService) WithAffectedOnly(affectedOnly bool) *ChecksService {
 	s.affectedOnly.Store(affectedOnly)
 	return s
+}
+
+// WithDeliveries wires the replicated webhook delivery-dedup store (SEC-007).
+func (s *ChecksService) WithDeliveries(repo domain.WebhookDeliveryRepository) *ChecksService {
+	s.deliveries = repo
+	return s
+}
+
+// WithDedupWindow sets the delivery dedup processing timeout and retention.
+// Non-positive values leave the built-in defaults in place.
+func (s *ChecksService) WithDedupWindow(processingTimeout, retention time.Duration) *ChecksService {
+	if processingTimeout > 0 {
+		s.webhookDedupProcessingTimeout = processingTimeout
+	}
+	if retention > 0 {
+		s.webhookDedupRetention = retention
+	}
+	return s
+}
+
+// WithScopedCredentials wires the per-run credential store used at dispatch.
+// runTimeout bounds how long a minted credential stays valid.
+func (s *ChecksService) WithScopedCredentials(repo domain.ScopedCredentialRepository, runTimeout time.Duration) *ChecksService {
+	s.scoped = repo
+	if runTimeout > 0 {
+		s.runCredentialTTL = runTimeout + runCredentialTTLSlack
+	}
+	return s
+}
+
+// StartDeliverySweeper deletes terminal delivery records past the retention
+// window on the leader so the dedup store stays bounded (SEC-007).
+func (s *ChecksService) StartDeliverySweeper(ctx context.Context, isLeader func() bool) {
+	if s.deliveries == nil {
+		return
+	}
+	retention := s.webhookDedupRetention
+	if retention <= 0 {
+		retention = defaultWebhookDedupRetention
+	}
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if isLeader != nil && !isLeader() {
+				continue
+			}
+			removed, err := s.deliveries.DeleteExpired(ctx, time.Now().UTC(), retention)
+			if err != nil {
+				s.logger.WithError(err).Warn("webhook delivery retention sweep failed")
+				continue
+			}
+			if removed > 0 {
+				s.logger.WithField("removed", removed).Info("expired webhook deliveries purged")
+			}
+		}
+	}
 }
 
 // WithRepoSettings enables the per-repo trigger gate.
@@ -241,12 +313,33 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 		return nil, err
 	}
 	if !disposition.Accepted {
+		// Purely informational: nothing is written for an unclassified or
+		// unsupported delivery.
 		return &WebhookResult{Ignored: true, Reason: disposition.Reason, RawEvent: disposition.RawEvent}, nil
 	}
 	ev := disposition.Event
 	if ev.Repo == "" {
 		ev.Repo = src.Repo
 	}
+
+	// SEC-007: the delivery gate runs BEFORE every side effect. It is keyed on
+	// the provider delivery ID, so a replay of a terminal delivery is a no-op
+	// and a replay of a transiently failed delivery is retried at most
+	// maxWebhookDeliveryAttempts times.
+	gate, err := s.admitDelivery(ctx, provider, src, headers)
+	if err != nil {
+		return nil, err
+	}
+	if gate.decision == admitDuplicate {
+		s.logger.WithFields(logrus.Fields{
+			"source_id":   src.ID,
+			"delivery_id": gate.deliveryID,
+			"state":       gate.state,
+			"outcome":     gate.result,
+		}).Info("duplicate webhook delivery ignored")
+		return &WebhookResult{Ignored: true, Reason: "duplicate_delivery", RawEvent: rawEvent}, nil
+	}
+
 	var setting *domain.RepoSetting
 	if s.repoSettings != nil {
 		canonical := domain.CanonicalForgeRepo(provider, src.BaseURL, ev.Repo)
@@ -257,6 +350,7 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 		// issue_comment is not a dispatch event: the trigger flags do not gate
 		// it, but the enrollment mode below does.
 		if err == nil && ev.Event != "issue_comment" && !setting.AllowsWebhookEvent(ev) {
+			s.finishDelivery(ctx, &gate, domain.WebhookStateIgnored, "trigger_disabled")
 			return &WebhookResult{Ignored: true, Reason: "trigger_disabled", RawEvent: disposition.RawEvent}, nil
 		}
 		if errors.Is(err, domain.ErrNotFound) {
@@ -272,15 +366,19 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 		mode = setting.Mode()
 	}
 	if mode == domain.EnrollmentModeTelemetry {
+		s.finishDelivery(ctx, &gate, domain.WebhookStateIgnored, "telemetry_only")
 		return &WebhookResult{Ignored: true, Reason: "telemetry_only", RawEvent: rawEvent}, nil
 	}
 	// Issue #91 D7: issue_comment events carry PR approval tags. They are
 	// handled separately from the checks/workflows dispatch path.
 	if ev.Event == "issue_comment" {
-		return s.handleIssueComment(ctx, src, ev, rawEvent)
+		res, ierr := s.handleIssueComment(ctx, src, ev, rawEvent)
+		s.finishDeliveryOutcome(ctx, &gate, res, ierr)
+		return res, ierr
 	}
 	proj, err := s.projects.GetOrCreateByName(ctx, src.OrgID, ev.Repo)
 	if err != nil {
+		s.finishDelivery(ctx, &gate, domain.WebhookStateFailed, "project:"+err.Error())
 		return nil, err
 	}
 	// Issue #91 D3: workflow-first orchestration. In workflows mode, resolve
@@ -292,6 +390,7 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 			// Fail closed in workflows mode: the user explicitly chose
 			// workflow-driven CI; silently falling back to checks would run
 			// the wrong thing.
+			s.finishDelivery(ctx, &gate, domain.WebhookStateFailed, "resolve_workflows")
 			return nil, fmt.Errorf("resolve workflows: %w", werr)
 		}
 		applicable := filterWorkflowsForEvent(workflows, ev)
@@ -310,10 +409,13 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 					// Fork PRs still hold for approval. Create a minimal
 					// CheckRunRecord in waiting_approval purely as the approval
 					// vehicle (it carries WorkflowFiles for the eventual run).
-					return s.holdForkForApproval(ctx, src, proj, ev, rawEvent)
+					res, herr := s.holdForkForApproval(ctx, src, proj, ev, rawEvent)
+					s.finishDeliveryOutcome(ctx, &gate, res, herr)
+					return res, herr
 				}
 			}
 			s.startApplicableWorkflows(ctx, src, proj, ev, workflows)
+			s.finishDelivery(ctx, &gate, domain.WebhookStateDispatched, "workflows")
 			return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
 		}
 		// Workflows exist but none is checks-inclusive: start them alongside
@@ -338,6 +440,7 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 		Tag:           ev.Tag,
 		PRNumber:      ev.PRNumber,
 		IsFork:        ev.IsFork,
+		HeadCloneURL:  ev.HeadCloneURL,
 		IsRelease:     ev.Event == "release",
 		Status:        "running",
 		CreatedAt:     now,
@@ -346,7 +449,7 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 	if ev.IsFork {
 		record.Status = "waiting_approval"
 		// Issue #91 D6: check for an out-of-order approval tag that arrived
-		// before this pull_request event.
+		// before this pull_request event. It is bound to this exact SHA and PR.
 		if pa := s.consumePendingApproval(src.OrgID, ev.Repo, ev.PRNumber, ev.SHA); pa != nil {
 			record.Status = "running"
 			record.ApprovedBy = "tag:" + pa.author
@@ -363,13 +466,40 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 			}).Info("pr approval tag processed")
 		}
 	}
-	// A duplicate delivery for an already-active run is an idempotent no-op: it
-	// must not rotate the run token or re-dispatch the Job (webhook replays).
-	if s.checkRuns != nil {
-		if existing, gerr := s.checkRuns.Get(ctx, record.ID); gerr == nil && existing.Status == "running" {
+	// Record guard (SEC-007 step 4): only a FRESH delivery consults the guard.
+	// An active or terminal record means this SHA is already handled: the
+	// delivery is acknowledged and never re-dispatched. A retry (admitRetry)
+	// skips the guard and is reset to running with a fresh credential.
+	if s.checkRuns != nil && gate.decision == admitFresh {
+		existing, gerr := s.checkRuns.Get(ctx, record.ID)
+		switch {
+		case gerr == nil && (existing.Status == "running" || checkRunTerminal(existing.Status)):
+			s.finishDelivery(ctx, &gate, domain.WebhookStateIgnored, "already_"+existing.Status)
 			return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
+		case gerr != nil && !errors.Is(gerr, domain.ErrNotFound):
+			s.finishDelivery(ctx, &gate, domain.WebhookStateFailed, "load_record")
+			return nil, gerr
 		}
+	}
+	// SEC-003 (decision 4): a retry resets the record to running with a fresh
+	// credential — but a fork run never restarts on a delivery retry unless
+	// the stored record carries approval-tag evidence bound to this exact SHA
+	// and PR. Resetting an unapproved fork record would dispatch it
+	// automatically, which the approval gate exists to prevent.
+	if gate.decision == admitRetry && (!ev.IsFork || s.hasValidApproval(ctx, src, ev)) {
+		record.Status = "running"
+		record.Error = ""
+		// The retry re-dispatches with a fresh credential, so the
+		// superseded attempt's credential must die now — the locally-built
+		// record carries no stored hash for the dispatchCheckJob guard, and
+		// a superseded job pod must not keep own-run route access until its
+		// TTL. (A waiting_approval fork record was never dispatched, so
+		// this is a no-op there.)
+		s.revokeRunCredential(ctx, record.ID)
+	}
+	if s.checkRuns != nil {
 		if err := s.checkRuns.Upsert(ctx, record); err != nil {
+			s.finishDelivery(ctx, &gate, domain.WebhookStateFailed, "persist_record")
 			return nil, err
 		}
 	}
@@ -387,12 +517,15 @@ func (s *ChecksService) HandleWebhook(ctx context.Context, provider domain.Forge
 			"sha":       ev.SHA,
 			"pr":        ev.PRNumber,
 		}).Info("fork PR check run held for approval")
+		s.finishDelivery(ctx, &gate, domain.WebhookStateIgnored, "waiting_approval")
 		return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
 	}
-	if err := s.dispatchCheckJob(ctx, src, record); err != nil {
+	if err := s.dispatchCheckJob(ctx, src, record, false); err != nil {
 		s.failDispatch(ctx, src, record, err)
+		s.finishDelivery(ctx, &gate, domain.WebhookStateFailed, "dispatch:"+err.Error())
 		return &WebhookResult{Event: ev, RawEvent: rawEvent}, err
 	}
+	s.finishDelivery(ctx, &gate, domain.WebhookStateDispatched, "checks")
 	return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
 }
 
@@ -468,11 +601,15 @@ func (s *ChecksService) failDispatch(ctx context.Context, src *domain.ForgeSourc
 	record.Status = "failed"
 	record.Error = cause.Error()
 	record.UpdatedAt = time.Now().UTC()
+	// Terminal: the callback-token hash dies with the run so no callback
+	// auth path can revive the record (a rerun mints a fresh hash).
+	record.RunTokenHash = ""
 	if s.checkRuns != nil {
 		if err := s.checkRuns.Upsert(ctx, record); err != nil {
 			s.logger.WithError(err).Warn("persist failed dispatch state failed")
 		}
 	}
+	s.revokeRunCredential(ctx, record.ID)
 	s.reportToForge(ctx, src, &domain.CheckRun{
 		Name: "dagger/checks", HeadSHA: record.SHA, State: domain.CheckFailure,
 		Title: "Dagger checks failed to dispatch", DetailsURL: fmt.Sprintf("%s/checks", s.publicURL),
@@ -480,17 +617,46 @@ func (s *ChecksService) failDispatch(ctx context.Context, src *domain.ForgeSourc
 }
 
 // dispatchCheckJob resolves credentials/secrets and launches the check Job.
-func (s *ChecksService) dispatchCheckJob(ctx context.Context, src *domain.ForgeSource, record *domain.CheckRunRecord) error {
+// explicit marks a user-initiated dispatch (approval release or REST/GraphQL
+// rerun). Those calls intentionally replace the existing Job; only a webhook
+// dispatch consults the job-exists guard, which exists to absorb a replay that
+// crashed after runner.Run but before the delivery outcome was recorded.
+func (s *ChecksService) dispatchCheckJob(ctx context.Context, src *domain.ForgeSource, record *domain.CheckRunRecord, explicit bool) error {
 	if s.runner == nil {
 		return nil
 	}
-	token, err := s.orgs.EnsureToken(ctx, src.OrgID)
-	if err != nil {
-		return fmt.Errorf("ensure org token: %w", err)
+	// Per-run credential (SEC-003): the job receives a short-lived bearer
+	// scoped to this run instead of a long-lived org credential. The same
+	// plaintext is the X-Dagger-Run-Token callback secret.
+	//
+	// A re-dispatch (delivery retry, rerun, approval release) supersedes the
+	// previous attempt's credential: the record's RunTokenHash is about to be
+	// replaced by the fresh mint, so the old bearer must die here too —
+	// otherwise a superseded job pod would keep own-run route access
+	// (artifacts, engines, telemetry, GraphQL gate) until its TTL. The guard
+	// on the existing hash keeps a FRESH dispatch at exactly zero revocations
+	// (a new record carries no hash), and terminal records have both their
+	// hash cleared and their credential revoked already, so nothing is left
+	// behind. (Approved model: fresh credential on every re-dispatch;
+	// ApproveForkRun's explicit revoke stays as the pre-mint cleanup.)
+	if record.RunTokenHash != "" {
+		s.revokeRunCredential(ctx, record.ID)
 	}
-	cloneToken, err := s.secrets.OpenRaw(domain.SecretScopeOrg, src.OrgID, src.TokenCiphertext)
+	cred := &domain.ScopedCredential{
+		RunID:  record.ID,
+		Kind:   RunKindCheck,
+		OrgID:  record.OrgID,
+		Repo:   record.Repo,
+		IsFork: record.IsFork,
+	}
+	runToken, err := mintRunCredential(ctx, s.scoped, s.runCredentialTTL, cred)
 	if err != nil {
-		return fmt.Errorf("open clone token: %w", err)
+		return err
+	}
+	token := runToken
+	cloneToken, cloneURL, err := s.resolveCloneCoordinates(src, record)
+	if err != nil {
+		return err
 	}
 	secrets := map[string]string{}
 	if !record.IsFork || record.IncludeSecrets {
@@ -502,10 +668,24 @@ func (s *ChecksService) dispatchCheckJob(ctx context.Context, src *domain.ForgeS
 	if err := s.runner.CancelSuperseded(ctx, record.ProjectID, record.Ref); err != nil {
 		s.logger.WithError(err).Warn("cancel superseded check runs failed")
 	}
-	runToken, runTokenHash := newRunToken()
-	record.RunTokenHash = runTokenHash
+	record.RunTokenHash = cred.Hash
 	if err := s.checkRuns.Upsert(ctx, record); err != nil {
 		return fmt.Errorf("persist check run token: %w", err)
+	}
+	// Dispatch idempotency (SEC-007 step 6): the job name is deterministic
+	// (check-<refHash(record.ID)>), so an existing Job means this run was
+	// already dispatched — for example a replay that crashed after
+	// runner.Run but before the outcome was recorded. Never start a second
+	// Job for the same webhook dispatch. An explicit rerun/approval replaces
+	// the Job on purpose and skips this guard.
+	if state, jerr := s.runner.JobStatus(ctx, record.ID); !explicit && jerr == nil && state.Known() {
+		s.logger.WithFields(logrus.Fields{
+			"check_run_id": record.ID,
+			"job_state":    string(state),
+		}).Info("check job already exists; skipping dispatch")
+		return nil
+	} else if jerr != nil {
+		s.logger.WithError(jerr).WithField("check_run_id", record.ID).Warn("check job status unavailable; dispatching")
 	}
 	s.logger.WithFields(logrus.Fields{
 		"check_run_id": record.ID,
@@ -530,9 +710,28 @@ func (s *ChecksService) dispatchCheckJob(ctx context.Context, src *domain.ForgeS
 		DefaultBranch: record.DefaultBranch, TargetBranch: record.TargetBranch, Tag: record.Tag,
 		PRNumber: record.PRNumber, IsFork: record.IsFork, IsRelease: record.IsRelease,
 		Event: record.Event, Token: token, RunToken: runToken, CloneToken: cloneToken, Secrets: secrets,
-		CloneURL: domain.ForgeCloneURL(src.Provider, src.BaseURL, record.Repo), Filters: filters,
+		// CloneURL comes from resolveCloneCoordinates (fork head URL, never a
+		// credential) and Filters carries the affected-only since filter.
+		CloneURL: cloneURL, Filters: filters,
 	}
 	return s.runner.Run(ctx, spec)
+}
+
+// resolveCloneCoordinates returns the clone token and URL for record. Fork runs
+// never receive a forge clone token: the public head repo is cloned
+// unauthenticated and a private head repo fails fast in the engine (SEC-003).
+func (s *ChecksService) resolveCloneCoordinates(src *domain.ForgeSource, record *domain.CheckRunRecord) (token, cloneURL string, err error) {
+	if record.IsFork {
+		if record.HeadCloneURL != "" {
+			return "", record.HeadCloneURL, nil
+		}
+		return "", domain.ForgeCloneURL(src.Provider, src.BaseURL, record.Repo), nil
+	}
+	token, err = s.secrets.OpenRaw(domain.SecretScopeOrg, src.OrgID, src.TokenCiphertext)
+	if err != nil {
+		return "", "", fmt.Errorf("open clone token: %w", err)
+	}
+	return token, domain.ForgeCloneURL(src.Provider, src.BaseURL, record.Repo), nil
 }
 
 // RecordLoad stores the discovered checks/workflows and starts pre-check workflows.
@@ -578,6 +777,10 @@ func (s *ChecksService) RecordLoad(ctx context.Context, callerOrgID, runID strin
 	if err := s.checkRuns.Upsert(ctx, record); err != nil {
 		return nil, err
 	}
+	// The per-run credential MUST survive the load phase: the same token
+	// authenticates the later /complete callback. Revocation happens only on
+	// terminal paths (RecordComplete, failDispatch, failReconciled) so a run
+	// can never be locked out of its own completion (proof A regression).
 	src, err := s.sources.Get(ctx, record.SourceID)
 	if err == nil {
 		for _, item := range record.Checks {
@@ -917,9 +1120,17 @@ func (s *ChecksService) RecordComplete(ctx context.Context, callerOrgID, runID s
 		}
 	}
 	record.UpdatedAt = now
+	// The run is terminal: no callback may mutate this record again. The
+	// per-run credential is revoked below, and the stored callback-token
+	// hash is cleared as well so the X-Dagger-Run-Token fallback in the
+	// load/complete handlers can never re-authorize against a terminal
+	// record (VerifyRunToken rejects an empty hash). A rerun mints a fresh
+	// hash, so nothing legitimate reads it after this point.
+	record.RunTokenHash = ""
 	if err := s.checkRuns.Upsert(ctx, record); err != nil {
 		return nil, err
 	}
+	s.revokeRunCredential(ctx, record.ID)
 	src, err := s.sources.Get(ctx, record.SourceID)
 	if err == nil {
 		for _, item := range record.Checks {
@@ -971,6 +1182,7 @@ func (s *ChecksService) ApproveForkRun(ctx context.Context, runID, approverUserI
 	if err := s.checkRuns.Upsert(ctx, record); err != nil {
 		return nil, err
 	}
+	s.revokeRunCredential(ctx, record.ID)
 	src, err := s.sources.Get(ctx, record.SourceID)
 	if err != nil {
 		return nil, err
@@ -1076,15 +1288,27 @@ func (s *ChecksService) failReconciled(ctx context.Context, record *domain.Check
 	record.Status = "failed"
 	record.Error = reason
 	record.UpdatedAt = time.Now().UTC()
+	// Terminal: the callback-token hash dies with the run (see failDispatch).
+	record.RunTokenHash = ""
 	if err := s.checkRuns.Upsert(ctx, record); err != nil {
 		s.logger.WithError(err).Warn("check reconciler update failed")
 		return
 	}
+	s.revokeRunCredential(ctx, record.ID)
 	if src, err := s.sources.Get(ctx, record.SourceID); err == nil {
 		s.reportToForge(ctx, src, &domain.CheckRun{
 			Name: "dagger/checks", HeadSHA: record.SHA, State: domain.CheckFailure,
 			Title: "Dagger checks failed", DetailsURL: fmt.Sprintf("%s/checks", s.publicURL),
 		})
+	}
+}
+
+// revokeRunCredential drops the per-run credential minted for a run that has
+// reached a terminal state, so the secret dies with the run instead of relying
+// on its TTL. Best effort: the sweeper and the TTL are the backstop.
+func (s *ChecksService) revokeRunCredential(ctx context.Context, runID string) {
+	if err := revokeRunCredentials(ctx, s.scoped, runID); err != nil {
+		s.logger.WithError(err).WithField("run_id", runID).Warn("revoke run credential failed")
 	}
 }
 
@@ -1152,6 +1376,9 @@ func (s *ChecksService) Delete(ctx context.Context, id string) error {
 	if err := s.checkRuns.Delete(ctx, id); err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return err
 	}
+	// The record is gone, so its callback credential must go with it: a
+	// deleted run must not leave a usable own-run credential behind.
+	s.revokeRunCredential(ctx, id)
 	return nil
 }
 
@@ -1286,6 +1513,20 @@ func (s *ChecksService) holdForkForApproval(ctx context.Context, src *domain.For
 	return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
 }
 
+// recordApprovedByTag reports whether a record carries approval-tag evidence
+// bound to this exact head SHA and PR number (SEC-003). Status alone is never
+// enough: without the tag SHA and PR binding a replayed or cross-PR record
+// could release a fork run.
+func recordApprovedByTag(record *domain.CheckRunRecord, sha string, prNumber int) bool {
+	if record == nil || sha == "" || prNumber == 0 {
+		return false
+	}
+	return record.Status != "waiting_approval" &&
+		record.ApprovedAt != nil &&
+		record.ApprovalTagSHA == sha &&
+		record.PRNumber == prNumber
+}
+
 // hasValidApproval checks whether a fork PR event for this SHA was already
 // approved (via tag or REST). The record ID itself binds the SHA
 // ("check-<sourceID>-<SHA>"), so any non-waiting_approval record for the ID
@@ -1299,7 +1540,7 @@ func (s *ChecksService) hasValidApproval(ctx context.Context, src *domain.ForgeS
 	if err != nil {
 		return false
 	}
-	return record.Status != "waiting_approval"
+	return recordApprovedByTag(record, ev.SHA, ev.PRNumber)
 }
 
 // startApplicableWorkflows starts every event-matching, non-after_checks
@@ -1334,7 +1575,9 @@ func (s *ChecksService) startApplicableWorkflows(ctx context.Context, src *domai
 // dispatchAfterApproval runs the correct post-approval action for the run's
 // repo mode (issue #91): in workflows mode with a checks-inclusive workflow,
 // start ONLY the workflows (never a separate check Job); otherwise dispatch the
-// check Job as before.
+// check Job as before. The caller is always user-initiated (an approval tag or
+// an explicit rerun), so the dispatch replaces an existing Job instead of being
+// skipped by the SEC-007 replay guard.
 func (s *ChecksService) dispatchAfterApproval(ctx context.Context, src *domain.ForgeSource, record *domain.CheckRunRecord) error {
 	if s.repoSettings != nil && s.workflows != nil {
 		canonical := domain.CanonicalForgeRepo(src.Provider, src.BaseURL, record.Repo)
@@ -1356,7 +1599,7 @@ func (s *ChecksService) dispatchAfterApproval(ctx context.Context, src *domain.F
 			}
 		}
 	}
-	return s.dispatchCheckJob(ctx, src, record)
+	return s.dispatchCheckJob(ctx, src, record, true)
 }
 
 // handleIssueComment processes an issue_comment webhook for the PR approval
@@ -1366,53 +1609,68 @@ func (s *ChecksService) handleIssueComment(ctx context.Context, src *domain.Forg
 	if !ok {
 		return &WebhookResult{Ignored: true, Reason: "not_approval_tag", RawEvent: rawEvent}, nil
 	}
+	// SEC-003: the tag only counts on a pull request. The parser fills
+	// PRNumber and SHA solely when the commented issue is a PR, so an empty
+	// number or SHA means a plain issue comment and is ignored before any
+	// permission lookup.
+	if !ev.IsPullRequestComment() {
+		s.logger.WithFields(logrus.Fields{
+			"repo": ev.Repo, "pr": ev.PRNumber, "commenter": ev.CommentAuthor,
+		}).Info("approval tag ignored: not a pull request comment")
+		return &WebhookResult{Ignored: true, Reason: "not_pull_request", RawEvent: rawEvent}, nil
+	}
+	permission, reason := s.authorizeApprovalTag(ctx, src, ev, includeSecrets)
+	if reason != "" {
+		return &WebhookResult{Ignored: true, Reason: reason, RawEvent: rawEvent}, nil
+	}
+	return s.applyApprovalTag(ctx, src, ev, includeSecrets, permission, rawEvent)
+}
+
+// authorizeApprovalTag verifies that the commenter may approve a fork run for
+// this PR. It returns the verified forge permission and "" when the tag is
+// authorized, or a WebhookResult reason when it is not. Every denial is logged
+// with the observed evidence; nothing is ever downgraded silently.
+func (s *ChecksService) authorizeApprovalTag(ctx context.Context, src *domain.ForgeSource, ev *domain.WebhookEvent, includeSecrets bool) (permission, rejection string) {
 	// Authorization: verify via the GitHub collaborator permission API (never
 	// trust the payload alone) AND cross-check author_association.
 	if s.githubAPI == nil {
 		s.logger.WithFields(logrus.Fields{
 			"repo": ev.Repo, "pr": ev.PRNumber, "commenter": ev.CommentAuthor,
 		}).Warn("approval tag ignored: github api not configured")
-		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+		return "", "approval_unauthorized"
 	}
 	owner, repo := splitOwnerRepo(src.Repo)
 	if owner == "" || repo == "" {
-		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+		return "", "approval_unauthorized"
 	}
 	token, err := s.secrets.OpenRaw(domain.SecretScopeOrg, src.OrgID, src.TokenCiphertext)
 	if err != nil {
 		s.logger.WithError(err).Warn("approval tag: open forge token failed")
-		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+		return "", "approval_unauthorized"
 	}
-	permission, err := s.githubAPI.GetCollaboratorPermission(ctx, src.BaseURL, token, owner, repo, ev.CommentAuthor)
+	permission, err = s.githubAPI.GetCollaboratorPermission(ctx, src.BaseURL, token, owner, repo, ev.CommentAuthor)
 	if err != nil {
 		// Fail closed: GitHub API unavailable or token lacks scope.
 		s.logger.WithError(err).WithFields(logrus.Fields{
 			"repo": ev.Repo, "pr": ev.PRNumber, "commenter": ev.CommentAuthor,
 		}).Warn("approval tag: collaborator permission check failed")
-		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+		return "", "approval_unauthorized"
 	}
 	// Defense in depth: payload author_association must also be privileged.
 	switch ev.CommentAssociation {
 	case "OWNER", "MEMBER", "COLLABORATOR":
 	default:
-		s.logger.WithFields(logrus.Fields{
-			"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
-			"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
-			"permission": permission, "result": "rejected_association",
-		}).Info("pr approval tag processed")
-		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+		s.logRejection(ev, permission, "rejected_association")
+		return "", "approval_unauthorized"
 	}
+	// SEC-003: only forge admin/owner and write/developer may tag a fork run.
+	// "maintain" is deliberately EXCLUDED (ADR-077 revision).
 	switch permission {
-	case "admin", "maintain", "write":
+	case "admin", "write":
 	default:
-		s.logger.WithFields(logrus.Fields{
-			"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
-			"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
-			"permission": permission, "result": "rejected_permission",
-		}).Info("pr approval tag processed")
-		return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+		s.logRejection(ev, permission, "rejected_permission")
+		return "", "approval_unauthorized"
 	}
-	// include-secrets requires GitHub admin permission.
 	// include-secrets requires BOTH GitHub admin permission on the repo AND the
 	// dagger org-admin role (issue #91, D6) — mirroring ApproveForkRun, which
 	// rejects includeSecrets for non-org-admins instead of downgrading. The
@@ -1425,20 +1683,12 @@ func (s *ChecksService) handleIssueComment(ctx context.Context, src *domain.Forg
 	// to a secrets-less approval the approver believes exposed secrets.
 	if includeSecrets {
 		if permission != "admin" {
-			s.logger.WithFields(logrus.Fields{
-				"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
-				"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
-				"permission": permission, "result": "rejected_include_secrets_not_admin",
-			}).Info("pr approval tag processed")
-			return &WebhookResult{Ignored: true, Reason: "approval_unauthorized", RawEvent: rawEvent}, nil
+			s.logRejection(ev, permission, "rejected_include_secrets_not_admin")
+			return "", "approval_unauthorized"
 		}
 		if !s.commenterIsOrgAdmin(ctx, src, token, ev.CommentAuthor) {
-			s.logger.WithFields(logrus.Fields{
-				"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
-				"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
-				"permission": permission, "result": "rejected_include_secrets_not_org_admin",
-			}).Info("pr approval tag processed")
-			return &WebhookResult{Ignored: true, Reason: "approval_include_secrets_unverified", RawEvent: rawEvent}, nil
+			s.logRejection(ev, permission, "rejected_include_secrets_not_org_admin")
+			return permission, "approval_include_secrets_unverified"
 		}
 	}
 	s.logger.WithFields(logrus.Fields{
@@ -1446,47 +1696,76 @@ func (s *ChecksService) handleIssueComment(ctx context.Context, src *domain.Forg
 		"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
 		"permission": permission, "include_secrets": includeSecrets, "result": "approved",
 	}).Info("pr approval tag processed")
-	// Find the matching CheckRunRecord and approve it.
-	if s.checkRuns != nil {
-		recordID := fmt.Sprintf("check-%s-%s", src.ID, ev.SHA)
-		record, err := s.checkRuns.Get(ctx, recordID)
-		if err == nil && record.Status == "waiting_approval" {
-			now := time.Now().UTC()
-			record.Status = "running"
-			record.ApprovedBy = "tag:" + ev.CommentAuthor
-			record.ApprovedAt = &now
-			record.ApprovalTagSHA = ev.SHA
-			record.ApprovalTagBy = ev.CommentAuthor
-			record.ApprovalTagAt = &now
-			record.IncludeSecrets = includeSecrets
-			record.UpdatedAt = now
-			if err := s.checkRuns.Upsert(ctx, record); err != nil {
-				return nil, err
-			}
-			// In workflows mode the approved fork PR starts the workflow, not a
-			// separate check Job (issue #91 use case 2).
-			if err := s.dispatchAfterApproval(ctx, src, record); err != nil {
-				s.failDispatch(ctx, src, record, err)
-				return &WebhookResult{Event: ev, RawEvent: rawEvent}, err
-			}
-			return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
-		}
-		// Out-of-order delivery: the pull_request event hasn't arrived yet.
-		// Store the approval as pending (bounded, TTL-evicted).
-		if errors.Is(err, domain.ErrNotFound) {
-			s.storePendingApproval(src.OrgID, ev.Repo, ev.PRNumber, ev.SHA, &pendingApproval{
-				includeSecrets: includeSecrets,
-				author:         ev.CommentAuthor,
-				association:    ev.CommentAssociation,
-				permission:     permission,
-				createdAt:      time.Now().UTC(),
-			})
-		} else if err != nil {
-			s.logger.WithError(err).WithFields(logrus.Fields{
-				"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
-				"commenter": ev.CommentAuthor,
-			}).Warn("approval tag: check run lookup failed; approval not recorded")
-		}
+	return permission, ""
+}
+
+// logRejection records a denied approval tag with the observed evidence.
+func (s *ChecksService) logRejection(ev *domain.WebhookEvent, permission, result string) {
+	s.logger.WithFields(logrus.Fields{
+		"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
+		"commenter": ev.CommentAuthor, "association": ev.CommentAssociation,
+		"permission": permission, "result": result,
+	}).Info("pr approval tag processed")
+}
+
+// applyApprovalTag releases the held check run (or records a pending approval
+// when the pull_request event has not arrived yet).
+func (s *ChecksService) applyApprovalTag(ctx context.Context, src *domain.ForgeSource, ev *domain.WebhookEvent, includeSecrets bool, permission, rawEvent string) (*WebhookResult, error) {
+	if s.checkRuns == nil {
+		return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
+	}
+	recordID := fmt.Sprintf("check-%s-%s", src.ID, ev.SHA)
+	record, err := s.checkRuns.Get(ctx, recordID)
+	if err == nil && record.PRNumber != ev.PRNumber {
+		// The tag must bind to the PR it was written on: a same-SHA record
+		// for another PR is never approved by this comment.
+		s.logger.WithFields(logrus.Fields{
+			"repo": ev.Repo, "pr": ev.PRNumber, "record_pr": record.PRNumber,
+			"sha": ev.SHA, "result": "rejected_pr_mismatch",
+		}).Info("pr approval tag processed")
+		return &WebhookResult{Ignored: true, Reason: "approval_pr_mismatch", RawEvent: rawEvent}, nil
+	}
+	if err == nil && record.Status == "waiting_approval" {
+		return s.releaseApprovedRun(ctx, src, record, ev, includeSecrets, rawEvent)
+	}
+	// Out-of-order delivery: the pull_request event hasn't arrived yet.
+	// Store the approval as pending (bounded, TTL-evicted).
+	if errors.Is(err, domain.ErrNotFound) {
+		s.storePendingApproval(src.OrgID, ev.Repo, ev.PRNumber, ev.SHA, &pendingApproval{
+			includeSecrets: includeSecrets,
+			author:         ev.CommentAuthor,
+			association:    ev.CommentAssociation,
+			permission:     permission,
+			createdAt:      time.Now().UTC(),
+		})
+	} else if err != nil {
+		s.logger.WithError(err).WithFields(logrus.Fields{
+			"repo": ev.Repo, "pr": ev.PRNumber, "sha": ev.SHA,
+			"commenter": ev.CommentAuthor,
+		}).Warn("approval tag: check run lookup failed; approval not recorded")
+	}
+	return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
+}
+
+// releaseApprovedRun marks the held run approved and dispatches it.
+func (s *ChecksService) releaseApprovedRun(ctx context.Context, src *domain.ForgeSource, record *domain.CheckRunRecord, ev *domain.WebhookEvent, includeSecrets bool, rawEvent string) (*WebhookResult, error) {
+	now := time.Now().UTC()
+	record.Status = "running"
+	record.ApprovedBy = "tag:" + ev.CommentAuthor
+	record.ApprovedAt = &now
+	record.ApprovalTagSHA = ev.SHA
+	record.ApprovalTagBy = ev.CommentAuthor
+	record.ApprovalTagAt = &now
+	record.IncludeSecrets = includeSecrets
+	record.UpdatedAt = now
+	if err := s.checkRuns.Upsert(ctx, record); err != nil {
+		return nil, err
+	}
+	// In workflows mode the approved fork PR starts the workflow, not a
+	// separate check Job (issue #91 use case 2).
+	if err := s.dispatchAfterApproval(ctx, src, record); err != nil {
+		s.failDispatch(ctx, src, record, err)
+		return &WebhookResult{Event: ev, RawEvent: rawEvent}, err
 	}
 	return &WebhookResult{Event: ev, RawEvent: rawEvent}, nil
 }

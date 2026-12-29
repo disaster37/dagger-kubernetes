@@ -31,9 +31,6 @@ func newOrgRoutesEngine(s *Server) *route.Engine {
 	e.PUT("/api/v1/orgs/:org/members/:userID/groups", s.handleOrgMemberGroups)
 	e.GET("/api/v1/orgs/:org/quotas", s.handleOrgQuotasGet)
 	e.PUT("/api/v1/orgs/:org/quotas", s.handleOrgQuotasPut)
-	e.GET("/api/v1/orgs/:org/token", s.handleOrgTokenMeta)
-	e.POST("/api/v1/orgs/:org/token", s.handleOrgTokenGenerate)
-	e.DELETE("/api/v1/orgs/:org/token", s.handleOrgTokenRevoke)
 	e.GET("/api/v1/orgs/:org/environments", s.handleEnvironmentsList)
 	e.PUT("/api/v1/orgs/:org/environments/:env", s.handleEnvironmentPut)
 	e.DELETE("/api/v1/orgs/:org/environments/:env", s.handleEnvironmentDelete)
@@ -290,43 +287,22 @@ func TestOrgRoutesQuotas(t *testing.T) {
 	}
 }
 
-func TestOrgRoutesTokens(t *testing.T) {
+// TestOrgRoutesTokensRemoved asserts the org-scoped dag_ token routes are gone
+// (SEC-001): every verb answers 404, authenticated or not, so a probe cannot
+// tell an authorized caller from an anonymous one.
+func TestOrgRoutesTokensRemoved(t *testing.T) {
 	env := newTestEnv(t)
 	e := newOrgRoutesEngine(env.server)
 	admin := env.loginAsAdmin(t)
 
-	status, body := orgReq(t, e, "GET", env.orgPath("/token"), admin, "")
-	if status != http.StatusOK || !strings.Contains(string(body), `"exists":false`) {
-		t.Fatalf("token meta before = %d %s", status, body)
-	}
-	if status, _ := orgReq(t, e, "GET", env.orgPath("/token"), "", ""); status != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated token meta = %d", status)
-	}
-	status, body = orgReq(t, e, "POST", env.orgPath("/token"), admin, "")
-	if status != http.StatusCreated || !strings.Contains(string(body), `"token"`) {
-		t.Fatalf("token generate = %d %s", status, body)
-	}
-	status, body = orgReq(t, e, "GET", env.orgPath("/token"), admin, "")
-	if status != http.StatusOK || !strings.Contains(string(body), `"prefix"`) {
-		t.Fatalf("token meta after = %d %s", status, body)
-	}
-	if status, _ := orgReq(t, e, "DELETE", env.orgPath("/token"), admin, ""); status != http.StatusNoContent {
-		t.Fatalf("token revoke = %d", status)
-	}
-
-	t.Run("nil org service", func(t *testing.T) {
-		env.server.orgs = nil
-		t.Cleanup(func() { env.server.orgs = envServerOrgs(env) })
-		if status, _ := orgReq(t, e, "GET", env.orgPath("/token"), admin, ""); status != http.StatusNotFound {
-			t.Fatalf("nil token meta = %d", status)
+	for _, method := range []string{"GET", "POST", "DELETE"} {
+		if status, body := orgReq(t, e, method, env.orgPath("/token"), admin, ""); status != http.StatusNotFound {
+			t.Fatalf("%s /token with auth = %d %s, want 404", method, status, body)
 		}
-		if status, _ := orgReq(t, e, "POST", env.orgPath("/token"), admin, ""); status != http.StatusServiceUnavailable {
-			t.Fatalf("nil token generate = %d", status)
+		if status, body := orgReq(t, e, method, env.orgPath("/token"), "", ""); status != http.StatusNotFound {
+			t.Fatalf("%s /token anonymous = %d %s, want 404", method, status, body)
 		}
-		if status, _ := orgReq(t, e, "DELETE", env.orgPath("/token"), admin, ""); status != http.StatusServiceUnavailable {
-			t.Fatalf("nil token revoke = %d", status)
-		}
-	})
+	}
 }
 
 func TestOrgRoutesEnvironmentsAndSecrets(t *testing.T) {
@@ -434,9 +410,9 @@ func TestOrgRoutesForbiddenAndErrorPaths(t *testing.T) {
 		{"remove member forbidden", "DELETE", env.orgPath("/members/%s", alice.ID), userBearer, "", http.StatusForbidden},
 		{"quotas get forbidden", "GET", env.orgPath("/quotas"), userBearer, "", http.StatusForbidden},
 		{"quotas put missing org", "PUT", "/api/v1/orgs/missing/quotas", admin, `{}`, http.StatusNotFound},
-		{"token meta forbidden", "GET", env.orgPath("/token"), userBearer, "", http.StatusForbidden},
-		{"token generate forbidden", "POST", env.orgPath("/token"), userBearer, "", http.StatusForbidden},
-		{"token revoke forbidden", "DELETE", env.orgPath("/token"), userBearer, "", http.StatusForbidden},
+		{"token meta removed", "GET", env.orgPath("/token"), userBearer, "", http.StatusNotFound},
+		{"token generate removed", "POST", env.orgPath("/token"), userBearer, "", http.StatusNotFound},
+		{"token revoke removed", "DELETE", env.orgPath("/token"), userBearer, "", http.StatusNotFound},
 		{"env list forbidden", "GET", env.orgPath("/environments"), userBearer, "", http.StatusForbidden},
 		{"env put forbidden", "PUT", env.orgPath("/environments/prod"), userBearer, `{}`, http.StatusForbidden},
 		{"env delete forbidden", "DELETE", env.orgPath("/environments/prod"), userBearer, "", http.StatusForbidden},

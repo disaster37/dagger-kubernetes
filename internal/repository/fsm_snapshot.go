@@ -55,7 +55,11 @@ type fsmSnapshotPayload struct {
 	GitHubAccountSources []*cmdGitHubAccountSource `json:"github_account_sources,omitempty"`
 	RepoSettings         []*domain.RepoSetting     `json:"repo_settings,omitempty"`
 	GitHubOAuthStates    []*cmdGitHubOAuthState    `json:"github_oauth_states,omitempty"`
-	Meta                 map[string]string         `json:"meta"`
+	// Per-run credentials (hashes only) and webhook delivery-dedup records
+	// (SEC-003/SEC-007). Additive: pre-upgrade snapshots decode to nil.
+	ScopedCredentials []*domain.ScopedCredential `json:"scoped_credentials,omitempty"`
+	WebhookDeliveries []*domain.WebhookDelivery  `json:"webhook_deliveries,omitempty"`
+	Meta              map[string]string          `json:"meta"`
 }
 
 // fsmSnapshot is a point-in-time snapshot of the FSM state.
@@ -143,6 +147,8 @@ func (f *FSM) Snapshot() (raft.FSMSnapshot, error) {
 		Traces:           copySlice(f.state.traces),
 		ImageCacheUsage:  copySlice(f.state.imageCacheUsage),
 	}
+	payload.ScopedCredentials = copySlice(f.state.scopedCredentials)
+	payload.WebhookDeliveries = copySlice(f.state.webhookDeliveries)
 	for k, v := range f.state.meta {
 		payload.Meta[k] = v
 	}
@@ -297,6 +303,18 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 		}
 		_ = s.upsertEnvironment(env)
 	}
+	for _, cred := range payload.ScopedCredentials {
+		if cred == nil {
+			continue
+		}
+		_ = s.upsertScopedCredential(cred)
+	}
+	for _, delivery := range payload.WebhookDeliveries {
+		if delivery == nil {
+			continue
+		}
+		s.putWebhookDeliveryIfAbsent(delivery)
+	}
 	for _, rec := range payload.CheckRuns {
 		if rec == nil {
 			continue
@@ -427,5 +445,13 @@ func (s *fsmState) adopt(other *fsmState) {
 	s.workflowCounters = other.workflowCounters
 	s.traces = other.traces
 	s.imageCacheUsage = other.imageCacheUsage
+	// Per-run credentials and webhook delivery-dedup records are FSM state
+	// (SEC-003/SEC-007) and MUST survive a snapshot restore: without these
+	// adoptions, every Raft snapshot install or restart-restore silently
+	// wiped the credential store — in-flight runs' callbacks then 401 (the
+	// same lockout class as the RecordLoad defect) and delivery replay
+	// protection was lost.
+	s.scopedCredentials = other.scopedCredentials
+	s.webhookDeliveries = other.webhookDeliveries
 	s.meta = other.meta
 }

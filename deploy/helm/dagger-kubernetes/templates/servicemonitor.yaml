@@ -18,4 +18,14 @@ spec:
       path: /metrics
       interval: {{ .Values.serviceMonitor.interval | quote }}
       scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout | quote }}
+      {{- if .Values.supervisor.config.server.metricsRequireAuth }}
+      # SEC-005: the public /metrics endpoint requires the bearer token from the
+      # release's metrics Secret. credentialsFile is a path inside the Prometheus
+      # pod, so the Secret must also be mounted there (see the docs: mount it
+      # with `prometheus.prometheusSpec.secrets` under the same name/key the
+      # supervisor uses below).
+      authorization:
+        type: Bearer
+        credentialsFile: /etc/prometheus/secrets/{{ .Values.supervisor.config.server.metricsAuthTokenSecret.name | default (printf "%s-metrics-token" (include "dagger-kubernetes.fullname" .)) }}/{{ .Values.supervisor.config.server.metricsAuthTokenSecret.key | default "token" }}
+      {{- end }}
 {{- end }}

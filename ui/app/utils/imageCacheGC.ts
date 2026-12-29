@@ -5,6 +5,56 @@ import type { ImageCacheGCMirrorResult, ImageCacheGCRunRequest, ImageCacheGCRunS
 // this run only.
 export type GCDryRunOverride = 'default' | 'true' | 'false'
 
+// GCMirrorAll is the mirror selector sentinel for "all mirrors". Reka UI's
+// SelectItem rejects an empty-string value ("A <SelectItem /> must have a value
+// prop that is not an empty string"), so the panel cannot use the API's
+// empty-mirror_id representation as an option value; it selects 'all' instead
+// and gcMirrorId maps it back at the request boundary.
+export const GCMirrorAll = 'all'
+
+// GCMirrorOption is one entry of the mirror selector.
+export interface GCMirrorOption {
+  label: string
+  value: string
+}
+
+// gcMirrorOptions builds the mirror selector items: the all-mirrors sentinel
+// first, then one entry per configured mirror. No value is ever empty.
+export function gcMirrorOptions(mirrors: { id: string }[]): GCMirrorOption[] {
+  return [
+    { label: 'All mirrors', value: GCMirrorAll },
+    ...mirrors.map((m) => ({ label: m.id, value: m.id })),
+  ]
+}
+
+// gcMirrorId maps a selector value to the API mirror_id: the 'all' sentinel
+// becomes '' (the backend's all-mirrors representation, unchanged), any other
+// value is a mirror ID and is forwarded as-is.
+export function gcMirrorId(selection: string): string {
+  return selection === GCMirrorAll ? '' : selection
+}
+
+// gcMirrorScopeText renders the selector value in the run confirmation copy.
+export function gcMirrorScopeText(selection: string): string {
+  return selection === GCMirrorAll ? 'all mirrors' : `mirror ${selection}`
+}
+
+// GCDryRunOption is one entry of the tri-state dry-run selector.
+export interface GCDryRunOption {
+  label: string
+  value: GCDryRunOverride
+}
+
+// gcDryRunOptions builds the tri-state dry-run selector items, labelled with
+// the configured mode the 'default' entry falls back to.
+export function gcDryRunOptions(configDryRun: boolean): GCDryRunOption[] {
+  return [
+    { label: `Config default (dry-run: ${configDryRun ? 'on' : 'off'})`, value: 'default' },
+    { label: 'Dry-run — no deletion', value: 'true' },
+    { label: 'Real run — deletes manifests', value: 'false' },
+  ]
+}
+
 // effectiveDryRun resolves the tri-state override against the configured
 // dry_run: 'default' follows the config, anything else forces the run mode.
 export function effectiveDryRun(configDryRun: boolean, override: GCDryRunOverride): boolean {
@@ -16,7 +66,8 @@ export function effectiveDryRun(configDryRun: boolean, override: GCDryRunOverrid
 // gcRunRequest builds the POST /api/v1/image-cache/gc/run body. The backend
 // dry_run field is a pointer: 'default' omits the key entirely so the server
 // falls back to the configured dry_run; an explicit override sends the
-// boolean. An empty mirrorID means "all mirrors".
+// boolean. mirrorID is the API value (an empty string means "all mirrors"), so
+// callers holding a selector value map it through gcMirrorId first.
 export function gcRunRequest(mirrorID: string, override: GCDryRunOverride): ImageCacheGCRunRequest {
   const req: ImageCacheGCRunRequest = { mirror_id: mirrorID }
   if (override === 'true') req.dry_run = true

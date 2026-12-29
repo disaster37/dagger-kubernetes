@@ -160,7 +160,7 @@ func newGitHubRefreshEnv(t *testing.T) *githubRefreshEnv {
 		IsLeader: func() bool { return true },
 	})
 
-	user, err := usersSvc.Create(ctx, "refresh-dev", "password123", domain.RoleUser)
+	user, err := usersSvc.Create(ctx, service.CreateUserParams{Username: "refresh-dev", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatal(err)
 	}

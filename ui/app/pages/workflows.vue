@@ -64,9 +64,12 @@
       <UEmpty v-if="!runs.length" icon="i-lucide-workflow" title="No workflow runs" description="Workflows run after checks succeed or on manual dispatch." />
     </UCard>
 
-    <UModal v-model:open="showDispatch">
-      <UCard>
-        <template #header><h2 class="font-semibold">Dispatch workflow</h2></template>
+    <!-- UModal's DEFAULT slot is Reka's DialogTrigger (the element that opens
+         the dialog), not the dialog content: content must go into #body and
+         #footer, or the dialog opens empty and the form renders under the
+         aria-hidden trigger. -->
+    <UModal v-model:open="showDispatch" title="Dispatch workflow">
+      <template #body>
         <div class="space-y-3">
           <USelect v-model="dispatchProject" :items="projectOptions" placeholder="Project" />
           <USelect v-model="dispatchWorkflowName" :items="workflowOptions" placeholder="Workflow" />
@@ -77,9 +80,17 @@
             <USwitch v-else-if="input.type === 'boolean'" v-model="dispatchValues[name]" />
             <UInput v-else :model-value="String(dispatchValues[name] ?? '')" :type="input.type === 'number' ? 'number' : 'text'" @update:model-value="v => dispatchValues[name] = v" />
           </div>
-          <UButton :loading="dispatching" @click="dispatch">Run</UButton>
+          <UAlert v-if="dispatchBlockedReason" color="warning" variant="soft" :description="dispatchBlockedReason" />
         </div>
-      </UCard>
+      </template>
+      <template #footer>
+        <div class="flex w-full justify-end gap-2">
+          <UButton color="neutral" variant="outline" :disabled="dispatching" @click="showDispatch = false">
+            Cancel
+          </UButton>
+          <UButton :loading="dispatching" :disabled="!canDispatch" @click="dispatch">Run</UButton>
+        </div>
+      </template>
     </UModal>
   </div>
 </template>
@@ -138,7 +149,30 @@ async function reject(runId: string, job: string) {
   await rejectWorkflowJob(runId, job, 'rejected from UI')
   await load()
 }
+// dispatchBlockedReason names the first missing selection or required input so
+// the dialog can explain why Run stays disabled; empty means the form is ready.
+const dispatchBlockedReason = computed(() => {
+  if (!dispatchProject.value) return 'Select a project.'
+  if (!dispatchWorkflowName.value) return 'Select a workflow.'
+  if (!dispatchRef.value.trim()) return 'Enter a git ref.'
+  const missing = Object.entries(dispatchInputs.value)
+    .filter(([name, input]) => input.required && !hasInputValue(dispatchValues.value[name]))
+    .map(([name]) => name)
+  if (missing.length) return `Fill in the required input(s): ${missing.join(', ')}.`
+  return ''
+})
+const canDispatch = computed(() => dispatchBlockedReason.value === '')
+
+function hasInputValue(v: unknown): boolean {
+  if (v === undefined || v === null) return false
+  if (typeof v === 'string') return v.trim() !== ''
+  return true
+}
+
 async function dispatch() {
+  // Run is disabled without a valid selection, and never dispatches a partial
+  // request if it is triggered programmatically.
+  if (!canDispatch.value) return
   dispatching.value = true
   try {
     await dispatchWorkflow(org.value, {

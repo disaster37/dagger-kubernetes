@@ -661,55 +661,6 @@ func githubRepoPath(repo string) (string, error) {
 	return fmt.Sprintf("%s/%s", owner, name), nil
 }
 
-// GetActionsPublicKey fetches the repo's Actions secrets public key
-// (GET /repos/{owner}/{repo}/actions/secrets/public-key).
-func (c *GitHubClient) GetActionsPublicKey(ctx context.Context, apiBaseURL, token, owner, repo string) (*domain.GitHubActionsPublicKey, error) {
-	owner, err := pathSegment(owner)
-	if err != nil {
-		return nil, err
-	}
-	repo, err = pathSegment(repo)
-	if err != nil {
-		return nil, err
-	}
-	var out domain.GitHubActionsPublicKey
-	if _, err := c.getJSON(ctx, apiBaseURL, token, fmt.Sprintf("/repos/%s/%s/actions/secrets/public-key", owner, repo), &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// PutActionsSecret creates or updates one Actions secret (PUT
-// /repos/{owner}/{repo}/actions/secrets/{name}). valuePlaintext is seal-boxed
-// with the repo public key before sending. Idempotent (PUT semantics).
-func (c *GitHubClient) PutActionsSecret(ctx context.Context, apiBaseURL, token, owner, repo, name, valuePlaintext string, key *domain.GitHubActionsPublicKey) error {
-	owner, err := pathSegment(owner)
-	if err != nil {
-		return err
-	}
-	repo, err = pathSegment(repo)
-	if err != nil {
-		return err
-	}
-	name, err = pathSegment(name)
-	if err != nil {
-		return err
-	}
-	encrypted, err := sealBoxSecret(key.PublicKey, valuePlaintext)
-	if err != nil {
-		return fmt.Errorf("seal actions secret: %w", err)
-	}
-	body, err := json.Marshal(map[string]string{
-		"encrypted_value": encrypted,
-		"key_id":          key.KeyID,
-	})
-	if err != nil {
-		return fmt.Errorf("encode actions secret: %w", err)
-	}
-	base := c.apiBaseURL(apiBaseURL)
-	return c.doJSON(ctx, http.MethodPut, fmt.Sprintf("%s/repos/%s/%s/actions/secrets/%s", base, owner, repo, name), token, body)
-}
-
 // CreateActionsVariable creates one Actions variable (POST
 // /repos/{owner}/{repo}/actions/variables). Returns domain.ErrConflict on 422
 // (already exists) so the caller can PATCH instead.

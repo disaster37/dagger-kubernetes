@@ -230,7 +230,7 @@ func TestHandleOTelBroadcastsToLiveSubscriber(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer collector.Close()
-	s.otelProxy = s.newHertzProxy(collector.URL, nil, "collector")
+	s.otelProxy = s.newHertzProxy(collector.URL, nil)
 
 	e := route.NewEngine(config.NewOptions(nil))
 	e.POST("/v1/traces", s.handleOTel("traces"))

@@ -59,7 +59,7 @@ func testLogger() *logrus.Logger { return observ.NewTestLogger() }
 // seedUserSvc creates a user (always RoleUser) via the UserService and returns it.
 func seedUserSvc(t *testing.T, svc *UserService, username string) *domain.User {
 	t.Helper()
-	u, err := svc.Create(context.Background(), username, "password123", domain.RoleUser)
+	u, err := svc.Create(context.Background(), CreateUserParams{Username: username, Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("seed user: %v", err)
 	}

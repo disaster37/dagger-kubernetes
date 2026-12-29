@@ -1,12 +1,88 @@
 package domain
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
+
+// Webhook delivery state machine values (SEC-007). A delivery is recorded once
+// per (provider, source, delivery ID) so a replay after a terminal outcome is a
+// no-op instead of a second dispatch.
+const (
+	WebhookStateReceived        = "received"
+	WebhookStateDispatched      = "dispatched"
+	WebhookStateIgnored         = "ignored"
+	WebhookStateFailed          = "failed"
+	WebhookStateFailedPermanent = "failed_permanent"
+)
+
+// WebhookDelivery is the replicated delivery-dedup record for one forge
+// webhook delivery.
+type WebhookDelivery struct {
+	Provider   string    `json:"provider"`
+	DeliveryID string    `json:"delivery_id"`
+	SourceID   string    `json:"source_id"`
+	OrgID      string    `json:"org_id"`
+	State      string    `json:"state"`
+	Attempts   int       `json:"attempts"`
+	Result     string    `json:"result,omitempty"`
+	ReceivedAt time.Time `json:"received_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// Terminal reports whether the delivery reached a final state (a later
+// redelivery must not dispatch again).
+func (d *WebhookDelivery) Terminal() bool {
+	if d == nil {
+		return false
+	}
+	switch d.State {
+	case WebhookStateDispatched, WebhookStateIgnored, WebhookStateFailedPermanent:
+		return true
+	}
+	return false
+}
+
+// WebhookDeliveryTransition is the deterministic state delta applied by
+// WebhookDeliveryRepository.CAS. It is a declarative value (never a closure) so
+// every Raft peer applies an identical result.
+type WebhookDeliveryTransition struct {
+	// ExpectedState must equal the stored state for the transition to apply.
+	ExpectedState string
+	// Outcome reports what happened when ExpectedState did not match. It is
+	// informational and never mutates the record.
+	Outcome string
+	// ToState is the next state.
+	ToState string
+	// Attempts is the absolute attempt counter; 0 leaves it unchanged.
+	Attempts int
+	// Result is the human-readable outcome detail (reason, runner outcome).
+	Result string
+	// At is the transition timestamp.
+	At time.Time
+}
+
+// WebhookDeliveryRepository persists delivery-dedup records in the replicated
+// store so a replay handled by any pod is recognized.
+type WebhookDeliveryRepository interface {
+	// PutIfAbsent stores d when no record exists for (provider, sourceID,
+	// deliveryID) and reports whether it was stored.
+	PutIfAbsent(ctx context.Context, d *WebhookDelivery) (bool, error)
+	// Get returns the record or ErrNotFound.
+	Get(ctx context.Context, provider, sourceID, deliveryID string) (*WebhookDelivery, error)
+	// CAS applies tr atomically when the stored state matches
+	// tr.ExpectedState. A non-matching state is not an error: applied=false is
+	// returned with the current record.
+	CAS(ctx context.Context, provider, sourceID, deliveryID string, tr *WebhookDeliveryTransition) (bool, *WebhookDelivery, error)
+	// DeleteExpired removes terminal records whose UpdatedAt is older than
+	// now-retention and returns the number removed.
+	DeleteExpired(ctx context.Context, now time.Time, retention time.Duration) (int, error)
+}
 
 // WebhookDisposition is the classification of one forge delivery: whether it is
 // actionable, the reason when it is not, the raw provider event name, and the
@@ -250,7 +326,8 @@ func parseGitStyleWebhook(provider ForgeKind, event string, body []byte) (*Webho
 				SHA  string `json:"sha"`
 				Ref  string `json:"ref"`
 				Repo struct {
-					ID int64 `json:"id"`
+					ID       int64  `json:"id"`
+					CloneURL string `json:"clone_url"`
 				} `json:"repo"`
 			} `json:"head"`
 			Base struct {
@@ -276,7 +353,8 @@ func parseGitStyleWebhook(provider ForgeKind, event string, body []byte) (*Webho
 				Head struct {
 					SHA  string `json:"sha"`
 					Repo struct {
-						ID int64 `json:"id"`
+						ID       int64  `json:"id"`
+						CloneURL string `json:"clone_url"`
 					} `json:"repo"`
 				} `json:"head"`
 				Base struct {
@@ -308,6 +386,7 @@ func parseGitStyleWebhook(provider ForgeKind, event string, body []byte) (*Webho
 		ev.SourceRepoID = fmt.Sprintf("%d", payload.PullRequest.Head.Repo.ID)
 		ev.TargetRepoID = fmt.Sprintf("%d", payload.PullRequest.Base.Repo.ID)
 		ev.IsFork = ev.SourceRepoID != ev.TargetRepoID
+		ev.HeadCloneURL = payload.PullRequest.Head.Repo.CloneURL
 	case "release":
 		ev.Release = payload.Release.TagName
 		ev.Tag = payload.Release.TagName
@@ -321,6 +400,7 @@ func parseGitStyleWebhook(provider ForgeKind, event string, body []byte) (*Webho
 			ev.SourceRepoID = fmt.Sprintf("%d", payload.Issue.PullRequest.Head.Repo.ID)
 			ev.TargetRepoID = fmt.Sprintf("%d", payload.Issue.PullRequest.Base.Repo.ID)
 			ev.IsFork = ev.SourceRepoID != ev.TargetRepoID
+			ev.HeadCloneURL = payload.Issue.PullRequest.Head.Repo.CloneURL
 		}
 	}
 	return ev, nil

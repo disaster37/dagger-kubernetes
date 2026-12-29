@@ -22,12 +22,6 @@ type fakeGitHubActionsAPI struct {
 	userIDCalls       []string
 }
 
-func (f *fakeGitHubActionsAPI) GetActionsPublicKey(context.Context, string, string, string, string) (*domain.GitHubActionsPublicKey, error) {
-	return nil, errors.New("not implemented")
-}
-func (f *fakeGitHubActionsAPI) PutActionsSecret(context.Context, string, string, string, string, string, string, *domain.GitHubActionsPublicKey) error {
-	return errors.New("not implemented")
-}
 func (f *fakeGitHubActionsAPI) CreateActionsVariable(context.Context, string, string, string, string, string, string) error {
 	return errors.New("not implemented")
 }
@@ -82,14 +76,18 @@ func seedApprovalForgeSource(t *testing.T, store *repository.RaftStore) {
 	seedForgeSource(t, store, secretSvc)
 }
 
+// approvalTestPRNumber is the pull request number shared by the issue_comment
+// fixture and the seeded CheckRunRecord: the tag must bind to the same PR.
+const approvalTestPRNumber = 1
+
 // issueCommentBody builds an issue_comment webhook payload for a PR comment.
 func issueCommentBody(body, author, association, sha string) []byte {
 	return []byte(fmt.Sprintf(`{
 		"action": "created",
 		"comment": {"body": %q, "user": {"login": %q}, "author_association": %q},
-		"issue": {"number": 1, "pull_request": {"head": {"sha": %q, "repo": {"id": 1}}, "base": {"repo": {"id": 2}}}},
+		"issue": {"number": %d, "pull_request": {"head": {"sha": %q, "repo": {"id": 1}}, "base": {"repo": {"id": 2}}}},
 		"repository": {"full_name": "acme/repo"}
-	}`, body, author, association, sha))
+	}`, body, author, association, approvalTestPRNumber, sha))
 }
 
 // createOAuthUser creates a dagger user linked to GitHub numeric ID 42.
@@ -186,12 +184,13 @@ func TestHandleIssueCommentIncludeSecretsAuthorization(t *testing.T) {
 		t.Helper()
 		checkRuns := repository.NewCheckRunRepo(store)
 		rec := &domain.CheckRunRecord{
-			ID:     fmt.Sprintf("check-src-1-%s", sha),
-			OrgID:  "acme",
-			Repo:   "acme/repo",
-			SHA:    sha,
-			Status: "waiting_approval",
-			IsFork: true,
+			ID:       fmt.Sprintf("check-src-1-%s", sha),
+			OrgID:    "acme",
+			Repo:     "acme/repo",
+			SHA:      sha,
+			PRNumber: approvalTestPRNumber,
+			Status:   "waiting_approval",
+			IsFork:   true,
 		}
 		if err := checkRuns.Upsert(ctx, rec); err != nil {
 			t.Fatal(err)

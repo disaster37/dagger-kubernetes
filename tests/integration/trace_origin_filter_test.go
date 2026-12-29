@@ -91,11 +91,11 @@ func TestTraceOriginFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create group: %v", err)
 	}
-	alice, err := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	alice, err := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create alice: %v", err)
 	}
-	bob, err := env.users.Create(ctx, "bob", "password123", domain.RoleUser)
+	bob, err := env.users.Create(ctx, service.CreateUserParams{Username: "bob", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create bob: %v", err)
 	}

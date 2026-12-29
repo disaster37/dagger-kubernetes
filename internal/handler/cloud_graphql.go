@@ -34,7 +34,27 @@ func (s *Server) handleCloudGraphQL(ctx context.Context, c *app.RequestContext) 
 	if !decodeBody(c, &req) {
 		return
 	}
-	execCtx := repository.WithGraphQLIdentity(ctx, repository.GraphQLIdentity{UserID: id.UserID, OrgID: id.OrgID})
+	// SEC-001: machine credentials are limited to a read-only root-field
+	// allowlist; the request is refused before any resolver runs.
+	if gateErr := authorizeGraphQLRequest(id, req.Query, req.OperationName); gateErr != nil {
+		s.logger.WithFields(logrus.Fields{
+			"auth_method":    id.Method,
+			"service_scope":  id.ServiceScope,
+			"is_fork_run":    id.IsForkRun,
+			"operation_name": req.OperationName,
+			"reason":         gateErr.reason,
+			"parse_failure":  gateErr.unknownOp,
+		}).Warn("graphql request denied by credential policy")
+		writeError(c, consts.StatusForbidden, gateErr.reason)
+		return
+	}
+	execCtx := repository.WithGraphQLIdentity(ctx, repository.GraphQLIdentity{
+		UserID: id.UserID,
+		OrgID:  id.OrgID,
+		RunID:  id.RunID,
+		Repo:   id.Repo,
+		IsFork: id.IsForkRun,
+	})
 	started := time.Now()
 	out := runCloudGraphQL(s, execCtx, req.Query, req.OperationName, req.Variables)
 	if s.cfg != nil && s.cfg.GraphQLLogQueries {

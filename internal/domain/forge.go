@@ -112,6 +112,31 @@ func hostFromURL(raw string) string {
 	return u.Host
 }
 
+// EqualRepoSlug reports whether two repository references name the same
+// repository. Both the bare "owner/name" form and a host-qualified
+// "<host>/owner/name" form are accepted; the comparison is case-insensitive on
+// the trailing owner/name segments.
+func EqualRepoSlug(a, b string) bool {
+	ao, an := repoTail(a)
+	bo, bn := repoTail(b)
+	if ao == "" || an == "" || bo == "" || bn == "" {
+		return false
+	}
+	return strings.EqualFold(ao, bo) && strings.EqualFold(an, bn)
+}
+
+// repoTail returns the last two slash-separated segments of a repository
+// reference, with any trailing ".git" and surrounding slashes removed.
+func repoTail(repo string) (owner, name string) {
+	repo = strings.Trim(strings.TrimSpace(repo), "/")
+	repo = strings.TrimSuffix(repo, ".git")
+	parts := strings.Split(repo, "/")
+	if len(parts) < 2 {
+		return "", ""
+	}
+	return parts[len(parts)-2], parts[len(parts)-1]
+}
+
 // CanonicalForgeRepo returns the canonical "<host>/<owner>/<name>" form of a
 // repository slug. A repo already carrying a host segment is returned with the
 // scheme and .git suffix stripped; otherwise the provider's host derived from
@@ -152,13 +177,25 @@ type WebhookEvent struct {
 	SourceRepoID  string
 	TargetRepoID  string
 	IsFork        bool
-	Release       string
+	// HeadCloneURL is the PR head repository's HTTPS clone URL from the
+	// verified webhook payload. It is trusted only after the HMAC/delivery
+	// verification and only used for fork runs, which are cloned without a
+	// credential (SEC-003).
+	HeadCloneURL string
+	Release      string
 	// Issue-comment approval-tag fields (issue #91). CommentAssociation is
 	// client-influenced (from the webhook payload) and must be cross-checked
 	// against the GitHub collaborator permission API before being trusted.
 	CommentBody        string // raw comment body (for approval tag parsing)
 	CommentAuthor      string // forge login of the commenter
 	CommentAssociation string // author_association from payload (UNTRUSTED — verify via API)
+}
+
+// IsPullRequestComment reports whether the parsed issue_comment event is
+// attached to a pull request. The parser only fills PRNumber and SHA for PR
+// comments, so both must be present.
+func (e *WebhookEvent) IsPullRequestComment() bool {
+	return e != nil && e.Event == "issue_comment" && e.PRNumber > 0 && e.SHA != ""
 }
 
 // CheckState is a commit-status/check-run state.
@@ -211,21 +248,24 @@ type CheckItem struct {
 
 // CheckRunRecord is the replicated Cloud Checks run state.
 type CheckRunRecord struct {
-	ID             string     `json:"id"`
-	OrgID          string     `json:"org_id"`
-	ProjectID      string     `json:"project_id"`
-	SourceID       string     `json:"source_id"`
-	Provider       ForgeKind  `json:"provider"`
-	Repo           string     `json:"repo"`
-	Event          string     `json:"event"`
-	SHA            string     `json:"sha"`
-	BeforeSHA      string     `json:"before_sha,omitempty"`
-	Ref            string     `json:"ref"`
-	DefaultBranch  string     `json:"default_branch,omitempty"`
-	TargetBranch   string     `json:"target_branch,omitempty"`
-	Tag            string     `json:"tag,omitempty"`
-	PRNumber       int        `json:"pr_number,omitempty"`
-	IsFork         bool       `json:"is_fork"`
+	ID            string    `json:"id"`
+	OrgID         string    `json:"org_id"`
+	ProjectID     string    `json:"project_id"`
+	SourceID      string    `json:"source_id"`
+	Provider      ForgeKind `json:"provider"`
+	Repo          string    `json:"repo"`
+	Event         string    `json:"event"`
+	SHA           string    `json:"sha"`
+	BeforeSHA     string    `json:"before_sha,omitempty"`
+	Ref           string    `json:"ref"`
+	DefaultBranch string    `json:"default_branch,omitempty"`
+	TargetBranch  string    `json:"target_branch,omitempty"`
+	Tag           string    `json:"tag,omitempty"`
+	PRNumber      int       `json:"pr_number,omitempty"`
+	IsFork        bool      `json:"is_fork"`
+	// HeadCloneURL is the fork head repository's clone URL for a fork run; it
+	// is never combined with a clone credential (SEC-003).
+	HeadCloneURL   string     `json:"head_clone_url,omitempty"`
 	IsRelease      bool       `json:"is_release"`
 	Status         string     `json:"status"` // waiting_approval | running | success | failed | canceled
 	IncludeSecrets bool       `json:"include_secrets"`
@@ -337,6 +377,10 @@ type CheckJobRunner interface {
 
 // JobState is the observed state of a runner Job.
 type JobState string
+
+// Known reports whether the state names an existing Job. The empty state means
+// the runner could not tell (no Job found) and is treated like unknown.
+func (s JobState) Known() bool { return s != "" && s != JobStateUnknown }
 
 const (
 	JobStateUnknown   JobState = "unknown"

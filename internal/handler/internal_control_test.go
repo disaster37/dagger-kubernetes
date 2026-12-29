@@ -3,7 +3,9 @@ package handler
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server"
 	"github.com/cloudwego/hertz/pkg/common/ut"
 
+	"github.com/disaster/dagger-kubernetes/internal/domain"
 	"github.com/disaster/dagger-kubernetes/internal/repository"
 )
 
@@ -113,6 +116,109 @@ func TestInternalControlListenerServesMintingCALeaf(t *testing.T) {
 	}
 	if err := dial("wrong.internal-control.test"); err == nil {
 		t.Fatal("handshake with a non-matching ServerName must fail verification")
+	}
+}
+
+// TestInternalControlListenerRequiresClientCert proves the internal listener
+// enforces mTLS with no optional mode: a cert-less handshake is rejected, a leaf
+// minted by the minting CA is accepted, and a leaf from a foreign CA is rejected
+// (SEC-006).
+func TestInternalControlListenerRequiresClientCert(t *testing.T) {
+	ca, err := repository.NewMintingCA(time.Hour)
+	if err != nil {
+		t.Fatalf("NewMintingCA: %v", err)
+	}
+	foreignCA, err := repository.NewMintingCA(time.Hour)
+	if err != nil {
+		t.Fatalf("foreign NewMintingCA: %v", err)
+	}
+	certPEM, keyPEM, err := ca.IssueServerCertificate(
+		"supervisor-internal", "dagger-kubernetes", []string{"internal-control.test"}, time.Hour,
+	)
+	if err != nil {
+		t.Fatalf("IssueServerCertificate: %v", err)
+	}
+	leaf, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+
+	clientLeaf := func(source domain.MintingCA) tls.Certificate {
+		t.Helper()
+		sc, err := source.MintClientCert("follower")
+		if err != nil {
+			t.Fatalf("MintClientCert: %v", err)
+		}
+		key, err := x509.ParsePKCS8PrivateKey(sc.PrivateKey)
+		if err != nil {
+			t.Fatalf("parse client key: %v", err)
+		}
+		return tls.Certificate{Certificate: sc.CertificateChain, PrivateKey: key}
+	}
+
+	env := newTestEnv(t)
+	s := env.server
+	s.cfg.ControlAddr = ":8080"
+	s.cfg.InternalTLSCert = &leaf
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	s.cfg.InternalListener = ln
+	s.startInternalControlListener()
+	if s.internalListener == nil {
+		t.Fatal("internal listener not bound")
+	}
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.Shutdown(shutdownCtx)
+	})
+
+	// The listener trusts the server's own minting CA, so the accepted leaf must
+	// be minted by that CA (not by an unrelated one).
+	trustedCA := s.mintingCA
+
+	// TLS 1.3 reports a missing client certificate only when the first
+	// application byte is written, so the probe is a real request, not a dial.
+	get := func(certs []tls.Certificate) (int, error) {
+		cfg := &tls.Config{
+			RootCAs:    ca.CertPool(),
+			ServerName: "internal-control.test",
+			MinVersion: tls.VersionTLS12,
+		}
+		if len(certs) > 0 {
+			cfg.Certificates = certs
+		}
+		client := &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: cfg,
+				DialContext:     (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+			},
+		}
+		resp, err := client.Get("https://" + s.internalListener.Addr().String() + "/metrics")
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		return resp.StatusCode, nil
+	}
+
+	if _, err := get(nil); err == nil {
+		t.Fatal("a cert-less request must be rejected")
+	}
+	if _, err := get([]tls.Certificate{clientLeaf(foreignCA)}); err == nil {
+		t.Fatal("a request signed by a foreign CA must be rejected")
+	}
+	code, err := get([]tls.Certificate{clientLeaf(trustedCA)})
+	if err != nil {
+		t.Fatalf("a minting-CA leaf must be accepted: %v", err)
+	}
+	// The internal listener bypasses /metrics auth, so a served request proves
+	// the client certificate was verified.
+	if code != http.StatusOK {
+		t.Fatalf("internal /metrics status = %d, want 200", code)
 	}
 }
 
