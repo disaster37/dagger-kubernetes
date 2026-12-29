@@ -19,6 +19,11 @@ The UI exposes two run histories that both look like "CI ran something":
 Users asked why the two pages exist and whether they could be one table. A
 merged view was prototyped mentally against the data models and rejected.
 
+Both features are now **enabled by default** (ADR-056/ADR-057 updates), which
+makes the split more visible, not less necessary: the two histories still have
+different lifecycles, triggers, payloads and authorization, and each has its own
+kill switch (`checks.enabled` / `workflows.enabled`).
+
 ## Decision
 
 Keep the two pages. Add explicit cross-links and clarifying subtitles instead of

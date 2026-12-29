@@ -151,7 +151,7 @@ Start from your captured values (`helm get values`) and apply:
 | `supervisor.config.fleet.isolation` | *(absent)* | `"per_org"` (recommended) | New default; `"shared"` is deprecated (warns, forbids a second org). |
 | `supervisor.cacheScratch.sizeLimit` | *(absent)* | `"8Gi"` | Remote-cache index scratch. |
 | `supervisor.gomemlimit` | *(absent)* | e.g. `"3GiB"` | Optional; set below the container memory limit. Must use a Go unit (`B`/`KiB`/`MiB`/`GiB`/`TiB`, plain bytes, or `off`). |
-| `supervisor.config.cache.remote.enabled` | *(absent)* | `true` to enable | Read-through remote cache (engines ≥ `v1.0.0-beta.28`); also set `s3EngineEndpoint` to the S3 host engines dial. |
+| `supervisor.config.cache.remote.enabled` | *(absent)* | `true` to enable | Read-through remote cache (engines ≥ `v1.0.0-beta.28`). The presign host is derived automatically from `cache.s3.endpoint` / the bundled MinIO Service; set `cache.remote.engineEndpoint` explicitly for an external S3. |
 | `supervisor.config.checks.enabled` | *(absent)* | `true` to enable Cloud Checks | Job image defaults to the supervisor image (now includes git + runner). |
 | `supervisor.config.workflows.enabled` | *(absent)* | `true` to enable workflows | Same runner defaults. |
 | `supervisor.config.forge.github.oauth.clientId` | *(absent)* | set to enable GitHub linking | Device flow needs only `clientId`; the redirect flow also needs `clientSecret` (or `clientSecretRef`). |
@@ -262,7 +262,9 @@ supervisor:
     cache:
       remote:
         enabled: true
-        s3EngineEndpoint: "<release>-minio.<namespace>.svc:9000"  # host engines dial
+        # engineEndpoint: host engines dial for presigned URLs. Empty derives it
+        # from cache.s3.endpoint, or the bundled MinIO Service when minio is on.
+        # engineEndpoint: "<release>-minio.<namespace>.svc:9000"
         # bucket: defaults to cache.s3.bucket
 ```
 
@@ -313,8 +315,8 @@ dataIngress:
 ## 11. Troubleshooting & known issues
 
 - **`x509: certificate signed by unknown authority` / no Raft quorum after the rollout.** The Raft TLS keyring can split if a CA rotation was in flight when pods restarted. Recovery: restart the affected pods in place (`kubectl exec ... -- kill -TERM 1`), and if needed temporarily add the previous CA to the `<release>-raft-ca` Secret so trust pools overlap. If the cluster cannot recover, use Option B — it is faster and safer for dev/test.
-- **`supervisor.config.raft.recoveryMode` has no effect.** The value is documented but not rendered by the chart; set `DAGGER_KUBERNETES_RAFT_RECOVERY_MODE=true` (or edit the ConfigMap) if you need it.
+- **`supervisor.config.raft.recoveryMode` has no effect.** The key is not a Helm value (it was removed from `values.yaml` because the chart never rendered it); set `DAGGER_KUBERNETES_RAFT_RECOVERY_MODE=true`, or in rare cases edit the ConfigMap, if you need it.
 - **Old engine fleets keep running.** They are not adopted by the new per-org naming; delete them (§7 note) or let the idle-version GC reclaim them.
-- **Remote cache does not connect.** Check: engine ≥ `v1.0.0-beta.28`; `s3EngineEndpoint` equals the S3 host engines dial; the ingress allows WebSocket upgrades to `/v1/engine` (on NGINX Inc add `nginx.org/websocket-services: <release>-dagger-kubernetes-control`).
+- **Remote cache does not connect.** Check: engine ≥ `v1.0.0-beta.28`; the rendered `cache.remote.s3_engine_endpoint` equals the S3 host engines dial (override with `cache.remote.engineEndpoint`); the ingress allows WebSocket upgrades to `/v1/engine` (on NGINX Inc add `nginx.org/websocket-services: <release>-dagger-kubernetes-control`).
 - **Follower `/api/v1/remote-cache` shows 0 entries.** Stats are per-pod (local index); query the leader or S3 for totals.
 - **Rollback.** Rolling back to `0.0.10` after `0.1.0` has written data is not supported. Restore the PVC backups taken in §7 step 2, or recreate.

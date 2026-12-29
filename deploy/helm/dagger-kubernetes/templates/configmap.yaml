@@ -1,3 +1,4 @@
+{{- include "dagger-kubernetes.validateRunnerNamespaces" . }}
 {{- if eq (include "dagger-kubernetes.dataplaneTLSProvider" .) "external" }}
 {{- if not (or .Values.dataCert.enabled (ne (include "dagger-kubernetes.dataTLSSecretName" .) "")) }}
 {{- if not (and .Values.supervisor.dataplane.tls.crt .Values.supervisor.dataplane.tls.key) }}
@@ -188,16 +189,17 @@ data:
         region: {{ .Values.supervisor.config.cache.s3.region | quote }}
         endpoint: {{ include "dagger-kubernetes.s3Endpoint" . | quote }}
         use_ssl: {{ .Values.supervisor.config.cache.s3.useSSL }}
-        # S3 credentials are NOT rendered here: the supervisor reads them from
-        # the engine-s3-auth Secret (keys accessKey/secretKey) via
-        # DAGGER_KUBERNETES_CACHE_S3_* env vars. Leave the keys empty.
-        access_key: ""
-        secret_key: ""
+        # Credentials are intentionally absent: the supervisor reads them from
+        # the engine-s3-auth Secret via the DAGGER_KUBERNETES_CACHE_S3_* env
+        # vars (empty falls back to the AWS env credential chain).
       remote:
         enabled: {{ .Values.supervisor.config.cache.remote.enabled }}
         bucket: {{ .Values.supervisor.config.cache.remote.bucket | quote }}
         prefix: {{ .Values.supervisor.config.cache.remote.prefix | quote }}
-        s3_engine_endpoint: {{ .Values.supervisor.config.cache.remote.s3EngineEndpoint | quote }}
+        # Host engines dial for presigned URLs: cache.remote.engineEndpoint,
+        # else the deprecated s3EngineEndpoint, else the supervisor's own S3
+        # endpoint (cache.s3.endpoint or the bundled MinIO Service).
+        s3_engine_endpoint: {{ include "dagger-kubernetes.s3EngineEndpoint" . | quote }}
         index_path: {{ .Values.supervisor.config.cache.remote.indexPath | quote }}
         ttl: {{ .Values.supervisor.config.cache.remote.ttl | quote }}
         max_bytes: {{ .Values.supervisor.config.cache.remote.maxBytes | int64 }}
@@ -213,7 +215,7 @@ data:
       # for verifying HTTPS mirrors, mounted by the supervisor StatefulSet from
       # imageCache.tls.caSecretName.
       tls_ca_path: {{ if and .Values.imageCache.tls.enabled .Values.imageCache.tls.caSecretName }}{{ printf "/etc/dagger-kubernetes/image-cache-ca/%s" .Values.imageCache.tls.caSecretKey | quote }}{{ else }}""{{ end }}
-      {{- with .Values.supervisor.config.imageCache.gc }}
+      {{- $ttlGC := fromYaml (include "dagger-kubernetes.imageCacheTTLGC" .) }}
       # TTL garbage collector (ADR-079): automatically prunes cached tags with
       # no activity for max_age. Activity = first sighting, digest change
       # (re-push), or a resolved created timestamp within max_age (multi-arch
@@ -223,11 +225,10 @@ data:
       # the Raft FSM; the sweeper runs only on the Raft leader. dry_run reports
       # candidates without deleting.
       gc:
-        enabled: {{ .enabled }}
-        max_age: {{ .maxAge | quote }}
-        schedule: {{ .schedule | quote }}
-        dry_run: {{ .dryRun }}
-      {{- end }}
+        enabled: {{ $ttlGC.enabled }}
+        max_age: {{ $ttlGC.maxAge | quote }}
+        schedule: {{ $ttlGC.schedule | quote }}
+        dry_run: {{ $ttlGC.dryRun }}
       mirrors:
       {{- range (fromYamlArray (include "dagger-kubernetes.imageCacheRegistries" .)) }}
       {{- $addr := include "dagger-kubernetes.imageCacheMirrorAddress" (dict "root" $ "slug" .slug) }}
@@ -313,7 +314,8 @@ data:
       upstream:
         releases_url: {{ .Values.supervisor.config.cli.upstream.releasesUrl | quote }}
         download_base: {{ .Values.supervisor.config.cli.upstream.downloadBase | quote }}
-        github_token: ""
+        # The token is env-only (DAGGER_KUBERNETES_CLI_UPSTREAM_GITHUB_TOKEN),
+        # never rendered here.
       include_prereleases: {{ .Values.supervisor.config.cli.includePrereleases }}
     log_level: {{ .Values.supervisor.config.logLevel | quote }}
     log_format: {{ .Values.supervisor.config.logFormat | quote }}
@@ -326,12 +328,12 @@ data:
     checks:
       enabled: {{ .Values.supervisor.config.checks.enabled }}
       namespace: {{ default (include "dagger-kubernetes.namespace" .) .Values.supervisor.config.checks.namespace | quote }}
-      job_image: {{ default (printf "%s:%s" .Values.supervisor.image.repository (.Values.supervisor.image.tag | default .Chart.AppVersion)) .Values.supervisor.config.checks.jobImage | quote }}
+      {{- $checksRunner := fromYaml (include "dagger-kubernetes.runnerJob" (dict "root" $ "block" .Values.supervisor.config.checks)) }}
+      job_image: {{ $checksRunner.image | quote }}
       job_image_pull_secrets:
-        {{- $checksPullSecrets := .Values.supervisor.config.checks.jobImagePullSecrets | default .Values.supervisor.image.pullSecrets }}
-        {{- if $checksPullSecrets }}
-        {{- range $checksPullSecrets }}
-        - {{ .name | quote }}
+        {{- if $checksRunner.pullSecrets }}
+        {{- range $checksRunner.pullSecrets }}
+        - {{ . | quote }}
         {{- end }}
         {{- else }} []
         {{- end }}
@@ -344,12 +346,12 @@ data:
     workflows:
       enabled: {{ .Values.supervisor.config.workflows.enabled }}
       namespace: {{ default (include "dagger-kubernetes.namespace" .) .Values.supervisor.config.workflows.namespace | quote }}
-      job_image: {{ default (printf "%s:%s" .Values.supervisor.image.repository (.Values.supervisor.image.tag | default .Chart.AppVersion)) .Values.supervisor.config.workflows.jobImage | quote }}
+      {{- $workflowsRunner := fromYaml (include "dagger-kubernetes.runnerJob" (dict "root" $ "block" .Values.supervisor.config.workflows)) }}
+      job_image: {{ $workflowsRunner.image | quote }}
       job_image_pull_secrets:
-        {{- $workflowsPullSecrets := .Values.supervisor.config.workflows.jobImagePullSecrets | default .Values.supervisor.image.pullSecrets }}
-        {{- if $workflowsPullSecrets }}
-        {{- range $workflowsPullSecrets }}
-        - {{ .name | quote }}
+        {{- if $workflowsRunner.pullSecrets }}
+        {{- range $workflowsRunner.pullSecrets }}
+        - {{ . | quote }}
         {{- end }}
         {{- else }} []
         {{- end }}
@@ -366,7 +368,9 @@ data:
       github_api_url: {{ .Values.supervisor.config.forge.githubApiUrl | quote }}
       gitlab_api_url: {{ .Values.supervisor.config.forge.gitlabApiUrl | quote }}
       gitea_api_url: {{ .Values.supervisor.config.forge.giteaApiUrl | quote }}
-      webhook_secret: ""
+      # The fallback HMAC secret is supplied out-of-band
+      # (DAGGER_KUBERNETES_FORGE_WEBHOOK_SECRET); per-source secrets live in
+      # the encrypted store.
       github:
         allowed_api_urls: {{ .Values.supervisor.config.forge.github.allowedApiUrls | toJson }}
         ca_cert_path: {{ .Values.supervisor.config.forge.github.caCertPath | quote }}

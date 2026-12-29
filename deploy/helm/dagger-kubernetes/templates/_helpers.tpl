@@ -245,17 +245,21 @@ the computed public URL and the provider callback route. */}}
 {{- end -}}
 {{- end -}}
 
-{{/* Resolve the S3 endpoint for the supervisor's shared S3 client (CLI cache).
-When the minio subchart is enabled, defaults to the in-cluster MinIO
-service. */}}
-{{- define "dagger-kubernetes.s3Endpoint" -}}
-{{- if .Values.supervisor.config.cache.s3.endpoint -}}
-{{- .Values.supervisor.config.cache.s3.endpoint -}}
-{{- else if .Values.minio.enabled -}}
+{{/* The in-cluster MinIO Service endpoint (host[:port] only — the scheme comes
+from the consumer's TLS setting). Empty when the minio subchart is disabled.
+Shared by the supervisor's S3 client, the image-cache mirrors and the
+remote-cache presign host. */}}
+{{- define "dagger-kubernetes.minioS3Endpoint" -}}
+{{- if .Values.minio.enabled -}}
 {{- printf "%s.%s.svc:%v" (include "dagger-kubernetes.minioServiceName" .) (include "dagger-kubernetes.namespace" .) (.Values.minio.service.port | default 9000) -}}
-{{- else -}}
-{{- "" -}}
 {{- end -}}
+{{- end -}}
+
+{{/* Resolve the S3 endpoint for the supervisor's shared S3 client (CLI tarball
+cache, OTLP archive, workflow artifacts, remote-cache storage): explicit value
+wins, else the in-cluster MinIO Service. */}}
+{{- define "dagger-kubernetes.s3Endpoint" -}}
+{{- default (include "dagger-kubernetes.minioS3Endpoint" .) .Values.supervisor.config.cache.s3.endpoint -}}
 {{- end -}}
 
 {{/* Resolve the S3 bucket name. Falls back through the hierarchy:
@@ -294,12 +298,70 @@ is enabled; falls back to the engine-s3-auth secret in all cases. */}}
 {{/* Resolve the S3 endpoint for the image-cache mirrors. Explicit value wins;
 otherwise the in-cluster MinIO service when the subchart is enabled. */}}
 {{- define "dagger-kubernetes.imageCacheS3Endpoint" -}}
-{{- if .Values.imageCache.storage.s3.endpoint -}}
-{{- .Values.imageCache.storage.s3.endpoint -}}
-{{- else if .Values.minio.enabled -}}
-{{- printf "%s.%s.svc:%v" (include "dagger-kubernetes.minioServiceName" .) (include "dagger-kubernetes.namespace" .) (.Values.minio.service.port | default 9000) -}}
-{{- else -}}
-{{- "" -}}
+{{- default (include "dagger-kubernetes.minioS3Endpoint" .) .Values.imageCache.storage.s3.endpoint -}}
+{{- end -}}
+
+{{/* Resolve the host engines dial for remote-cache presigned URLs. Precedence:
+the deprecated cache.remote.s3EngineEndpoint, then cache.remote.engineEndpoint,
+then the supervisor's own S3 endpoint (explicit cache.s3.endpoint or the bundled
+MinIO Service). Enabling the remote cache without any resolvable endpoint fails
+the render: an empty presign host silently breaks every engine PUT/GET. */}}
+{{- define "dagger-kubernetes.s3EngineEndpoint" -}}
+{{- $remote := .Values.supervisor.config.cache.remote | default dict -}}
+{{- $endpoint := $remote.s3EngineEndpoint | default $remote.engineEndpoint | default (include "dagger-kubernetes.s3Endpoint" .) -}}
+{{- if and $remote.enabled (not $endpoint) -}}
+{{- fail "cache.remote.enabled requires an S3 endpoint: set supervisor.config.cache.s3.endpoint or supervisor.config.cache.remote.engineEndpoint, or enable the minio subchart" -}}
+{{- end -}}
+{{- $endpoint -}}
+{{- end -}}
+
+{{/* Resolve the image-cache TTL garbage-collector settings (ADR-079). The
+canonical home is imageCache.ttlGc; the deprecated supervisor.config.imageCache.gc
+still wins per field when set (NOTES warns). Returns YAML {enabled, maxAge,
+schedule, dryRun}. */}}
+{{- define "dagger-kubernetes.imageCacheTTLGC" -}}
+{{- $supervisor := .Values.supervisor.config | default dict -}}
+{{- $legacy := (($supervisor.imageCache | default dict).gc) | default dict -}}
+{{- $canonical := .Values.imageCache.ttlGc | default dict -}}
+{{- $gc := dict -}}
+{{- range $key := list "enabled" "maxAge" "schedule" "dryRun" -}}
+{{- $_ := set $gc $key (ternary (index $legacy $key) (index $canonical $key) (hasKey $legacy $key)) -}}
+{{- end -}}
+{{- $gc | toYaml -}}
+{{- end -}}
+
+{{/* Resolve one runner's Job image and pull-secret names. Takes a dict
+{root, block}: an empty block.jobImage falls back to the supervisor image
+(`<repo>:<tag>`), an empty block.jobImagePullSecrets to
+supervisor.image.pullSecrets. Returns YAML {image, pullSecrets} where
+pullSecrets is a plain list of Secret NAMES (the app-config contract). */}}
+{{- define "dagger-kubernetes.runnerJob" -}}
+{{- $root := .root -}}
+{{- $block := .block | default dict -}}
+{{- $image := default (printf "%s:%s" $root.Values.supervisor.image.repository ($root.Values.supervisor.image.tag | default $root.Chart.AppVersion)) $block.jobImage -}}
+{{- $pullSecrets := list -}}
+{{- range ($block.jobImagePullSecrets | default $root.Values.supervisor.image.pullSecrets) -}}
+{{- $pullSecrets = append $pullSecrets .name -}}
+{{- end -}}
+{{- toYaml (dict "image" $image "pullSecrets" $pullSecrets) -}}
+{{- end -}}
+
+{{/* Fail closed when a check-run or workflow Job namespace cannot be reached by
+the namespaced Role the chart renders (supervisor.serviceAccount.clusterScope
+=false): a Role cannot create Jobs or per-run Secrets outside the release
+namespace. */}}
+{{- define "dagger-kubernetes.validateRunnerNamespaces" -}}
+{{- $ns := include "dagger-kubernetes.namespace" . -}}
+{{- if not .Values.supervisor.serviceAccount.clusterScope -}}
+{{- range $feature := list "checks" "workflows" -}}
+{{- $block := index $.Values.supervisor.config $feature | default dict -}}
+{{- if $block.enabled -}}
+{{- $jobNS := $block.namespace | default $ns -}}
+{{- if ne $jobNS $ns -}}
+{{- fail (printf "supervisor.config.%s.namespace=%q must equal the release namespace %q while supervisor.serviceAccount.clusterScope=false: the namespaced Role cannot create runner Jobs (or their per-run Secrets) in another namespace. Set %s.namespace to the release namespace or enable clusterScope." $feature $jobNS $ns $feature) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 

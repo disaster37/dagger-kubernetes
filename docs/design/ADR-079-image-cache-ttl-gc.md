@@ -25,6 +25,15 @@ Zot's configuration are:
 | **First appearance in catalog** | `GET /v2/_catalog` + `GET /v2/<repo>/tags/list` | First pull (cache miss → sync → cached) |
 | **Pull counts** | Zot metrics `zot_repo_downloads_total{repo=...}` | Actual pulls — requires enabling Zot `extensions.metrics` (not rendered by the chart) |
 
+## Values path (0.2.x)
+
+The Helm values moved to their canonical home: `imageCache.ttlGc.{enabled,maxAge,schedule,dryRun}`.
+The previous `supervisor.config.imageCache.gc.*` block is no longer a default
+value but is still honored per field, and wins when both are set (rendering a
+`NOTES.txt` deprecation warning). The rendered Go app config is unchanged:
+both paths still produce `image_cache.gc.{enabled,max_age,schedule,dry_run}`
+only when `imageCache.enabled` (ADR-082).
+
 ## Decision
 
 ### D1 — Usage-tracking model: Raft-FSM-persisted observation log

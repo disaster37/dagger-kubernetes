@@ -89,3 +89,4 @@ the decision.
 | 079  | [Image cache TTL garbage collector (usage-tracked automatic prune)](ADR-079-image-cache-ttl-gc.md) |
 | 080  | [Internet-exposure security resolutions (SEC-001 … SEC-007)](ADR-080-internet-exposure-security-resolutions.md) |
 | 081  | [Traefik ingress support — controller flavor, `IngressRouteTCP` passthrough, adaptable timeouts](ADR-081-traefik-ingress-support.md) |
+| 082  | [Canonical cache values, deleted dead values keys, and CI features enabled by default](ADR-082-cache-values-canonical-schema-and-ci-defaults.md) |

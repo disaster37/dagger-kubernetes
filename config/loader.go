@@ -394,7 +394,7 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("otel.ingest_max_body_size", int64(64<<20)) // 64 MiB
 	v.SetDefault("otel.max_inflight_bytes", int64(256<<20))  // 256 MiB
 
-	v.SetDefault("checks.enabled", false)
+	v.SetDefault("checks.enabled", true)
 	v.SetDefault("checks.namespace", "")
 	v.SetDefault("checks.job_image", "ghcr.io/disaster37/dagger-kubernetes:latest")
 	v.SetDefault("checks.job_image_pull_secrets", []string{})
@@ -404,7 +404,7 @@ func load(configFile string, validations []validation) (*domain.Config, error) {
 	v.SetDefault("checks.silent", false)
 	v.SetDefault("checks.affected_only", false)
 
-	v.SetDefault("workflows.enabled", false)
+	v.SetDefault("workflows.enabled", true)
 	v.SetDefault("workflows.namespace", "")
 	v.SetDefault("workflows.job_image", "ghcr.io/disaster37/dagger-kubernetes:latest")
 	v.SetDefault("workflows.job_image_pull_secrets", []string{})
@@ -1257,7 +1257,12 @@ func validateRemoteCacheConfig(cfg *domain.Config) error {
 	return nil
 }
 
-// validateChecksConfig guards Cloud Checks settings.
+// validateChecksConfig guards Cloud Checks settings. The runner-namespace
+// constraint (a foreign checks.namespace needs cluster-wide RBAC) is enforced
+// at chart render time (dagger-kubernetes.validateRunnerNamespaces), where
+// supervisor.serviceAccount.clusterScope is known; the loader cannot know the
+// ServiceAccount's RBAC scope, so it must not reject a namespace that a
+// cluster-scoped deployment can legitimately dispatch to.
 func validateChecksConfig(cfg *domain.Config) error {
 	if !cfg.Checks.Enabled {
 		return nil

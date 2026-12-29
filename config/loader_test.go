@@ -2487,6 +2487,20 @@ func TestValidateChecksAndWorkflowsConfig(t *testing.T) {
 		{name: "workflows negative max_parallel", mut: func(c *domain.Config) {
 			c.Workflows.MaxParallel = -1
 		}, wantErr: "workflows.max_parallel must be >= 0"},
+		// A runner Job namespace other than fleet.namespace is deliberately
+		// NOT rejected here: the loader cannot know the ServiceAccount's RBAC
+		// scope (a cluster-scoped deployment may legitimately dispatch to
+		// another namespace). The namespaced-Role constraint is enforced at
+		// chart render time (tests/helm/values_contract_test.go,
+		// TestRenderedForeignRunnerNamespaceFails).
+		{name: "checks foreign namespace needs cluster-wide RBAC but loads", mut: func(c *domain.Config) {
+			c.Fleet.Namespace = "release-ns"
+			c.Checks.Namespace = "other-ns"
+		}},
+		{name: "workflows foreign namespace needs cluster-wide RBAC but loads", mut: func(c *domain.Config) {
+			c.Fleet.Namespace = "release-ns"
+			c.Workflows.Namespace = "other-ns"
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2514,6 +2528,14 @@ func TestLoadChecksAndWorkflowsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Both features ship enabled: forge webhooks dispatch check runs and
+	// workflow runs out of the box, with --set/<file> false as the kill switch.
+	if !cfg.Checks.Enabled {
+		t.Fatal("checks.enabled default = false, want true")
+	}
+	if !cfg.Workflows.Enabled {
+		t.Fatal("workflows.enabled default = false, want true")
+	}
 	if cfg.Checks.JobImage != "ghcr.io/disaster37/dagger-kubernetes:latest" {
 		t.Fatalf("checks.job_image default = %q", cfg.Checks.JobImage)
 	}
@@ -2522,6 +2544,55 @@ func TestLoadChecksAndWorkflowsDefaults(t *testing.T) {
 	}
 	if len(cfg.Checks.JobImagePullSecrets) != 0 || len(cfg.Workflows.JobImagePullSecrets) != 0 {
 		t.Fatal("job_image_pull_secrets must default to empty")
+	}
+}
+
+// TestLoadChecksAndWorkflowsExplicitDisable proves the enabled-by-default flags
+// stay overridable per feature: either one can be turned off without touching
+// the other.
+func TestLoadChecksAndWorkflowsExplicitDisable(t *testing.T) {
+	cases := []struct {
+		name          string
+		content       string
+		wantChecks    bool
+		wantWorkflows bool
+	}{
+		{
+			name:          "checks disabled only",
+			content:       "checks:\n  enabled: false\n",
+			wantChecks:    false,
+			wantWorkflows: true,
+		},
+		{
+			name:          "workflows disabled only",
+			content:       "workflows:\n  enabled: false\n",
+			wantChecks:    true,
+			wantWorkflows: false,
+		},
+		{
+			name:          "both disabled",
+			content:       "checks:\n  enabled: false\nworkflows:\n  enabled: false\n",
+			wantChecks:    false,
+			wantWorkflows: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.app.yaml")
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.Checks.Enabled != tc.wantChecks {
+				t.Fatalf("checks.enabled = %v, want %v", cfg.Checks.Enabled, tc.wantChecks)
+			}
+			if cfg.Workflows.Enabled != tc.wantWorkflows {
+				t.Fatalf("workflows.enabled = %v, want %v", cfg.Workflows.Enabled, tc.wantWorkflows)
+			}
+		})
 	}
 }
 

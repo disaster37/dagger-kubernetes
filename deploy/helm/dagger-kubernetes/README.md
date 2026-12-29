@@ -821,9 +821,8 @@ Configure the shared S3 client under `supervisor.config.cache.s3`:
 |---|---|---|
 | `supervisor.config.cache.s3.bucket` | `""` | Default bucket for the CLI cache. Empty ⇒ the auto-created MinIO bucket (`dagger-cache`). |
 | `supervisor.config.cache.s3.region` | `"us-east-1"` | S3 region (ignored by MinIO). |
-| `supervisor.config.cache.s3.endpoint` | `""` | S3-compatible endpoint (e.g. `minio.dagger-kubernetes.svc:9000`; auto-wired to the MinIO subchart Service when `minio.enabled`). Empty = the supervisor logs a WARN and disables the CLI cache. |
+| `supervisor.config.cache.s3.endpoint` | `""` | S3-compatible endpoint (e.g. `minio.dagger-kubernetes.svc:9000`; auto-wired to the MinIO subchart Service when `minio.enabled`). Empty = the supervisor logs a WARN and disables the S3-backed features. |
 | `supervisor.config.cache.s3.useSSL` | `false` | Use HTTPS for the S3 endpoint. |
-| `supervisor.config.cache.s3.accessKey` / `secretKey` | `""` | Leave empty: the supervisor reads the credentials from the `engine-s3-auth` Secret via `DAGGER_KUBERNETES_CACHE_S3_ACCESS_KEY`/`..._SECRET_KEY` (empty falls back to the AWS env credential chain). |
 | `supervisor.config.cli.s3Bucket` / `supervisor.config.cli.s3Prefix` | `""` / `cli-cache` | CLI-tarball bucket + key prefix. |
 
 **Credentials:** the chart does NOT render S3 secrets into the ConfigMap.
@@ -993,14 +992,13 @@ subchart values.
 | `supervisor.config.telemetry.victoriaUrl` | string | `""` | VictoriaMetrics URL for metric queries (auto-wired to `<release>-victoria-server.<namespace>.svc:8428` when the victoria subchart is enabled; the Service name follows the subchart's own fullname rules and honors its `server.fullnameOverride`). |
 | `supervisor.config.cache.s3.bucket` | string | `""` | S3 bucket name (empty = auto-created MinIO bucket, `dagger-cache`). |
 | `supervisor.config.cache.s3.region` | string | `"us-east-1"` | S3 region (ignored by MinIO). |
-| `supervisor.config.cache.s3.endpoint` | string | `""` | S3-compatible endpoint for the shared S3 client (CLI cache). Auto-wired to `<release>-minio.<namespace>.svc:9000` when the minio subchart is enabled; the Service name follows the subchart's own fullname rules and honors its `fullnameOverride`/`nameOverride`. |
+| `supervisor.config.cache.s3.endpoint` | string | `""` | S3-compatible endpoint for the supervisor's shared S3 client (CLI tarball cache, OTLP archive, workflow artifacts and remote-cache storage). Auto-wired to `<release>-minio.<namespace>.svc:9000` when the minio subchart is enabled; the Service name follows the subchart's own fullname rules and honors its `fullnameOverride`/`nameOverride`. Also the default host engines dial for the remote cache. |
 | `supervisor.config.cache.s3.useSSL` | bool | `false` | Use HTTPS for the S3 endpoint. |
-| `supervisor.config.cache.s3.accessKey` | string | `""` | S3 access key. Leave empty: the supervisor reads it from the `engine-s3-auth` Secret via `DAGGER_KUBERNETES_CACHE_S3_ACCESS_KEY`. |
-| `supervisor.config.cache.s3.secretKey` | string | `""` | S3 secret key. Leave empty: the supervisor reads it from the `engine-s3-auth` Secret via `DAGGER_KUBERNETES_CACHE_S3_SECRET_KEY`. |
 | `supervisor.config.cache.remote.enabled` | bool | `false` | Enable the read-through remote cache. Served to engines >= v1.0.0-beta.28 only (earlier releases never dial /v1/engine and never get remoteCache in engine.json). |
 | `supervisor.config.cache.remote.bucket` | string | `""` | Remote-cache S3 bucket (empty = cache.s3.bucket). |
 | `supervisor.config.cache.remote.prefix` | string | `"remote-cache"` | Object prefix under orgs/<orgID>/. |
-| `supervisor.config.cache.remote.s3EngineEndpoint` | string | `""` | Endpoint used to sign presigned URLs for engines; must equal the S3 host engines dial in-cluster. |
+| `supervisor.config.cache.remote.engineEndpoint` | string | `""` | Host[:port] engines dial for presigned remote-cache URLs. Empty (default) resolves to `cache.s3.endpoint`, or the bundled MinIO Service when `minio.enabled`; rendering fails when the remote cache is enabled and no endpoint resolves. Supersedes the deprecated `s3EngineEndpoint`. |
+| `supervisor.config.cache.remote.s3EngineEndpoint` | string | `""` | **Deprecated** (use `cache.remote.engineEndpoint`). Still honored, and wins when both keys are set (`NOTES.txt` warns). |
 | `supervisor.config.cache.remote.indexPath` | string | `"/var/cache/dagger-kubernetes/remotecache.db"` | Rebuildable bbolt lookup index path. |
 | `supervisor.config.cache.remote.ttl` | string | `"720h"` | Cache entry TTL. |
 | `supervisor.config.cache.remote.maxBytes` | int | `107374182400` | Global cache byte ceiling (per-org quotas may be lower). |
@@ -1010,10 +1008,6 @@ subchart values.
 | `supervisor.config.history.gc.enabled` | bool | `false` | Master switch for the history auto-purge sweeper. |
 | `supervisor.config.history.gc.maxAge` | string | `"720h"` | Purge traces older than this (30d default). Duration strings accept Go units plus `d` (day) and `w` (week), e.g. `7d`, `1w`. |
 | `supervisor.config.history.gc.schedule` | string | `"1h"` | History sweeper ticker interval. |
-| `supervisor.config.imageCache.gc.enabled` | bool | `false` | Master switch for the image-cache TTL garbage collector (ADR-079). Rendered into `image_cache.gc` only when `imageCache.enabled`. Activity = first sighting, digest change (re-push), or a resolved `created` timestamp within `maxAge` (multi-arch tags resolve it through the index annotation or a representative child manifest); every observed tag is tracked, and tags with an unresolvable age are counted as `skipped_unknown` for that run instead of being skipped forever. Usage records persist in the Raft FSM and the sweeper runs only on the Raft leader. Without Zot metrics, pull-based activity is not observable — an old image pulled frequently but never re-pushed will eventually be pruned (Zot re-syncs it from upstream on the next pull). |
-| `supervisor.config.imageCache.gc.maxAge` | string | `"168h"` | Prune cached tags with no activity for this long (7d default; minimum 1h). Duration strings accept Go units plus `d` (day) and `w` (week). |
-| `supervisor.config.imageCache.gc.schedule` | string | `"1h"` | Image-cache GC sweeper ticker interval (leader-only). |
-| `supervisor.config.imageCache.gc.dryRun` | bool | `false` | Report prune candidates without deleting manifests. Enable first to validate candidates before allowing deletion. |
 | `supervisor.config.fleet.maxReplicasPerVersion` | int | `3` | Maximum engine replicas per Dagger version. |
 | `supervisor.config.fleet.maxSessionsPerReplica` | int | `8` | Maximum concurrent sessions per engine replica. |
 | `supervisor.config.fleet.replicaIdleTtl` | string | `"5m"` | Idle TTL before scaling down an engine replica. |
@@ -1050,7 +1044,6 @@ subchart values.
 | `supervisor.config.cli.downloadTimeout` | string | `"5m"` | Outbound upstream fetch timeout. |
 | `supervisor.config.cli.upstream.releasesUrl` | string | `"https://api.github.com/repos/dagger/dagger/releases"` | Release discovery URL (mirror-able). |
 | `supervisor.config.cli.upstream.downloadBase` | string | `"https://github.com/dagger/dagger/releases/download"` | Tarball + checksums.txt base URL (mirror-able). |
-| `supervisor.config.cli.upstream.githubToken` | string | `""` | Optional GitHub token for the releases API (set via `DAGGER_KUBERNETES_CLI_UPSTREAM_GITHUB_TOKEN` or `supervisor.extraEnv`). |
 | `supervisor.config.org.default.displayName` | string | `"Default"` | Display name of the bootstrap organization (slug is always `default`; storage UID is generated). |
 | `supervisor.config.org.defaultQuotas.maxGroups.{soft,hard}` | int | `0` | Group-count soft warning / hard cap (0 = unlimited; hard binds admins). |
 | `supervisor.config.org.defaultQuotas.maxProjects.{soft,hard}` | int | `0` | Project-count soft warning / hard cap. |
@@ -1064,8 +1057,8 @@ subchart values.
 | `supervisor.config.logFormat` | string | `"json"` | Supervisor log format (json, text). |
 | `supervisor.config.otel.otlpEndpoint` | string | `""` | Supervisor OTLP export endpoint (empty disables). |
 | `supervisor.config.otel.ingestMaxBodySize` | int | `67108864` | OTLP ingest request-body cap in bytes (0 = supervisor default 64 MiB). Keep the ingress `proxyBodySize` and the collector `max_request_body_size` at least this large. |
-| `supervisor.config.checks.enabled` | bool | `false` | Enable Cloud Checks (ADR-056). |
-| `supervisor.config.checks.namespace` | string | `""` | Namespace for check-run Jobs (empty = release namespace). |
+| `supervisor.config.checks.enabled` | bool | `true` | Enable Cloud Checks (ADR-056). Enabled by default: forge webhooks dispatch `dagger check` runs as K8s Jobs. Set to false to keep webhook signature verification but never dispatch (reads stay available); safe to run with `workflows.enabled=false` because the post-checks workflow bridge no-ops while workflows are disabled. |
+| `supervisor.config.checks.namespace` | string | `""` | Namespace for check-run Jobs (empty = release namespace). Must equal the release namespace while `supervisor.serviceAccount.clusterScope=false`: a namespaced Role cannot create Jobs (or their per-run Secrets) elsewhere, so a foreign namespace fails the render. |
 | `supervisor.config.checks.jobImage` | string | `""` | Runner image for check Jobs (empty = supervisor image `<repo>:<tag>`). |
 | `supervisor.config.checks.jobImagePullSecrets` | array | `[]` | Image pull secrets for check-runner Job pods (empty = `supervisor.image.pullSecrets`). |
 | `supervisor.config.checks.timeout` | string | `"30m"` | Per-check-run Job timeout. |
@@ -1074,8 +1067,8 @@ subchart values.
 | `supervisor.config.checks.oidcAudience` | string | `"dagger-kubernetes"` | Expected audience of CI OIDC ID tokens. |
 | `supervisor.config.checks.silent` | bool | `false` | Run check-runner CLI calls with `--silent` (0.21.8+ skips the per-session frontend telemetry DB, lowering memory for concurrent runs). |
 | `supervisor.config.checks.affectedOnly` | bool | `false` | Enable smart-checks affected-only dispatch (`dagger check --since=<before>`, beta.33+): only checks the push affects are dispatched. Default false (full dispatch). |
-| `supervisor.config.workflows.enabled` | bool | `false` | Enable Dagger-native CD workflows (ADR-057). |
-| `supervisor.config.workflows.namespace` | string | `""` | Namespace for workflow Jobs (empty = release namespace). |
+| `supervisor.config.workflows.enabled` | bool | `true` | Enable Dagger-native CD workflows (ADR-057). Enabled by default: `.dagger/workflows/*.y{a,}ml` dispatch on webhook events, schedules, artifacts and manual dispatch. Set to false to gate run creation (`Start`/`Dispatch`/`OnChecksSucceeded`); reads stay available. |
+| `supervisor.config.workflows.namespace` | string | `""` | Namespace for workflow Jobs (empty = release namespace). Must equal the release namespace while `supervisor.serviceAccount.clusterScope=false` (same namespaced-Role constraint as `checks.namespace`). |
 | `supervisor.config.workflows.jobImage` | string | `""` | Runner image for workflow Jobs (empty = supervisor image `<repo>:<tag>`). |
 | `supervisor.config.workflows.jobImagePullSecrets` | array | `[]` | Image pull secrets for workflow Job pods (empty = `supervisor.image.pullSecrets`). |
 | `supervisor.config.workflows.defaultTimeout` | string | `"30m"` | Default workflow job timeout when a job declares none. |
@@ -1127,6 +1120,10 @@ subchart values.
 | `imageCache.gc.delay` | string | `"2h"` | Minimum age of an unreferenced blob before Zot GC reclaims it (`storage.gcDelay`). |
 | `imageCache.gc.interval` | string | `"1h"` | How often Zot runs GC (`storage.gcInterval`). |
 | `imageCache.gc.timeWindow` | string | `""` | Optional daily off-peak GC window `"HH:MM-HH:MM"` (`storage.gcTimeWindow`; empty = unrestricted). |
+| `imageCache.ttlGc.enabled` | bool | `false` | Master switch for the image-cache TTL garbage collector (ADR-079), which prunes cached *tags* (not Zot blobs — see `imageCache.gc`). Rendered into the supervisor's `image_cache.gc` only when `imageCache.enabled`; requires at least one mirror. Activity = first sighting, digest change (re-push), or a resolved `created` timestamp within `maxAge` (multi-arch tags resolve it through the index annotation or a representative child manifest); every observed tag is tracked, and tags with an unresolvable age are counted as `skipped_unknown` for that run instead of being skipped forever. Usage records persist in the Raft FSM and the sweeper runs only on the Raft leader. Without Zot metrics, pull-based activity is not observable — an old image pulled frequently but never re-pushed will eventually be pruned (Zot re-syncs it from upstream on the next pull). |
+| `imageCache.ttlGc.maxAge` | string | `"168h"` | Prune cached tags with no activity for this long (7d default; minimum 1h). Duration strings accept Go units plus `d` (day) and `w` (week). |
+| `imageCache.ttlGc.schedule` | string | `"1h"` | Image-cache TTL GC sweeper ticker interval (leader-only). |
+| `imageCache.ttlGc.dryRun` | bool | `false` | Report prune candidates without deleting manifests. Enable first to validate candidates before allowing deletion. |
 | `imageCache.dedupe` | bool | `false` | Deduplicate identical blobs across manifests (`storage.dedupe`). Off by default: Zot rejects dedupe with the S3 driver (`no remote database configured`) unless a remote cache/DB is configured, which this chart does not render. |
 | `imageCache.sync.onDemand` | bool | `true` | Fetch an upstream image on first request (`extensions.sync.registry.onDemand`). |
 | `imageCache.sync.stream` | bool | `true` | Serve an on-demand image while it downloads instead of waiting for the full sync (`extensions.sync.registry.stream`). Requires `onDemand` and an HTTPS upstream with `tlsVerify`; `maxRetries`/`retryDelay` are not rendered while enabled. This keeps a cold pull of a large image under the kubelet's 30 s manifest-response timeout. |
@@ -1375,6 +1372,25 @@ subchart values.
 | `serviceMonitor.labels` | object | `{}` | Labels applied to the ServiceMonitor. |
 | `serviceMonitor.interval` | string | `30s` | Scrape interval. |
 | `serviceMonitor.scrapeTimeout` | string | `10s` | Scrape timeout. |
+
+### NetworkPolicy
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `networkPolicy.controlPort` | int | `8080` | Supervisor control-plane port (ingress, CI job callbacks, kubelet probes). |
+| `networkPolicy.raftPort` | int | `8081` | Raft peer port (supervisor pods only). |
+| `networkPolicy.internalControlPort` | int | `8082` | Internal control listener port (control port + 2; supervisor pods only, mTLS required regardless). |
+| `networkPolicy.relayPort` | int | `8444` | Data relay port (control port + 4; supervisor pods only). |
+| `networkPolicy.dataPort` | int | `8443` | Data-plane port (mTLS; exposure-specific ingress). |
+| `networkPolicy.controlFrom` | array | `[{"podSelector":{}},{"ipBlock":{"cidr":"0.0.0.0/0"}}]` | Raw NetworkPolicy peers allowed to reach the control port: same-namespace pods (Gateway API allowedRoutes "Same", CI job pods) plus every IP for the kubelet's node-originated liveness/readiness/startup probes. Tighten on existing clusters (add your ingress controller's namespace; scope the `ipBlock` to node CIDRs). |
+| `networkPolicy.dataFrom` | array | `[{"ipBlock":{"cidr":"0.0.0.0/0"}}]` | Raw NetworkPolicy peers allowed to reach the data plane (`8443`). Default: anywhere (the data plane is exposed per deployment and enforces mTLS client certificates). Narrow for cluster-internal data planes. |
+| `networkPolicy.extraInternalControlFrom` | array | `[]` | Extra raw NetworkPolicy peers allowed to reach the internal control port (supervisor pods are always allowed; mTLS remains mandatory). |
+| `networkPolicy.apiServer.servicePort` | int | `443` | Kubernetes API Service port (the cluster Service VIP). |
+| `networkPolicy.apiServer.nodePort` | int | `6443` | Kubernetes API endpoint port as seen AFTER DNAT by CNIs that evaluate egress post-DNAT (kube-router and others): the VIP `<serviceCIDR>.1:443` becomes `<node-or-endpoint-IP>:6443`. A wrong value here does not affect pre-DNAT CNIs; on post-DNAT CNIs a wrong value rejects every NEW kube-API connection once established connections age out, causing bootstrap CrashLoops. |
+| `networkPolicy.apiServer.cidrs` | array | `["0.0.0.0/0"]` | Destination CIDRs for the kube-API egress rule. Default `0.0.0.0/0` (the Service VIP CIDR and the node CIDR are cluster-specific and cannot be hardcoded). Narrow on real clusters to the service CIDR plus the node CIDR. Must be non-empty: an empty list fails the render. |
+| `networkPolicy.egressCIDRs` | array | `["0.0.0.0/0"]` | CIDRs the supervisor may reach over TCP 443 (forge API, external registries, OIDC providers). Default: anywhere HTTPS; tighten on existing clusters. On post-DNAT CNIs this list alone does NOT cover the Kubernetes API Service (see `networkPolicy.apiServer`). |
+| `networkPolicy.extraIngress` | array | `[]` | Extra raw NetworkPolicy ingress rules appended to the allowlist. |
+| `networkPolicy.extraEgress` | array | `[]` | Extra raw NetworkPolicy egress rules appended to the allowlist. |
 
 ### Subchart overrides
 

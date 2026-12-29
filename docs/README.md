@@ -837,7 +837,8 @@ The supervisor's on-the-fly Dagger CLI addon (`cli.enabled`) stores verified
 CLI tarballs in a **S3-compatible object store** (MinIO when the Helm subchart
 is enabled, or any external S3 endpoint) under
 `cli-cache/<version>/<os>/<arch>/<filename>`. The S3 client is configured once
-under `cache.s3.*` (endpoint, region, SSL, credentials):
+under `cache.s3.*` (endpoint, region, SSL — credentials come from the
+`engine-s3-auth` Secret, never from values):
 
 ```yaml
 cache:
@@ -1167,7 +1168,8 @@ are reclaimed by Zot GC after `gcDelay` as described above.
 
 ### Automatic TTL prune (opt-in)
 
-`image_cache.gc.*` (Helm: `supervisor.config.imageCache.gc.*`) enables a
+`image_cache.gc.*` (Helm: `imageCache.ttlGc.*`; the deprecated
+`supervisor.config.imageCache.gc.*` still works and wins per field) enables a
 **usage-tracked garbage collector** that automatically prunes cached tags which
 show no activity for `max_age` ([ADR-079](design/ADR-079-image-cache-ttl-gc.md)).
 The OCI Distribution API has no "last accessed" concept, so activity is
@@ -1461,7 +1463,12 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
   **Operational caveats:** the presigned URLs are signed for
   `cache.remote.s3_engine_endpoint`, which must equal the S3 host engines dial
   in-cluster (a mismatch makes engine PUT/GET fail even though the service
-  looks healthy) and their validity is `cache.remote.ttl` capped at the 7-day
+  looks healthy). The supervisor derives it automatically: the Helm value
+  `cache.remote.engineEndpoint` (legacy alias `s3EngineEndpoint`), else the
+  shared S3 endpoint (`cache.s3.endpoint`, or the bundled MinIO Service when
+  the `minio` subchart is enabled); enabling the remote cache with no
+  resolvable endpoint fails the render instead of shipping a broken presign
+  host. Their validity is `cache.remote.ttl` capped at the 7-day
   SigV4 limit (MinIO rejects longer expiries); the cache key is the engine's
   telemetry-derived cache entry,
   so the engine must export OTLP traces/logs to the supervisor; and the
@@ -1490,9 +1497,15 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
   pull/merge request, release) create runs; `ping`, `workflow_run`, deleted
   refs, and unsupported actions are acknowledged with
   `200 {"status":"ignored","reason":...,"event":...}` and write nothing.
-  `checks.enabled: false` gates dispatch entirely (webhooks verify the
-  signature then return `ignored{checks_disabled}`; REST rerun/approve return
-  `400`; reads stay `200`). The runner Job image defaults to the supervisor
+  `checks.enabled` defaults to `true`: a claimed repository with a webhook
+  dispatches `dagger check` runs out of the box. Setting it to `false` gates
+  dispatch entirely (webhooks verify the signature then return
+  `ignored{checks_disabled}`; REST rerun/approve return `400`; reads stay
+  `200`), and checks keep working with `workflows.enabled: false` because the
+  post-checks workflow bridge no-ops while workflows are off. A
+  `checks.namespace` other than `fleet.namespace` is rejected: the supervisor's
+  ServiceAccount is namespace-scoped (`supervisor.serviceAccount.clusterScope:
+  false`), so it cannot create Jobs or per-run Secrets elsewhere. The runner Job image defaults to the supervisor
   image (`checks.job_image`; `checks.job_image_pull_secrets` defaults to
   `supervisor.image.pullSecrets`), and Jobs are created in
   `checks.namespace`/`fleet.namespace` (the release namespace, where the RBAC
@@ -1545,9 +1558,12 @@ The supervisor implements the Dagger Cloud 1.0-beta protocols (ADR-051–057):
   `org_admin`/approver-group RBAC, `prevent_self_approval`, and
   `approval_timeout`, then resumes the DAG. Workflow job completion callbacks
   use the same per-run `X-Dagger-Run-Token` credential as checks. Arbitrary
-  host-shell `run:` steps are intentionally unsupported. `workflows.enabled:
-  false` gates run creation (`Start`/`Dispatch`/`OnChecksSucceeded`); reads
-  stay `200`. Workflow Jobs use `workflows.job_image` /
+  host-shell `run:` steps are intentionally unsupported. `workflows.enabled`
+  defaults to `true`; setting it to `false` gates run creation
+  (`Start`/`Dispatch`/`OnChecksSucceeded`) while reads stay `200`. As with
+  checks, a `workflows.namespace` other than `fleet.namespace` is rejected
+  under the namespaced ServiceAccount, and both features can be toggled
+  independently. Workflow Jobs use `workflows.job_image` /
   `workflows.job_image_pull_secrets` and `workflows.namespace` (default
   `fleet.namespace`). `workflows.silent: true` applies the same `--silent` +
   `DAGGER_SILENT=1` treatment to workflow-runner calls.
