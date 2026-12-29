@@ -542,7 +542,7 @@ ci:
 
 # --- On-the-fly Dagger CLI provisioning ------------------------------------
 cli:
-  enabled: true                       # serve verified Dagger CLI tarballs + latest-version resolution.
+  enabled: true                           # serve verified Dagger CLI tarballs + latest-version resolution.
   cache_repo: "dagger-kubernetes/cli-cache"  # legacy repo name retained for config compatibility; the S3 cache ignores it.
   release_list_ttl: "1h"              # how long to cache the upstream release list in memory.
   download_timeout: "5m"              # outbound fetch timeout for the tarball/checksums.
@@ -614,8 +614,10 @@ otel:
 
 # --- Cloud Checks (ADR-056) --------------------------------------------------
 checks:
-  enabled: false
-  namespace: ""                           # empty = fleet.namespace
+  enabled: true                           # kill switch: false keeps webhook
+                                          # verification but never dispatches
+  namespace: ""                           # empty = fleet.namespace; a foreign
+                                          # namespace needs cluster-wide RBAC
   job_image: "ghcr.io/disaster37/dagger-kubernetes:latest"
   job_image_pull_secrets: []              # image pull secrets for check-runner Job pods
   timeout: "30m"
@@ -633,8 +635,9 @@ checks:
 
 # --- Dagger-native workflows (ADR-057) --------------------------------------
 workflows:
-  enabled: false
-  namespace: ""                           # empty = fleet.namespace
+  enabled: true                           # kill switch for run creation
+  namespace: ""                           # empty = fleet.namespace; a foreign
+                                          # namespace needs cluster-wide RBAC
   job_image: "ghcr.io/disaster37/dagger-kubernetes:latest"
   job_image_pull_secrets: []              # image pull secrets for workflow Job pods
   default_timeout: "30m"

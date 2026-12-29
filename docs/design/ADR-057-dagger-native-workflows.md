@@ -7,6 +7,20 @@ Accepted
 Teams need a Dagger-native CD replacement for Jenkins/GitHub Actions/GitLab CI
 without arbitrary host-shell execution.
 
+## Update — enabled by default (0.2.x)
+
+`workflows.enabled` now defaults to `true` in the chart values, the Viper loader
+and `config/config.app.yaml.sample`: `.dagger/workflows/*.y{a,}ml` dispatch on
+webhook events, schedules, artifacts and manual dispatch without extra
+configuration. `enabled: false` remains the kill switch (`Start`, `Dispatch` and
+`OnChecksSucceeded` no-op); reads stay available. Workflows and checks are
+enabled together but stay independently switchable, and a `workflows.namespace`
+other than `fleet.namespace` is rejected at chart render time while
+`supervisor.serviceAccount.clusterScope=false` for the same namespaced-Role
+reason as checks (the Go loader cannot know the RBAC scope and does not
+duplicate the check). No RBAC or NetworkPolicy change was required.
+See ADR-082.
+
 ## Decision
 - Parse `.dagger/workflows/*.y{a,}ml` hot during each commit's load phase.
 - Support push/PR/tag/release/schedule/workflow_dispatch/workflow_call/artifact

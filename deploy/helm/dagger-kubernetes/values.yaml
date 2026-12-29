@@ -150,7 +150,7 @@ supervisor:
 ## @param supervisor.dns.nameserver kube-dns (CoreDNS) service ClusterIP. Helm cannot
 ##   query the cluster, so set this to your cluster's value:
 ##     kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.clusterIP}'
-##   k3s: 10.43.0.10 (this repo's reference cluster); kubeadm/standard: 10.96.0.10.
+##   k3s: 10.43.0.10; kubeadm/standard: 10.96.0.10.
 ## @param supervisor.dns.ndots resolv.conf ndots for the supervisor pod (FQDN Raft peers).
   dns:
     enabled: true
@@ -290,8 +290,6 @@ supervisor:
       noSnapshotRestoreOnStart: false
 ## @param supervisor.config.raft.terminationGracePeriodSeconds Application Raft drain grace period. The Raft drain budget is this value minus 10s (reserved for HTTP/process cleanup), so the chart requires at least 15s. The pod kubelet terminationGracePeriodSeconds is this value plus supervisor.preStopDelaySeconds. Default: 60.
       terminationGracePeriodSeconds: 60
-## @param supervisor.config.raft.recoveryMode Clear stale raft state (raft.db, snapshots, node-id) on startup and bootstrap a fresh cluster. Manual quorum-loss recovery only. Default: false.
-      recoveryMode: false
 ## @param supervisor.config.raft.livezWatchdogInterval How often the supervisor probes local Raft state for the /livez progress watchdog. Default: 10s.
       livezWatchdogInterval: "10s"
 ## @param supervisor.config.raft.livezWatchdogThreshold How long the last successful local Raft read may be stale before /livez answers 503 (a wedged Raft goroutine, not a membership change). Must be 0 (disabled) or at least 3x livezWatchdogInterval. Default: 5m.
@@ -341,10 +339,11 @@ supervisor:
       victoriaUrl: ""
 ## @param supervisor.config.cache.s3.bucket S3 bucket name. Defaults to the auto-created minio bucket when the minio subchart is enabled.
 ## @param supervisor.config.cache.s3.region S3 region (ignored by MinIO).
-## @param supervisor.config.cache.s3.endpoint S3-compatible endpoint for the shared S3 client (CLI cache). Auto-wired to `<release>-minio.<namespace>.svc:9000` when the minio subchart is enabled; the Service name follows the subchart's own fullname rules and honors its `fullnameOverride`/`nameOverride`.
+## @param supervisor.config.cache.s3.endpoint S3-compatible endpoint for the supervisor's shared S3 client (CLI tarball cache, OTLP archive, workflow artifacts and remote-cache storage). Auto-wired to `<release>-minio.<namespace>.svc:9000` when the minio subchart is enabled; the Service name follows the subchart's own fullname rules and honors its `fullnameOverride`/`nameOverride`. It is also the default host engines dial for the remote cache (see `cache.remote.engineEndpoint`).
 ## @param supervisor.config.cache.s3.useSSL Use HTTPS for the S3 endpoint.
-## @param supervisor.config.cache.s3.accessKey S3 access key. Leave empty in values: the supervisor reads it from the `engine-s3-auth` Secret via DAGGER_KUBERNETES_CACHE_S3_ACCESS_KEY (empty falls back to the AWS env credential chain).
-## @param supervisor.config.cache.s3.secretKey S3 secret key. Leave empty in values: the supervisor reads it from the `engine-s3-auth` Secret via DAGGER_KUBERNETES_CACHE_S3_SECRET_KEY.
+##   Credentials are NOT chart values: the supervisor reads them from the
+##   `engine-s3-auth` Secret via DAGGER_KUBERNETES_CACHE_S3_ACCESS_KEY /
+##   ..._SECRET_KEY (empty falls back to the AWS env credential chain).
 ##   The `engine-s3-auth` Secret (keys `accessKey`/`secretKey`) is rendered
 ##   from the MinIO root credentials when minio.enabled; with an external S3
 ##   provider create it before enabling the backend:
@@ -353,7 +352,8 @@ supervisor:
 ## @param supervisor.config.cache.remote.enabled Enable the read-through remote cache. Served to engines >= v1.0.0-beta.28 only (earlier releases never dial /v1/engine and never get remoteCache in engine.json).
 ## @param supervisor.config.cache.remote.bucket Remote-cache S3 bucket (empty = cache.s3.bucket).
 ## @param supervisor.config.cache.remote.prefix Object prefix under orgs/<orgID>/.
-## @param supervisor.config.cache.remote.s3EngineEndpoint Endpoint used to sign presigned URLs for engines; must equal the S3 host engines dial in-cluster.
+## @param supervisor.config.cache.remote.engineEndpoint Host[:port] engines dial for presigned remote-cache URLs. Empty (default) resolves to `cache.s3.endpoint`, or the bundled MinIO Service when the minio subchart is enabled; rendering fails when the remote cache is enabled and no endpoint resolves. Supersedes the deprecated `s3EngineEndpoint` (which still wins when both are set).
+## @param supervisor.config.cache.remote.s3EngineEndpoint DEPRECATED: use `cache.remote.engineEndpoint`. Still honored — and wins when both keys are set (a NOTES warning is printed).
 ## @param supervisor.config.cache.remote.indexPath Rebuildable bbolt lookup index path.
 ## @param supervisor.config.cache.remote.ttl Cache entry TTL.
 ## @param supervisor.config.cache.remote.maxBytes Global cache byte ceiling (per-org quotas may be lower).
@@ -366,12 +366,11 @@ supervisor:
         region: "us-east-1"
         endpoint: ""
         useSSL: false
-        accessKey: ""
-        secretKey: ""
       remote:
         enabled: false
         bucket: ""
         prefix: "remote-cache"
+        engineEndpoint: ""
         s3EngineEndpoint: ""
         indexPath: "/var/cache/dagger-kubernetes/remotecache.db"
         ttl: "720h"
@@ -387,16 +386,6 @@ supervisor:
         enabled: false
         maxAge: "720h"
         schedule: "1h"
-## @param supervisor.config.imageCache.gc.enabled Master switch for the image-cache TTL garbage collector (ADR-079). Rendered into `image_cache.gc` only when `imageCache.enabled`; requires at least one mirror. Activity = first sighting, digest change (re-push), or a resolved `created` timestamp within maxAge (multi-arch tags resolve it through the index annotation or a representative child manifest); every observed tag is tracked, and tags with an unresolvable age are counted as `skipped_unknown` for that run instead of being skipped forever. Usage records persist in the Raft FSM and the sweeper runs only on the Raft leader. Without Zot metrics, pull-based activity is not observable — an old image pulled frequently but never re-pushed will eventually be pruned (Zot re-syncs it from upstream on the next pull).
-## @param supervisor.config.imageCache.gc.maxAge Prune cached tags with no activity for this long (7d default; minimum 1h). Duration strings accept Go units plus "d" (day) and "w" (week).
-## @param supervisor.config.imageCache.gc.schedule Image-cache GC sweeper ticker interval (leader-only).
-## @param supervisor.config.imageCache.gc.dryRun Report prune candidates without deleting manifests. Enable first to validate candidates before allowing deletion.
-    imageCache:
-      gc:
-        enabled: false
-        maxAge: "168h"
-        schedule: "1h"
-        dryRun: false
 ## @param supervisor.config.fleet.maxReplicasPerVersion Maximum engine replicas per Dagger version.
 ## @param supervisor.config.fleet.maxSessionsPerReplica Maximum concurrent sessions per engine replica.
 ## @param supervisor.config.fleet.replicaIdleTtl Idle TTL before scaling down an engine replica.
@@ -502,7 +491,6 @@ supervisor:
 ## @param supervisor.config.cli.s3Prefix S3 key prefix for CLI tarballs.
 ## @param supervisor.config.cli.upstream.releasesUrl Release discovery URL (mirror-able).
 ## @param supervisor.config.cli.upstream.downloadBase Tarball + checksums.txt base URL (mirror-able).
-## @param supervisor.config.cli.upstream.githubToken Optional GitHub token for the releases API.
     cli:
       enabled: true
       releaseListTtl: "1h"
@@ -512,7 +500,6 @@ supervisor:
       upstream:
         releasesUrl: "https://api.github.com/repos/dagger/dagger/releases"
         downloadBase: "https://github.com/dagger/dagger/releases/download"
-        githubToken: ""
       includePrereleases: false
 ## @param supervisor.config.attribution.projectMappings [array] Ordered list of {pattern, group, org} mapping a project name (CI repo slug; Go regexp, case-sensitive) to a supervisor group name. First-match-wins; no match falls through to per-group auto_assign_pattern; empty = disabled. Target groups must already exist. org optionally restricts the rule to one org slug/ID (empty = the trace's resolved org).
     attribution:
@@ -557,9 +544,9 @@ supervisor:
       ingestMaxBodySize: 67108864
       maxInflightBytes: 268435456
     checks:
-## @param supervisor.config.checks.enabled Enable Cloud Checks (ADR-056).
-      enabled: false
-## @param supervisor.config.checks.namespace Namespace for check-run Jobs (empty = release namespace).
+## @param supervisor.config.checks.enabled Enable Cloud Checks (ADR-056). Enabled by default: forge webhooks dispatch `dagger check` runs as K8s Jobs. Set to false to keep webhook signature verification but never dispatch (reads stay available); safe to run with `workflows.enabled=false` because the post-checks workflow bridge no-ops while workflows are disabled.
+      enabled: true
+## @param supervisor.config.checks.namespace Namespace for check-run Jobs (empty = release namespace). Must equal the release namespace while `supervisor.serviceAccount.clusterScope=false`: a namespaced Role cannot create Jobs (or their per-run Secrets) elsewhere, so a foreign namespace fails the render. Only raise it together with `clusterScope=true`.
       namespace: ""
 ## @param supervisor.config.checks.jobImage Runner image for check Jobs (empty = supervisor image `<repo>:<tag>`).
       jobImage: ""
@@ -576,9 +563,9 @@ supervisor:
 ## @param supervisor.config.checks.affectedOnly Enable smart-checks affected-only dispatch (dagger check --since=<before>, beta.33+): only checks the push affects are dispatched. Default false (full dispatch).
       affectedOnly: false
     workflows:
-## @param supervisor.config.workflows.enabled Enable Dagger-native CD workflows (ADR-057).
-      enabled: false
-## @param supervisor.config.workflows.namespace Namespace for workflow Jobs (empty = release namespace).
+## @param supervisor.config.workflows.enabled Enable Dagger-native CD workflows (ADR-057). Enabled by default: `.dagger/workflows/*.y{a,}ml` dispatch on webhook events, schedules, artifacts and manual dispatch. Set to false to gate run creation (`Start`/`Dispatch`/`OnChecksSucceeded`); reads stay available.
+      enabled: true
+## @param supervisor.config.workflows.namespace Namespace for workflow Jobs (empty = release namespace). Must equal the release namespace while `supervisor.serviceAccount.clusterScope=false` (same namespaced-Role constraint as `checks.namespace`); a foreign namespace fails the render.
       namespace: ""
 ## @param supervisor.config.workflows.jobImage Runner image for workflow Jobs (empty = supervisor image `<repo>:<tag>`).
       jobImage: ""
@@ -596,7 +583,6 @@ supervisor:
       githubApiUrl: "https://api.github.com"
       gitlabApiUrl: "https://gitlab.com/api/v4"
       giteaApiUrl: ""
-      webhookSecret: ""
       github:
         allowedApiUrls: []
         caCertPath: ""
@@ -683,10 +669,12 @@ supervisor:
 ## When the `registry.dagger.io` preset is enabled and the mirrors serve TLS,
 ## the fleet engine StatefulSet pulls the engine image through the mirror too.
 ## Zot's `extensions.sync` fetches an image from upstream on first request and
-## serves cached content afterwards; invalidate with the admin image-cache
-## prune (no TTL). Cold pulls stream the manifest and blobs to the client while
-## Zot syncs them in the background (`imageCache.sync.stream`), so they stay
-## under the kubelet's 30s manifest-response timeout. Zot's online GC reclaims
+## serves cached content afterwards; invalidate explicitly with the admin
+## image-cache prune, or automatically per tag with the leader-only supervisor
+## TTL sweeper (`imageCache.ttlGc`, ADR-079) — Zot itself has no TTL. Cold pulls
+## stream the manifest and blobs to the client while Zot syncs them in the
+## background (`imageCache.sync.stream`), so they stay under the kubelet's 30s
+## manifest-response timeout. Zot's online GC reclaims
 ## unreferenced blob bytes after `imageCache.gc.delay` on the next
 ## `imageCache.gc.interval`.
 ## @descriptionEnd
@@ -708,6 +696,13 @@ supervisor:
 ## @param imageCache.gc.delay Minimum age of an unreferenced blob before Zot GC reclaims it (storage.gcDelay).
 ## @param imageCache.gc.interval How often Zot runs GC (storage.gcInterval).
 ## @param imageCache.gc.timeWindow Optional daily off-peak GC window "HH:MM-HH:MM" (storage.gcTimeWindow; empty = unrestricted).
+## @param imageCache.ttlGc.enabled Master switch for the image-cache TTL garbage collector (ADR-079), which prunes cached *tags* (not Zot blobs — see `imageCache.gc`). Rendered into the supervisor's `image_cache.gc` only when `imageCache.enabled`; requires at least one mirror. Activity = first sighting, digest change (re-push), or a resolved `created` timestamp within maxAge (multi-arch tags resolve it through the index annotation or a representative child manifest); every observed tag is tracked, and tags with an unresolvable age are counted as `skipped_unknown` for that run instead of being skipped forever. Usage records persist in the Raft FSM and the sweeper runs only on the Raft leader. Without Zot metrics, pull-based activity is not observable — an old image pulled frequently but never re-pushed will eventually be pruned (Zot re-syncs it from upstream on the next pull).
+## @param imageCache.ttlGc.maxAge Prune cached tags with no activity for this long (7d default; minimum 1h). Duration strings accept Go units plus "d" (day) and "w" (week).
+## @param imageCache.ttlGc.schedule Image-cache TTL GC sweeper ticker interval (leader-only).
+## @param imageCache.ttlGc.dryRun Report prune candidates without deleting manifests. Enable first to validate candidates before allowing deletion.
+## DEPRECATED: `supervisor.config.imageCache.gc` is no longer a default value.
+## It is still honored per field and wins over `imageCache.ttlGc` when set (a
+## NOTES warning is printed), so existing values files keep working.
 ## @param imageCache.dedupe Deduplicate identical blobs across manifests (storage.dedupe). Default false: Zot rejects dedupe with the S3 driver ("no remote database configured") unless a remote cache/DB (e.g. Redis) is configured, which this chart does not render. Enable it only with a dedupe-capable backend (documented follow-up).
 ## @param imageCache.sync.onDemand Fetch an upstream image on first request (extensions.sync.registry.onDemand).
 ## @param imageCache.sync.stream Serve an on-demand image to the client while it downloads instead of waiting for the full sync (extensions.sync.registry.stream). Requires onDemand and an HTTPS upstream with tlsVerify; while enabled, maxRetries/retryDelay are not rendered because streaming is incompatible with them. This is what keeps the first pull of a large uncached image under the kubelet's 30s manifest-response timeout.
@@ -757,6 +752,11 @@ imageCache:
     delay: "2h"
     interval: "1h"
     timeWindow: ""
+  ttlGc:
+    enabled: false
+    maxAge: "168h"
+    schedule: "1h"
+    dryRun: false
   dedupe: false
   sync:
     onDemand: true
@@ -1461,7 +1461,9 @@ gateway:
 ## @param serviceMonitor.labels [object] Labels applied to the ServiceMonitor.
 ## @param serviceMonitor.interval Scrape interval.
 ## @param serviceMonitor.scrapeTimeout Scrape timeout.
+
 ## @section NetworkPolicy
+
 ## SEC-006 / plan §9: default-deny NetworkPolicy for the supervisor pods.
 ## Always rendered for the supervisor (no optional mode, per the approved
 ## plan). Raft (8081), the internal control listener (8082) and the data relay
@@ -1529,9 +1531,7 @@ networkPolicy:
 ## @param networkPolicy.extraEgress [array] Extra raw NetworkPolicy egress rules appended to the allowlist.
   extraEgress: []
 
-## @section ServiceMonitor
 serviceMonitor:
-## @param serviceMonitor.enabled Create a Prometheus Operator ServiceMonitor for /metrics.
   enabled: false
   labels: {}
   interval: 30s

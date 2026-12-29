@@ -180,7 +180,11 @@ already settled is idle, so it can be asked immediately.
   cache is on and exports session spans with the cache attributes.
 - **Presign host.** If `s3_engine_endpoint` differs from the host engines dial,
   uploads/downloads fail at the engine while the service reports healthy;
-  documented as an operator caveat.
+  documented as an operator caveat. The Helm chart now derives the value
+  (`cache.remote.engineEndpoint`, legacy alias `s3EngineEndpoint`, else
+  `cache.s3.endpoint` / the bundled MinIO Service) and fails the render when
+  `cache.remote.enabled` resolves to an empty endpoint — an empty presign host
+  used to render silently (ADR-082).
 - **Log format is not configurable** on the engine; `engine_log_format` remains
   a supervisor-side value only.
 

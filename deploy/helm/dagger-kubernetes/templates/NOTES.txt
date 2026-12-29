@@ -9,6 +9,22 @@ that outlasts the election timeout). This setting is an explicit
 NON-PRODUCTION exception: set it back to false and use an odd replica count
 >= 3 before relying on this release.
 {{- end }}
+{{- $deprecatedCacheValues := list -}}
+{{- if (.Values.supervisor.config.cache.remote | default dict).s3EngineEndpoint -}}
+{{- $deprecatedCacheValues = append $deprecatedCacheValues "supervisor.config.cache.remote.s3EngineEndpoint -> supervisor.config.cache.remote.engineEndpoint" -}}
+{{- end -}}
+{{- if ((.Values.supervisor.config | default dict).imageCache | default dict).gc -}}
+{{- $deprecatedCacheValues = append $deprecatedCacheValues "supervisor.config.imageCache.gc -> imageCache.ttlGc" -}}
+{{- end -}}
+{{- if $deprecatedCacheValues }}
+WARNING: deprecated Helm values in use
+=====================================================================
+These keys still work (the deprecated key wins when both are set) and should be
+migrated in the same values file:
+{{- range $deprecatedCacheValues }}
+- {{ . }}
+{{- end }}
+{{- end }}
 {{- if not .Values.supervisor.config.raft.secretCreateGuard.enabled }}
 WARNING: supervisor.config.raft.secretCreateGuard.enabled=false
 =====================================================================

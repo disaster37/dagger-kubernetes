@@ -26,6 +26,24 @@ and Gitea/Forgejo.
 One supervisor can drive checks for multiple forges without leaking secrets or
 auto-banning shared NAT egress IPs.
 
+## Update — enabled by default (0.2.x)
+
+`checks.enabled` now defaults to `true` in the chart values, the Viper loader and
+`config/config.app.yaml.sample`, so a forge webhook on an enabled repository
+dispatches `dagger check` runs without extra configuration. The kill switch
+(`--set supervisor.config.checks.enabled=false`, or `enabled: false`) keeps
+webhook signature verification while never dispatching, and checks stay safe to
+run with `workflows.enabled=false` because the post-checks workflow bridge
+no-ops while workflows are disabled (ADR-057). No RBAC or NetworkPolicy change
+was needed: the Job/Secret grants and the same-namespace control-port path are
+already unconditional. A `checks.namespace` other than `fleet.namespace` is
+rejected at chart render time while
+`supervisor.serviceAccount.clusterScope=false`, because the supervisor's
+ServiceAccount is namespace-scoped (the Go loader cannot know the RBAC scope,
+so it does not duplicate the check; a cluster-scoped deployment may
+legitimately dispatch runners in another namespace). See ADR-082 for the values
+cleanup this landed with.
+
 ## Update — residual-risk remediation (PR #70 review)
 - Check Jobs receive `DAGGER_CLOUD_TOKEN`/`DAGGER_KUBERNETES_TOKEN`,
   `DAGGER_RUN_TOKEN`, and `GIT_CLONE_TOKEN` from an ephemeral `check-env-*`

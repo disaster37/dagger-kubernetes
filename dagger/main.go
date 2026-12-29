@@ -96,6 +96,12 @@ var helmTemplateMatrix = []helmVariant{
 			`path: relay.yaml`,
 			`job_image: "ghcr.io/disaster37/dagger-kubernetes:`,
 			`job_image_pull_secrets: []`,
+			// Both CI features ship enabled, and the remote-cache presign host
+			// is auto-computed from the bundled MinIO Service (it used to be
+			// rendered empty, so no engine could reach the remote cache).
+			"checks:\n      enabled: true",
+			"workflows:\n      enabled: true",
+			`s3_engine_endpoint: "dagger-kubernetes-minio.`,
 			"app.kubernetes.io/component: supervisor",
 			"targetPort: 8080",
 			"targetPort: 8443",
@@ -130,6 +136,52 @@ var helmTemplateMatrix = []helmVariant{
 		expect: []string{
 			"job_image_pull_secrets:\n        - \"ghcr-pull\"",
 		},
+	},
+	{
+		// Kill switches: either feature can be turned off on its own, and the
+		// other keeps its enabled-by-default behavior.
+		sets:   []string{"--set", "supervisor.config.checks.enabled=false"},
+		expect: []string{"checks:\n      enabled: false", "workflows:\n      enabled: true"},
+	},
+	{
+		sets:   []string{"--set", "supervisor.config.workflows.enabled=false"},
+		expect: []string{"checks:\n      enabled: true", "workflows:\n      enabled: false"},
+	},
+	{
+		sets: []string{
+			"--set", "supervisor.config.checks.enabled=false",
+			"--set", "supervisor.config.workflows.enabled=false",
+		},
+		expect: []string{"checks:\n      enabled: false", "workflows:\n      enabled: false"},
+	},
+	{
+		// External S3 without the bundled MinIO: the presign host must come from
+		// an explicit endpoint instead of the (absent) MinIO Service.
+		sets: []string{
+			"--set", "minio.enabled=false",
+			"--set", "supervisor.config.cache.remote.enabled=true",
+			"--set", "supervisor.config.cache.remote.engineEndpoint=s3.example.com:9000",
+		},
+		expect: []string{`s3_engine_endpoint: "s3.example.com:9000"`},
+	},
+	{
+		// Upgrades that still carry the deprecated key keep working, and the
+		// deprecated key wins over the canonical one.
+		sets: []string{
+			"--set", "supervisor.config.cache.remote.s3EngineEndpoint=legacy.example.com:9000",
+			"--set", "supervisor.config.cache.remote.engineEndpoint=engine.example.com:9000",
+		},
+		expect: []string{`s3_engine_endpoint: "legacy.example.com:9000"`},
+	},
+	{
+		// The image-cache TTL pruner moved to imageCache.ttlGc (was
+		// supervisor.config.imageCache.gc) and still renders into image_cache.gc.
+		sets: []string{
+			"--set", "imageCache.enabled=true",
+			"--set", "imageCache.ttlGc.enabled=true",
+			"--set", "imageCache.ttlGc.maxAge=24h",
+		},
+		expect: []string{"enabled: true\n        max_age: \"24h\""},
 	},
 	{sets: []string{"--set", "supervisor.enabled=false"}},
 	{sets: []string{"--set", "opentelemetry-collector.enabled=false", "--set", "minio.enabled=false"}},
