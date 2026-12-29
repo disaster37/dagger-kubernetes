@@ -19,4 +19,36 @@ as that ServiceAccount could forge a bootstrap Secret and start a second Raft
 cluster. This is NOT production-supported; re-enable the guard (the default) on
 any cluster that supports admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy.
 {{- end }}
+{{- $ingressCtl := include "dagger-kubernetes.ingressController" (dict "root" . "block" .Values.ingress "name" "ingress") }}
+{{- $mirrorBlock := .Values.imageCache.registryIngress | default dict }}
+{{- $mirrorCtl := include "dagger-kubernetes.ingressController" (dict "root" . "block" $mirrorBlock "name" "imageCache.registryIngress") }}
+{{- $via := default "annotation" .Values.dataIngress.passthroughVia }}
+{{- $anyTraefik := or (eq $ingressCtl "traefik") (eq $mirrorCtl "traefik") (and .Values.dataIngress.enabled (eq $via "ingressRouteTCP")) }}
+{{- if $anyTraefik }}
+WARNING: Traefik exposition mode is active
+=====================================================================
+Operator prerequisites for Traefik mode:
+- Traefik v3 with the kubernetesIngress and kubernetesCRD providers enabled
+  and the traefik.io/v1alpha1 CRDs installed. Version minimums: ServersTransport
+  rootCAs refs need >= v3.4; IngressRouteTCP ingressClassName needs >= v3.7;
+  the per-router respondingtimeout annotations (ingress.traefik.routerTimeouts)
+  need >= v3.8 — on older versions those annotations make the provider skip
+  the entire Ingress, which is why they are opt-in.
+- Entrypoint timeouts are STATIC controller config, not per-Ingress: set
+  transport.respondingTimeouts.idleTimeout (default 180s) to cover the longest
+  idle /v1/engine WebSocket / keep-alive session (recommend "0s" to disable or
+  >= 1h), and readTimeout (default 60s) high enough for large OTLP batches
+  when ingress.traefik.routerTimeouts is false.
+- If networkPolicy.controlFrom / dataFrom are tightened, add the Traefik
+  controller's namespace/pod selector.
+{{- if and (eq $ingressCtl "traefik") ((.Values.ingress.traefik | default dict).serversTransport | default dict).insecureSkipVerify }}
+- ingress.traefik.serversTransport.insecureSkipVerify=true: backend certificate
+  verification is DISABLED for the control plane. This is an explicit opt-in —
+  prefer the default minting-CA trust instead.
+{{- end }}
+{{- if and (eq $mirrorCtl "traefik") ((($mirrorBlock.traefik | default dict).serversTransport | default dict).enabled) ((($mirrorBlock.traefik | default dict).serversTransport | default dict).insecureSkipVerify) }}
+- imageCache.registryIngress.traefik.serversTransport.insecureSkipVerify=true:
+  backend certificate verification is DISABLED for the mirror.
+{{- end }}
+{{- end }}
 {{- end }}

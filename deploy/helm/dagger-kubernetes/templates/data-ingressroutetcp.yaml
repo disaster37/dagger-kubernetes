@@ -1,0 +1,37 @@
+{{- if and .Values.dataIngress.enabled (eq .Values.dataIngress.passthroughVia "ingressRouteTCP") }}
+{{- include "dagger-kubernetes.validateTraefik" . }}
+{{- $traefik := .Values.dataIngress.traefik | default dict }}
+apiVersion: {{ include "dagger-kubernetes.traefikAPIVersion" . }}
+kind: IngressRouteTCP
+metadata:
+  name: {{ include "dagger-kubernetes.fullname" . }}-data
+  namespace: {{ include "dagger-kubernetes.namespace" . }}
+  labels:
+    {{- include "dagger-kubernetes.labels" . | nindent 4 }}
+  {{- with .Values.dataIngress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.dataIngress.className }}
+  # Requires Traefik >= v3.7 (on older versions the API server silently prunes
+  # the field and CRD routers are picked up regardless of class).
+  ingressClassName: {{ .Values.dataIngress.className }}
+  {{- end }}
+  entryPoints:
+    {{- range ($traefik.entryPoints | default (list "websecure")) }}
+    - {{ . | quote }}
+    {{- end }}
+  routes:
+    - match: {{ printf "HostSNI(`%s`)" .Values.dataIngress.host | quote }}
+      {{- if $traefik.priority }}
+      priority: {{ $traefik.priority }}
+      {{- end }}
+      services:
+        - name: {{ include "dagger-kubernetes.fullname" . }}-data
+          port: {{ .Values.service.data.port }}
+  tls:
+    # Passthrough: the supervisor terminates TLS and verifies client
+    # certificates itself — no secretName, no termination at Traefik.
+    passthrough: true
+{{- end }}

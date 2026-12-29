@@ -1,4 +1,10 @@
 {{- if .Values.supervisor.enabled }}
+{{- include "dagger-kubernetes.validateTraefik" . }}
+{{- $root := . }}
+{{- $ns := include "dagger-kubernetes.namespace" . }}
+{{- $ingressCtl := include "dagger-kubernetes.ingressController" (dict "root" $root "block" $root.Values.ingress "name" "ingress") }}
+{{- $controlST := ($root.Values.ingress.traefik | default dict).serversTransport | default dict }}
+{{- $controlSTEnabled := eq (include "dagger-kubernetes.serversTransportEnabled" (dict "st" $controlST "default" true)) "true" }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -23,6 +29,20 @@ metadata:
   namespace: {{ include "dagger-kubernetes.namespace" . }}
   labels:
     {{- include "dagger-kubernetes.supervisorLabels" . | nindent 4 }}
+  {{- $controlAnnotations := .Values.service.control.annotations | default dict }}
+  {{- if or (eq $ingressCtl "traefik") (not (empty $controlAnnotations)) }}
+  annotations:
+    {{- if eq $ingressCtl "traefik" }}
+    {{- $transportRef := "" }}
+    {{- if $controlSTEnabled }}
+    {{- $transportRef = printf "%s-%s@kubernetescrd" $ns (include "dagger-kubernetes.serversTransportName" (dict "root" $root "suffix" "control")) }}
+    {{- end }}
+    {{- include "dagger-kubernetes.traefikServiceAnnotations" (dict "root" $root "scheme" (($root.Values.ingress.traefik | default dict).backendScheme | default "https") "transportRef" $transportRef) | nindent 4 }}
+    {{- end }}
+    {{- with $controlAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
 spec:
   type: {{ .Values.service.control.type }}
   selector:
@@ -47,6 +67,10 @@ metadata:
   namespace: {{ include "dagger-kubernetes.namespace" . }}
   labels:
     {{- include "dagger-kubernetes.supervisorLabels" . | nindent 4 }}
+  {{- with .Values.service.data.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   type: {{ .Values.service.data.type }}
   selector:

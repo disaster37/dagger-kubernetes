@@ -1,0 +1,60 @@
+{{- include "dagger-kubernetes.validateTraefik" . }}
+{{- $root := . }}
+{{- $ns := include "dagger-kubernetes.namespace" . }}
+{{- $fullname := include "dagger-kubernetes.fullname" . }}
+{{- $ingressCtl := include "dagger-kubernetes.ingressController" (dict "root" $root "block" $root.Values.ingress "name" "ingress") }}
+{{- $controlST := ($root.Values.ingress.traefik | default dict).serversTransport | default dict }}
+{{- $controlSTEnabled := eq (include "dagger-kubernetes.serversTransportEnabled" (dict "st" $controlST "default" true)) "true" }}
+{{- if and (eq $ingressCtl "traefik") $controlSTEnabled }}
+apiVersion: {{ include "dagger-kubernetes.traefikAPIVersion" $root }}
+kind: ServersTransport
+metadata:
+  name: {{ include "dagger-kubernetes.serversTransportName" (dict "root" $root "suffix" "control") }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "dagger-kubernetes.labels" $root | nindent 4 }}
+spec:
+  # Default: the internal SNI the supervisor serves the minting-CA leaf for
+  # (same default hostname as gateway.control.backendTLS).
+  serverName: {{ $controlST.serverName | default (printf "%s-control.%s.svc" $fullname $ns) | quote }}
+  insecureSkipVerify: {{ $controlST.insecureSkipVerify | default false }}
+  rootCAs:
+    # Traefik >= v3.4 rootCAs ref form; the CA cert is read from the ca.crt or
+    # tls.ca key. Default: the supervisor-synced minting-CA bundle ConfigMap.
+    - {{ if eq ($controlST.rootCAKind | default "ConfigMap") "Secret" }}secret{{ else }}configMap{{ end }}: {{ $controlST.rootCAName | default (include "dagger-kubernetes.supervisorMintingCAConfigMap" $root) | quote }}
+  {{- if gt (int ($controlST.maxIdleConnsPerHost | default 0)) 0 }}
+  maxIdleConnsPerHost: {{ int $controlST.maxIdleConnsPerHost }}
+  {{- end }}
+  forwardingTimeouts:
+    dialTimeout: {{ include "dagger-kubernetes.validateDurationOrZero" ($controlST.dialTimeout | default "30s") | quote }}
+    responseHeaderTimeout: {{ include "dagger-kubernetes.validateDurationOrZero" ($controlST.responseHeaderTimeout | default "0s") | quote }}
+    idleConnTimeout: {{ include "dagger-kubernetes.validateDurationOrZero" ($controlST.idleConnTimeout | default "90s") | quote }}
+{{- end }}
+{{- $mirrorBlock := $root.Values.imageCache.registryIngress | default dict }}
+{{- $mirrorCtl := include "dagger-kubernetes.ingressController" (dict "root" $root "block" $mirrorBlock "name" "imageCache.registryIngress") }}
+{{- $mirrorST := ($mirrorBlock.traefik | default dict).serversTransport | default dict }}
+{{- $preset := index $root.Values.imageCache.presets "registry.dagger.io" | default dict }}
+{{- if and $root.Values.imageCache.enabled $preset.enabled $mirrorBlock.enabled (eq $mirrorCtl "traefik") $mirrorST.enabled }}
+{{- $mirrorSvc := printf "%s-%s-mirror" $root.Release.Name (include "dagger-kubernetes.imageCacheSlug" "registry.dagger.io") }}
+---
+apiVersion: {{ include "dagger-kubernetes.traefikAPIVersion" $root }}
+kind: ServersTransport
+metadata:
+  name: {{ include "dagger-kubernetes.serversTransportName" (dict "root" $root "suffix" "mirror") }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "dagger-kubernetes.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: image-cache
+spec:
+  serverName: {{ $mirrorST.serverName | default (printf "%s.%s.svc" $mirrorSvc $ns) | quote }}
+  insecureSkipVerify: {{ $mirrorST.insecureSkipVerify | default false }}
+  rootCAs:
+    - {{ if eq ($mirrorST.rootCAKind | default "ConfigMap") "Secret" }}secret{{ else }}configMap{{ end }}: {{ $mirrorST.rootCAName | quote }}
+  {{- if gt (int ($mirrorST.maxIdleConnsPerHost | default 0)) 0 }}
+  maxIdleConnsPerHost: {{ int $mirrorST.maxIdleConnsPerHost }}
+  {{- end }}
+  forwardingTimeouts:
+    dialTimeout: {{ include "dagger-kubernetes.validateDurationOrZero" ($mirrorST.dialTimeout | default "30s") | quote }}
+    responseHeaderTimeout: {{ include "dagger-kubernetes.validateDurationOrZero" ($mirrorST.responseHeaderTimeout | default "0s") | quote }}
+    idleConnTimeout: {{ include "dagger-kubernetes.validateDurationOrZero" ($mirrorST.idleConnTimeout | default "90s") | quote }}
+{{- end }}

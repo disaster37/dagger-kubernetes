@@ -782,8 +782,54 @@ imageCache:
   ## @param imageCache.registryIngress.host Node-reachable hostname for the mirror ingress
   ##   (must resolve from the engine nodes). Used as image_cache.mirrors[].external_addr.
   ## @param imageCache.registryIngress.className Ingress class name.
+  ## @param imageCache.registryIngress.controller Ingress controller flavor: "nginx" (default)
+  ##   renders nginx.ingress.kubernetes.io/backend-protocol; "traefik" renders the Traefik
+  ##   router annotation set instead (per-block key, independent of ingress.controller).
   ## @param imageCache.registryIngress.annotations [object] Ingress annotations (e.g.
-  ##   cert-manager.io/cluster-issuer for a public cert).
+  ##   cert-manager.io/cluster-issuer for a public cert). Merged last.
+  ## @param imageCache.registryIngress.serviceAnnotations [object] Extra annotations on the
+  ##   targeted mirror Service (`<release>-registry-dagger-io-mirror`), merged after the
+  ##   chart-rendered Traefik service annotations. Only that Service is annotated — other
+  ##   mirror Services are untouched.
+  ## @param imageCache.registryIngress.traefik.entryPoints [array] Traefik entrypoint names
+  ##   for the mirror router. Default ["websecure"].
+  ## @param imageCache.registryIngress.traefik.readTimeout Router read timeout for the mirror
+  ##   (`.../router.respondingtimeouts.readtimeout`). Default "300s" (cold Zot layer pulls;
+  ##   matches gateway.registryMirror.readTimeout). Only rendered when
+  ##   imageCache.registryIngress.traefik.routerTimeouts is true (requires Traefik >= v3.8).
+  ## @param imageCache.registryIngress.traefik.writeTimeout Router write timeout for the
+  ##   mirror. Default "0s" (none). Only rendered when routerTimeouts is true (Traefik >= v3.8).
+  ## @param imageCache.registryIngress.traefik.routerTimeouts Render the per-router timeout
+  ##   annotations for the mirror. DEFAULT FALSE — requires Traefik >= v3.8 (on older
+  ##   versions the annotations make the provider skip the entire Ingress).
+  ## @param imageCache.registryIngress.traefik.middlewares [array] Router middlewares
+  ##   (`<ns>-<name>@kubernetescrd` format; `<ns>_<name>@kubernetescrd` with safeNaming).
+  ## @param imageCache.registryIngress.traefik.priority Router priority; empty = omitted.
+  ## @param imageCache.registryIngress.traefik.tlsOptions Router TLS options ref.
+  ## @param imageCache.registryIngress.traefik.certResolver Router certificate resolver.
+  ## @param imageCache.registryIngress.traefik.serversTransport.enabled Render a
+  ##   ServersTransport CRD for the mirror backend (opt-in, default false — the mirror
+  ##   backend is usually plain HTTP or publicly-trusted TLS). Requires Traefik >= v3.4
+  ##   and the traefik.io/v1alpha1 CRDs. When enabled, rootCAName is REQUIRED (no
+  ##   default): point it at the CA that signed the mirror cert (e.g.
+  ##   imageCache.tls.caSecretName with rootCAKind: "Secret").
+  ## @param imageCache.registryIngress.traefik.serversTransport.serverName TLS server name
+  ##   for the mirror backend. Default `<release>-registry-dagger-io-mirror.<namespace>.svc`.
+  ## @param imageCache.registryIngress.traefik.serversTransport.insecureSkipVerify Disable
+  ##   backend cert verification (explicit opt-in; NOTES.txt warning).
+  ## @param imageCache.registryIngress.traefik.serversTransport.rootCAKind "ConfigMap" (default) or "Secret".
+  ## @param imageCache.registryIngress.traefik.serversTransport.rootCAName Root CA object
+  ##   name. REQUIRED when serversTransport.enabled (no default for the mirror).
+  ## @param imageCache.registryIngress.traefik.serversTransport.dialTimeout Backend dial
+  ##   timeout. Default "30s".
+  ## @param imageCache.registryIngress.traefik.serversTransport.responseHeaderTimeout
+  ##   Backend response-header timeout. Default "0s" (none).
+  ## @param imageCache.registryIngress.traefik.serversTransport.idleConnTimeout Backend
+  ##   idle keep-alive timeout. Default "90s".
+  ## @param imageCache.registryIngress.traefik.serversTransport.maxIdleConnsPerHost Max idle
+  ##   connections per backend host. 0 = omitted (Traefik default 2).
+  ## @param imageCache.registryIngress.traefik.annotations [object] Extra annotations merged
+  ##   into the mirror Ingress after the chart-rendered Traefik set.
   ## @param imageCache.registryIngress.tls.secretName TLS cert Secret name for the ingress host
   ##   (e.g. a cert-manager Let's Encrypt cert). Required in practice so the kubelet trusts the
   ##   pull; the ingress terminates TLS, so this does NOT require imageCache.tls.enabled.
@@ -791,7 +837,29 @@ imageCache:
     enabled: false
     host: "mirror-registry.example.com"
     className: ""
+    controller: "nginx"
     annotations: {}
+    serviceAnnotations: {}
+    traefik:
+      entryPoints: ["websecure"]
+      readTimeout: "300s"
+      writeTimeout: "0s"
+      routerTimeouts: false
+      middlewares: []
+      priority: ""
+      tlsOptions: ""
+      certResolver: ""
+      serversTransport:
+        enabled: false
+        serverName: ""
+        insecureSkipVerify: false
+        rootCAKind: "ConfigMap"
+        rootCAName: ""
+        dialTimeout: "30s"
+        responseHeaderTimeout: "0s"
+        idleConnTimeout: "90s"
+        maxIdleConnsPerHost: 0
+      annotations: {}
     tls:
       secretName: ""
   resources:
@@ -997,28 +1065,104 @@ auth:
 ## @param service.control.port Control-plane service port (maps to the fixed supervisor :8080).
 ## @param service.control.nodePort Control-plane service node port (when type=NodePort).
 ## @param service.control.host Routable hostname/IP for the control plane when exposed via LoadBalancer/NodePort (required then; unused with ingress or ClusterIP).
+## @param service.control.annotations [object] Extra annotations on the `<fullname>-control`
+##   Service, merged after the chart-rendered Traefik service annotations
+##   (service.serversscheme / service.serverstransport) so users can override or
+##   add anything (own ServersTransport refs, passhostheader, ...).
 service:
   control:
     type: ClusterIP
     port: 80
     nodePort: ""
     host: ""
+    annotations: {}
 ## @param service.data.type Data-plane service type. ClusterIP when using ingress.
 ## @param service.data.port Data-plane service port (maps to the fixed supervisor :8443).
 ## @param service.data.nodePort Data-plane node port (when type=NodePort and no ingress; required then, auto-assigned ports are unknown to the chart).
 ## @param service.data.host Routable hostname/IP for the data plane when exposed via LoadBalancer/NodePort (required then; unused with dataIngress or ClusterIP).
+## @param service.data.annotations [object] Extra annotations on the `<fullname>-data`
+##   Service (no chart-rendered annotations: TLS passthrough needs none).
   data:
     type: ClusterIP
     port: 443
     nodePort: ""
     host: ""
+    annotations: {}
 
 ## @section Ingress
 
 ## @param ingress.enabled Enable control-plane Ingress (web UI + API).
 ## @param ingress.className Ingress class name (empty = default ingress controller).
-## @param ingress.annotations [object] Ingress annotations.
-## @param ingress.proxyBodySize nginx `proxy-body-size` annotation value. Must be >= the supervisor's `otel.ingestMaxBodySize` so large OTLP log batches are not rejected with 413 at the ingress.
+## @param ingress.controller Ingress controller flavor: "nginx" (default) renders the
+##   NGINX annotation set (community ingress-nginx + F5 nginx.org); "traefik" renders
+##   the Traefik annotation set (traefik.ingress.kubernetes.io/*) instead. Per-block
+##   key: the mirror ingress has its own imageCache.registryIngress.controller.
+## @param ingress.annotations [object] Ingress annotations (merged last; wins over
+##   the chart-rendered annotations on duplicate keys).
+## @param ingress.proxyBodySize nginx `proxy-body-size` annotation value. Must be >= the supervisor's `otel.ingestMaxBodySize` so large OTLP log batches are not rejected with 413 at the ingress. Inert in Traefik mode (Traefik streams request bodies and has no body-size limit; the supervisor's `otel.ingestMaxBodySize` remains the cap).
+## @param ingress.traefik.entryPoints [array] Traefik entrypoint names for the router
+##   (`traefik.ingress.kubernetes.io/router.entrypoints`). Default ["websecure"] (the
+##   Traefik Helm chart's TLS entrypoint); use ["web"] for plain-HTTP setups.
+## @param ingress.traefik.readTimeout Router read timeout (`.../router.respondingtimeouts.readtimeout`)
+##   — maximum duration for reading the request, including the body. "0"/"0s" = no
+##   timeout. Only rendered when ingress.traefik.routerTimeouts is true: the annotation
+##   requires Traefik >= v3.8 (on older versions it makes the provider reject the whole
+##   Ingress), so it is opt-in. Must not be longer than writeTimeout (Traefik disables
+##   the router otherwise). When not rendered, the entrypoint `transport.respondingTimeouts.readTimeout`
+##   (static config, default 60s) applies — raise it controller-wide for large OTLP batches.
+## @param ingress.traefik.writeTimeout Router write timeout (`.../router.respondingtimeouts.writetimeout`)
+##   — total cap on request handling including the backend wait and the response write.
+##   "0"/"0s" = no timeout. Only rendered when ingress.traefik.routerTimeouts is true
+##   (requires Traefik >= v3.8). Keep "0s": any finite value cuts long-lived SSE/live
+##   streams (it does not apply to hijacked WebSocket connections). When not rendered,
+##   the entrypoint `transport.respondingTimeouts.writeTimeout` (default 0s = none) applies.
+## @param ingress.traefik.routerTimeouts Render the per-router read/write timeout
+##   annotations. DEFAULT FALSE — requires Traefik >= v3.8; on Traefik v3.4–v3.7 the
+##   annotations are unknown and the kubernetesIngress provider skips the entire
+##   Ingress (annotation parse error), silently unrouting the control plane.
+## @param ingress.traefik.middlewares [array] Router middlewares
+##   (`traefik.ingress.kubernetes.io/router.middlewares`), format `<ns>-<name>@kubernetescrd`
+##   (or `<ns>_<name>@kubernetescrd` when the CRD provider's safeNaming is enabled).
+##   Same-namespace refs unless the provider allows cross-namespace.
+## @param ingress.traefik.priority Router priority (`.../router.priority`); empty = omitted (rule-length default).
+## @param ingress.traefik.tlsOptions Router TLS options ref (`.../router.tls.options`), e.g. `<ns>-modern-tls@kubernetescrd`.
+## @param ingress.traefik.certResolver Router certificate resolver (`.../router.tls.certresolver`);
+##   alternative to ingress.tls[].secretName (ACME resolver on the controller).
+## @param ingress.traefik.backendScheme Backend scheme annotation rendered on the
+##   `<fullname>-control` Service (`traefik.ingress.kubernetes.io/service.serversscheme`).
+##   REQUIRED in Traefik mode: port 80 named "control" would otherwise default to http
+##   against the HTTPS backend. Default "https".
+## @param ingress.traefik.serversTransport.enabled Render a ServersTransport CRD
+##   (traefik.io/v1alpha1) trusting the minting-CA bundle for the control-plane backend,
+##   referenced from the `<fullname>-control` Service via `service.serverstransport`.
+##   Default true: without it Traefik verifies the backend against system roots and
+##   502s against the minting-CA internal leaf. Requires Traefik >= v3.4 (the rootCAs
+##   ConfigMap/Secret ref form; v3.3 and earlier only support the deprecated
+##   Secret-only rootCAsSecrets) and the traefik.io/v1alpha1 CRDs installed with the
+##   kubernetesCRD provider enabled.
+## @param ingress.traefik.serversTransport.serverName TLS server name used to verify the
+##   backend cert. Default `<fullname>-control.<namespace>.svc` (the internal SNI the
+##   supervisor serves the minting-CA leaf for).
+## @param ingress.traefik.serversTransport.insecureSkipVerify Disable backend cert
+##   verification. Explicit opt-in only; emits a NOTES.txt warning. Never needed with
+##   the default minting-CA trust.
+## @param ingress.traefik.serversTransport.rootCAKind Kind of the root CA reference:
+##   "ConfigMap" (default) or "Secret". The referenced object must hold the CA cert
+##   under a `ca.crt` or `tls.ca` key. Requires Traefik >= v3.4.
+## @param ingress.traefik.serversTransport.rootCAName Name of the root CA ConfigMap/Secret.
+##   Default `<fullname>-minting-ca-bundle` (ConfigMap, supervisor-synced, rotation-safe)
+##   when rootCAKind is "ConfigMap"; REQUIRED (no default) when rootCAKind is "Secret".
+## @param ingress.traefik.serversTransport.dialTimeout Backend dial timeout
+##   (forwardingTimeouts.dialTimeout). Default "30s" (Traefik default).
+## @param ingress.traefik.serversTransport.responseHeaderTimeout Backend response-header
+##   timeout (forwardingTimeouts.responseHeaderTimeout). Default "0s" (none): supervisor
+##   REST calls can legitimately take minutes (e.g. engine provisioning).
+## @param ingress.traefik.serversTransport.idleConnTimeout Backend idle keep-alive
+##   timeout (forwardingTimeouts.idleConnTimeout). Default "90s" (Traefik default).
+## @param ingress.traefik.serversTransport.maxIdleConnsPerHost Max idle connections per
+##   backend host. 0 = omitted (Traefik default 2).
+## @param ingress.traefik.annotations [object] Extra annotations merged into the Ingress
+##   after the chart-rendered Traefik set (before ingress.annotations, which stays last).
 ## @param ingress.hosts [array] Ingress host rules.
 ## @param ingress.hosts[].host Hostname for the ingress rule.
 ## @param ingress.hosts[].paths[].path URL path for the ingress rule.
@@ -1027,8 +1171,30 @@ service:
 ingress:
   enabled: true
   className: ""
+  controller: "nginx"
   proxyBodySize: "64m"
   annotations: {}
+  traefik:
+    entryPoints: ["websecure"]
+    readTimeout: "3600s"
+    writeTimeout: "0s"
+    routerTimeouts: false
+    middlewares: []
+    priority: ""
+    tlsOptions: ""
+    certResolver: ""
+    backendScheme: "https"
+    serversTransport:
+      enabled: true
+      serverName: ""
+      insecureSkipVerify: false
+      rootCAKind: "ConfigMap"
+      rootCAName: ""
+      dialTimeout: "30s"
+      responseHeaderTimeout: "0s"
+      idleConnTimeout: "90s"
+      maxIdleConnsPerHost: 0
+    annotations: {}
   hosts:
     - host: supv.example.com
       paths:
@@ -1042,13 +1208,18 @@ ingress:
 ##   Creates a passthrough resource on the dedicated host, selected by
 ##   dataIngress.passthroughVia: an Ingress with
 ##   nginx.ingress.kubernetes.io/ssl-passthrough: "true" (community
-##   ingress-nginx) or a k8s.nginx.org/v1 TransportServer (F5 NGINX Ingress
-##   Controller). The data plane cert must include this hostname (embedded
+##   ingress-nginx), a k8s.nginx.org/v1 TransportServer (F5 NGINX Ingress
+##   Controller), or a traefik.io/v1alpha1 IngressRouteTCP (Traefik v3).
+##   The data plane cert must include this hostname (embedded
 ##   provider adds it automatically; for external/cert-manager providers,
 ##   ensure the cert has it).
 ## @param dataIngress.host Hostname for the data plane (e.g. data.supv.example.com).
-##   Must resolve to the same IP as the control plane ingress.
-## @param dataIngress.className Ingress class name.
+##   Must resolve to the same IP as the control plane ingress. In ingressRouteTCP mode it
+##   must be an exact hostname — no wildcards or backticks (the render fails otherwise).
+## @param dataIngress.className Ingress class name. In ingressRouteTCP mode this is
+##   rendered as the IngressRouteTCP `spec.ingressClassName`, which requires
+##   Traefik >= v3.7 (on older versions the field is silently pruned by the API
+##   server and CRD routers are picked up regardless of class).
 ## @param dataIngress.annotations [object] Additional ingress annotations.
 ## @param dataIngress.tls.secretName [string] Secret name for the data-plane TLS cert.
 ##   When set, the chart auto-switches `supervisor.dataplane.tls.provider` to
@@ -1065,16 +1236,34 @@ ingress:
 ##   F5 NGINX Ingress Controller — creates a TransportServer (k8s.nginx.org/v1)
 ##   instead of an Ingress; requires controller.enableTLSPassthrough=true on the
 ##   controller, and the host must NOT be claimed by any other Ingress or
-##   VirtualServer (the TransportServer claims it globally). In transportServer
-##   mode no data Ingress renders, so dataIngress.annotations cert-manager
-##   annotations are inert — set dataCert.enabled: true (with
-##   dataIngress.tls.secretName empty) for cert-manager renewal.
+##   VirtualServer (the TransportServer claims it globally). "ingressRouteTCP":
+##   Traefik v3 — creates a traefik.io/v1alpha1 IngressRouteTCP with
+##   `tls.passthrough: true` and an exact `HostSNI(`<host>)` match (Traefik's
+##   standard-Ingress provider has no passthrough annotation). Requires the
+##   Traefik v3 CRDs installed and the kubernetesCRD provider enabled. In
+##   transportServer and ingressRouteTCP modes no data Ingress renders, so
+##   dataIngress.annotations cert-manager annotations are inert — set
+##   dataCert.enabled: true (with dataIngress.tls.secretName empty) for
+##   cert-manager renewal (use a solver independent of the chart's data
+##   Ingress, e.g. DNS-01). The host must differ from every HTTP host
+##   (ingress.hosts[].host, gateway hosts, mirror host): Traefik evaluates
+##   TCP routers before HTTP routers on the same entrypoint, so a colliding
+##   SNI would hijack control-plane traffic into the data plane.
 ## @param dataIngress.sessionTimeout [string] Idle timeout between two successive
 ##   read or write operations on the passthrough stream (F5 TransportServer
 ##   `sessionParameters.timeout` / nginx `proxy_timeout`). Only used when
-##   dataIngress.passthroughVia=transportServer. The controller default is 10m,
-##   which cuts long-lived idle connections such as a Dagger CLI control
-##   connection during a CI pipeline; raise it for long engine sessions.
+##   dataIngress.passthroughVia=transportServer — INERT for "annotation" and
+##   "ingressRouteTCP" (Traefik passthrough does not idle-cut established TCP
+##   connections; the entrypoint readTimeout only bounds the initial ClientHello
+##   wait). The controller default is 10m, which cuts long-lived idle
+##   connections such as a Dagger CLI control connection during a CI pipeline;
+##   raise it for long engine sessions.
+## @param dataIngress.traefik.entryPoints [array] Entrypoint names for the
+##   IngressRouteTCP (default ["websecure"]). Only used when
+##   dataIngress.passthroughVia=ingressRouteTCP.
+## @param dataIngress.traefik.priority [int] IngressRouteTCP route priority.
+##   0 = omitted (rule-length default). Only used when
+##   dataIngress.passthroughVia=ingressRouteTCP.
 dataIngress:
   enabled: false
   host: "data.supv.example.com"
@@ -1082,6 +1271,9 @@ dataIngress:
   annotations: {}
   passthroughVia: "annotation"
   sessionTimeout: "24h"
+  traefik:
+    entryPoints: ["websecure"]
+    priority: 0
   tls:
     secretName: ""
 
