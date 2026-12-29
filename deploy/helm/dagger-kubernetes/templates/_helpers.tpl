@@ -705,3 +705,243 @@ Deliberate exclusions:
 {{- end -}}
 {{- $secrets | toJson -}}
 {{- end -}}
+
+{{/* Validate a Traefik-facing duration value. Traefik parses annotation and
+CRD timeout values with Go's time.ParseDuration (via paerser types.Duration:
+suffix-less digits are read as seconds), so the accepted units are
+ns/us/µs/ms/s/m/h ONLY — the "d"/"w" units the supervisor loader accepts
+would be rejected by Traefik (annotation parse error, which makes the
+kubernetesIngress provider skip the whole Ingress; CRD pattern rejection for
+forwardingTimeouts). The literal "0" (no timeout) is also accepted. Any other
+value fails the render: a bad timeout must never reach the cluster silently. */}}
+{{- define "dagger-kubernetes.validateDurationOrZero" -}}
+{{- $s := toString . -}}
+{{- if hasPrefix "-" $s -}}
+{{- fail (printf "duration %q must not be negative" $s) -}}
+{{- end -}}
+{{- if and (ne $s "0") (not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" $s)) -}}
+{{- fail (printf "duration %q is not a valid Traefik duration (Go units ns/us/µs/ms/s/m/h only — no d/w — unit required, e.g. \"90s\", \"1.5h\"), or the literal \"0\" (no timeout)" $s) -}}
+{{- end -}}
+{{- $s -}}
+{{- end -}}
+
+{{/* Seconds for a value already validated by validateDurationOrZero: the
+literal "0" means no timeout (0s), anything else goes through the shared
+duration parser ("0s" already parses to 0). */}}
+{{- define "dagger-kubernetes.durationSecondsOrZero" -}}
+{{- $s := toString . -}}
+{{- if eq $s "0" -}}
+{{- 0.0 -}}
+{{- else -}}
+{{- include "dagger-kubernetes.durationSeconds" $s -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The Traefik v3 CRD API group version. Fails closed with install
+instructions when the traefik.io/v1alpha1 API is not declared (offline
+`helm template` runs must pass --api-versions traefik.io/v1alpha1). */}}
+{{- define "dagger-kubernetes.traefikAPIVersion" -}}
+{{- if .Capabilities.APIVersions.Has "traefik.io/v1alpha1" -}}
+{{- "traefik.io/v1alpha1" -}}
+{{- else -}}
+{{- fail "the traefik.io/v1alpha1 API is required for the requested Traefik mode: install the Traefik v3 CRDs and enable the kubernetesCRD provider, declare the API for offline renders (--api-versions traefik.io/v1alpha1), or select a different mode" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Resolve and validate an HTTP ingress block's controller flavor.
+Args (dict): root, block (the values dict: .Values.ingress or
+.Values.imageCache.registryIngress), name (block label for error messages). */}}
+{{- define "dagger-kubernetes.ingressController" -}}
+{{- $c := default "nginx" .block.controller -}}
+{{- if not (or (eq $c "nginx") (eq $c "traefik")) -}}
+{{- fail (printf "%s.controller must be \"nginx\" or \"traefik\", got %q" .name $c) -}}
+{{- end -}}
+{{- $c -}}
+{{- end -}}
+
+{{/* The ServersTransport CRD name for a backend: <fullname>-<suffix>-transport.
+Args (dict): root, suffix ("control" or "mirror"). */}}
+{{- define "dagger-kubernetes.serversTransportName" -}}
+{{- printf "%s-%s-transport" (include "dagger-kubernetes.fullname" .root) .suffix -}}
+{{- end -}}
+
+{{/* The Traefik router annotation set for an HTTP ingress block (control or
+mirror). Emits lines at relative indent 0 — callers nindent. Args (dict):
+root, block (values dict), name (block label), tlsEnabled (bool: render
+router.tls: "true" — REQUIRED for HTTPS routing: the Ingress spec.tls section
+only provides certificates, it does not enable TLS on the Traefik router).
+Returns empty when the block's controller is not "traefik". The per-router
+read/write timeout annotations are rendered only when block.traefik.routerTimeouts
+is true: they require Traefik >= v3.8 (on v3.4-v3.7 the unknown annotation
+makes the provider skip the entire Ingress). readDefault is the readTimeout
+fallback ("3600s" control, "300s" mirror) and must match the readDefault
+passed to validateRouterTimeouts so the rendered value is the validated one.
+block.traefik.annotations is merged last within the helper; the caller still
+merges the block's top-level annotations after it. */}}
+{{- define "dagger-kubernetes.traefikRouterAnnotations" -}}
+{{- $root := .root -}}
+{{- $b := .block -}}
+{{- $t := $b.traefik | default dict -}}
+{{- if eq (include "dagger-kubernetes.ingressController" (dict "root" $root "block" $b "name" .name)) "traefik" -}}
+{{- $entryPoints := $t.entryPoints | default (list "websecure") -}}
+traefik.ingress.kubernetes.io/router.entrypoints: {{ join "," $entryPoints | quote }}
+{{- if .tlsEnabled }}
+traefik.ingress.kubernetes.io/router.tls: "true"
+{{- end }}
+{{- if $t.routerTimeouts }}
+traefik.ingress.kubernetes.io/router.respondingtimeouts.readtimeout: {{ include "dagger-kubernetes.validateDurationOrZero" ($t.readTimeout | default (.readDefault | default "3600s")) | quote }}
+traefik.ingress.kubernetes.io/router.respondingtimeouts.writetimeout: {{ include "dagger-kubernetes.validateDurationOrZero" ($t.writeTimeout | default "0s") | quote }}
+{{- end }}
+{{- if $t.middlewares }}
+traefik.ingress.kubernetes.io/router.middlewares: {{ join "," $t.middlewares | quote }}
+{{- end }}
+{{- if $t.priority }}
+traefik.ingress.kubernetes.io/router.priority: {{ $t.priority | quote }}
+{{- end }}
+{{- if $t.tlsOptions }}
+traefik.ingress.kubernetes.io/router.tls.options: {{ $t.tlsOptions | quote }}
+{{- end }}
+{{- if $t.certResolver }}
+traefik.ingress.kubernetes.io/router.tls.certresolver: {{ $t.certResolver | quote }}
+{{- end }}
+{{- with $t.annotations }}
+{{ toYaml . }}
+{{- end }}
+{{- end -}}
+{{- end -}}
+
+{{/* The Traefik service-level annotations for a backend Service (read from
+the Service object by the kubernetesIngress provider). Args (dict): root,
+scheme (serversscheme value), transportRef (optional serverstransport ref,
+e.g. "<ns>-<name>@kubernetescrd"). Emits lines at relative indent 0. */}}
+{{- define "dagger-kubernetes.traefikServiceAnnotations" -}}
+traefik.ingress.kubernetes.io/service.serversscheme: {{ .scheme | quote }}
+{{- if .transportRef }}
+traefik.ingress.kubernetes.io/service.serverstransport: {{ .transportRef | quote }}
+{{- end }}
+{{- end -}}
+
+{{/* Whether a serversTransport block is enabled. Uses the hasKey
+pattern because `default true` would treat an explicit `enabled: false` as
+empty and turn it back on. Args (dict): st (the serversTransport dict),
+default (bool). Returns "true"/"false". */}}
+{{- define "dagger-kubernetes.serversTransportEnabled" -}}
+{{- $enabled := .default -}}
+{{- if hasKey .st "enabled" -}}{{- $enabled = .st.enabled -}}{{- end -}}
+{{- $enabled -}}
+{{- end -}}
+
+{{/* Validate the per-router timeout pair of a Traefik block (rendered only
+when routerTimeouts is true, Traefik >= v3.8): duration grammar plus the
+v3.8 rule that readTimeout must not be longer than writeTimeout when both
+are set and writeTimeout is non-zero (Traefik disables the router
+otherwise). Args (dict): t (the block's traefik dict), name (block label
+for messages), readDefault (e.g. "3600s" control / "300s" mirror). */}}
+{{- define "dagger-kubernetes.validateRouterTimeouts" -}}
+{{- if .t.routerTimeouts -}}
+{{- $read := include "dagger-kubernetes.validateDurationOrZero" (.t.readTimeout | default .readDefault) -}}
+{{- $write := include "dagger-kubernetes.validateDurationOrZero" (.t.writeTimeout | default "0s") -}}
+{{- $readSec := float64 (include "dagger-kubernetes.durationSecondsOrZero" $read) -}}
+{{- $writeSec := float64 (include "dagger-kubernetes.durationSecondsOrZero" $write) -}}
+{{- if and (gt $writeSec 0.0) (gt $readSec $writeSec) -}}
+{{- fail (printf "%s.readTimeout (%s) must not be longer than writeTimeout (%s): Traefik v3.8+ disables the router otherwise" .name $read $write) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Fail-closed validation of every Traefik mode in the values. Invoked from
+the templates that render ingress/service resources (idempotent). Checks:
+- controller enums (control + mirror blocks);
+- dataIngress.passthroughVia enum (a typo must not silently render nothing);
+- traefik.io/v1alpha1 capability when a Traefik CRD mode is active;
+- dataIngress.host non-empty and different from every HTTP host when
+  passthroughVia=ingressRouteTCP (TCP routers win over HTTP routers on the
+  same entrypoint: a colliding SNI would hijack control-plane traffic);
+- Traefik duration grammar on every timeout value in an active Traefik block
+  (Go units only, no d/w; literal "0" allowed);
+- entryPoints non-empty when a block is in Traefik mode;
+- rootCAKind enum + rootCAName required for Secret refs and for the mirror
+  transport (no default CA there);
+- readTimeout must not be longer than writeTimeout when both are set and
+  writeTimeout is non-zero (Traefik v3.8 disables the router otherwise). */}}
+{{- define "dagger-kubernetes.validateTraefik" -}}
+{{- $root := . -}}
+{{- $ingressCtl := include "dagger-kubernetes.ingressController" (dict "root" $root "block" $root.Values.ingress "name" "ingress") -}}
+{{- $mirrorBlock := $root.Values.imageCache.registryIngress | default dict -}}
+{{- $mirrorCtl := include "dagger-kubernetes.ingressController" (dict "root" $root "block" $mirrorBlock "name" "imageCache.registryIngress") -}}
+{{- $via := default "annotation" $root.Values.dataIngress.passthroughVia -}}
+{{- if not (or (eq $via "annotation") (eq $via "transportServer") (eq $via "ingressRouteTCP")) -}}
+{{- fail (printf "dataIngress.passthroughVia must be one of \"annotation\", \"transportServer\", \"ingressRouteTCP\", got %q" $via) -}}
+{{- end -}}
+{{- $traefikAPI := $root.Capabilities.APIVersions.Has "traefik.io/v1alpha1" -}}
+{{- $controlST := ($root.Values.ingress.traefik | default dict).serversTransport | default dict -}}
+{{- $controlSTEnabled := eq (include "dagger-kubernetes.serversTransportEnabled" (dict "st" $controlST "default" true)) "true" -}}
+{{- $mirrorST := ($mirrorBlock.traefik | default dict).serversTransport | default dict -}}
+{{- if and (eq $via "ingressRouteTCP") $root.Values.dataIngress.enabled (not $traefikAPI) -}}
+{{- fail "dataIngress.passthroughVia=ingressRouteTCP requires the traefik.io/v1alpha1 API: install the Traefik v3 CRDs and enable the kubernetesCRD provider, declare the API for offline renders (--api-versions traefik.io/v1alpha1), or select a different passthroughVia" -}}
+{{- end -}}
+{{- if and (eq $ingressCtl "traefik") $controlSTEnabled (not $traefikAPI) -}}
+{{- fail "ingress.controller=traefik with ingress.traefik.serversTransport.enabled requires the traefik.io/v1alpha1 API: install the Traefik v3 CRDs and enable the kubernetesCRD provider, declare the API for offline renders (--api-versions traefik.io/v1alpha1), set ingress.traefik.serversTransport.enabled=false, or select a different controller" -}}
+{{- end -}}
+{{- if and (eq $mirrorCtl "traefik") $mirrorST.enabled (not $traefikAPI) -}}
+{{- fail "imageCache.registryIngress.controller=traefik with traefik.serversTransport.enabled requires the traefik.io/v1alpha1 API: install the Traefik v3 CRDs and enable the kubernetesCRD provider, declare the API for offline renders (--api-versions traefik.io/v1alpha1), set traefik.serversTransport.enabled=false, or select a different controller" -}}
+{{- end -}}
+{{- if and (eq $via "ingressRouteTCP") $root.Values.dataIngress.enabled -}}
+{{- $dataHost := required "dataIngress.host is required when dataIngress.passthroughVia=ingressRouteTCP (the IngressRouteTCP HostSNI match needs the exact dedicated data host)" $root.Values.dataIngress.host -}}
+{{- if regexMatch "[*`]" $dataHost -}}
+{{- fail (printf "dataIngress.host %q must be an exact dedicated hostname: wildcards (*) and backticks are not allowed in the IngressRouteTCP HostSNI match — Traefik evaluates TCP routers before HTTP routers on the same entrypoint, so a wildcard would hijack every TLS host on the entrypoint into the data plane, and a backtick would break out of the Traefik rule expression" $dataHost) -}}
+{{- end -}}
+{{- range $root.Values.ingress.hosts -}}
+{{- if eq .host $dataHost -}}
+{{- fail (printf "dataIngress.host %q collides with an ingress.hosts[] host: Traefik evaluates TCP routers before HTTP routers on the same entrypoint, so the data HostSNI match would hijack control-plane traffic — use a dedicated data host" $dataHost) -}}
+{{- end -}}
+{{- end -}}
+{{- if and $root.Values.gateway.enabled $root.Values.gateway.control.enabled (eq $root.Values.gateway.control.host $dataHost) -}}
+{{- fail (printf "dataIngress.host %q collides with gateway.control.host: Traefik evaluates TCP routers before HTTP routers on the same entrypoint — use a dedicated data host" $dataHost) -}}
+{{- end -}}
+{{- if and $root.Values.gateway.enabled $root.Values.gateway.data.enabled (eq $root.Values.gateway.data.host $dataHost) -}}
+{{- fail (printf "dataIngress.host %q collides with gateway.data.host — use a dedicated data host" $dataHost) -}}
+{{- end -}}
+{{- if and $root.Values.imageCache.enabled $root.Values.imageCache.registryIngress.enabled (eq $root.Values.imageCache.registryIngress.host $dataHost) -}}
+{{- fail (printf "dataIngress.host %q collides with imageCache.registryIngress.host: Traefik evaluates TCP routers before HTTP routers on the same entrypoint — use a dedicated data host" $dataHost) -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $ingressCtl "traefik" -}}
+{{- $t := $root.Values.ingress.traefik | default dict -}}
+{{- if and (hasKey $t "entryPoints") (empty $t.entryPoints) -}}
+{{- fail "ingress.traefik.entryPoints must not be empty when ingress.controller=traefik" -}}
+{{- end -}}
+{{- $_ := include "dagger-kubernetes.validateRouterTimeouts" (dict "t" $t "name" "ingress.traefik" "readDefault" "3600s") -}}
+{{- if $controlSTEnabled -}}
+{{- $_ := include "dagger-kubernetes.validateDurationOrZero" ($controlST.dialTimeout | default "30s") -}}
+{{- $_ := include "dagger-kubernetes.validateDurationOrZero" ($controlST.responseHeaderTimeout | default "0s") -}}
+{{- $_ := include "dagger-kubernetes.validateDurationOrZero" ($controlST.idleConnTimeout | default "90s") -}}
+{{- $kind := $controlST.rootCAKind | default "ConfigMap" -}}
+{{- if not (or (eq $kind "ConfigMap") (eq $kind "Secret")) -}}
+{{- fail (printf "ingress.traefik.serversTransport.rootCAKind must be \"ConfigMap\" or \"Secret\", got %q" $kind) -}}
+{{- end -}}
+{{- if and (eq $kind "Secret") (empty $controlST.rootCAName) -}}
+{{- fail "ingress.traefik.serversTransport.rootCAName is required when rootCAKind=\"Secret\" (the default rootCAName is the minting-CA ConfigMap)" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $mirrorCtl "traefik" -}}
+{{- $t := $mirrorBlock.traefik | default dict -}}
+{{- if and (hasKey $t "entryPoints") (empty $t.entryPoints) -}}
+{{- fail "imageCache.registryIngress.traefik.entryPoints must not be empty when imageCache.registryIngress.controller=traefik" -}}
+{{- end -}}
+{{- $_ := include "dagger-kubernetes.validateRouterTimeouts" (dict "t" $t "name" "imageCache.registryIngress.traefik" "readDefault" "300s") -}}
+{{- if $mirrorST.enabled -}}
+{{- $_ := include "dagger-kubernetes.validateDurationOrZero" ($mirrorST.dialTimeout | default "30s") -}}
+{{- $_ := include "dagger-kubernetes.validateDurationOrZero" ($mirrorST.responseHeaderTimeout | default "0s") -}}
+{{- $_ := include "dagger-kubernetes.validateDurationOrZero" ($mirrorST.idleConnTimeout | default "90s") -}}
+{{- $kind := $mirrorST.rootCAKind | default "ConfigMap" -}}
+{{- if not (or (eq $kind "ConfigMap") (eq $kind "Secret")) -}}
+{{- fail (printf "imageCache.registryIngress.traefik.serversTransport.rootCAKind must be \"ConfigMap\" or \"Secret\", got %q" $kind) -}}
+{{- end -}}
+{{- if empty $mirrorST.rootCAName -}}
+{{- fail "imageCache.registryIngress.traefik.serversTransport.rootCAName is required when serversTransport.enabled=true (the mirror has no default CA: point it at the CA that signed the mirror cert, e.g. imageCache.tls.caSecretName with rootCAKind=\"Secret\")" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

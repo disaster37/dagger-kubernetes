@@ -92,6 +92,87 @@ pod-to-pod leader relay `:8444`, data dir
 `/var/lib/dagger-kubernetes`) — only the Service ports are
 configurable (`service.control.port`, `service.data.port`).
 
+## Traefik ingress
+
+The chart supports [Traefik](https://traefik.io) v3 as an alternative ingress
+controller flavor, selected per block (ADR-081):
+
+- `ingress.controller: "traefik"` — the control-plane Ingress carries the
+  `traefik.ingress.kubernetes.io/*` router annotations instead of the NGINX
+  set. The `<fullname>-control` Service automatically gets
+  `service.serversscheme: "https"` (the backend is HTTPS; port 80 named
+  `control` would otherwise default to http) and, by default, a
+  `service.serverstransport` ref to a rendered `ServersTransport` CRD that
+  trusts the `<fullname>-minting-ca-bundle` ConfigMap — without it Traefik
+  verifies the backend against system roots and 502s against the minting-CA
+  internal leaf. `ingress.traefik.serversTransport.insecureSkipVerify: true`
+  is an explicit opt-in (NOTES.txt warning).
+- `dataIngress.passthroughVia: "ingressRouteTCP"` — the data-plane mTLS
+  passthrough renders as a `traefik.io/v1alpha1` `IngressRouteTCP` with
+  `tls.passthrough: true` and an exact ``HostSNI(`<dataIngress.host>)`` match
+  (Traefik's standard-Ingress provider has no passthrough annotation). The
+  host must differ from every HTTP host and must not be a wildcard: Traefik
+  evaluates TCP routers before HTTP routers on the same entrypoint, so a
+  colliding or wildcard SNI would hijack control-plane traffic (the chart fails
+  the render on a collision or on `*`/backticks in the host).
+- `imageCache.registryIngress.controller: "traefik"` — the mirror Ingress
+  carries the Traefik router annotations and only the targeted mirror Service
+  gets `service.serversscheme` (`https` when `imageCache.tls.enabled`).
+
+Prerequisites and version minimums (verified against the Traefik source):
+
+| Feature | Requires |
+|---|---|
+| Any Traefik mode | Traefik v3, `kubernetesIngress` + `kubernetesCRD` providers, `traefik.io/v1alpha1` CRDs installed |
+| `ServersTransport` `rootCAs` refs (default on for control) | Traefik **>= v3.4** (v3.3 and earlier only support the deprecated Secret-only `rootCAsSecrets`; the unknown field is silently pruned) |
+| `IngressRouteTCP` `ingressClassName` | Traefik **>= v3.7** (older versions silently prune the field) |
+| Per-router `router.respondingtimeouts.*` annotations | Traefik **>= v3.8** — opt-in via `ingress.traefik.routerTimeouts: true` (default false): on v3.4–v3.7 the unknown annotation makes the provider **skip the entire Ingress** |
+
+Timeouts: Traefik has no per-Ingress idle timeout — the entrypoint
+`transport.respondingTimeouts.idleTimeout` (static config, default 180s) must
+be raised (or set to `0s`) controller-wide for long-lived `/v1/engine`
+WebSockets; the entrypoint `readTimeout` (default 60s) bounds large OTLP
+batches unless `ingress.traefik.routerTimeouts` is enabled (then
+`ingress.traefik.readTimeout`/`writeTimeout` apply per router; keep
+`writeTimeout: "0s"` so SSE/live streams are never cut — a finite writeTimeout
+is a total cap). `ingress.proxyBodySize` is inert in Traefik mode (Traefik
+streams bodies; the supervisor's `otel.ingestMaxBodySize` remains the cap).
+Duration values accept Go units (`ns|us|µs|ms|s|m|h`) or the literal `"0"`
+(no timeout) — `d`/`w` and unitless values fail the render because Traefik
+rejects them. Middleware/ServersTransport refs use the
+`<ns>-<name>@kubernetescrd` format (`<ns>_<name>@kubernetescrd` when the CRD
+provider's `safeNaming` is enabled). If `networkPolicy.controlFrom`/
+`dataFrom` are tightened, add the Traefik controller's namespace/pod selector.
+In `ingressRouteTCP` mode no data Ingress renders, so cert-manager renewal for
+the data host needs `dataCert.enabled: true` with a solver independent of the
+chart's data Ingress (e.g. DNS-01) — same caveat as `transportServer` mode.
+
+```yaml
+# generic example — no environment-specific values
+ingress:
+  className: traefik
+  controller: traefik
+  hosts:
+    - host: supv.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - hosts: [supv.example.com]
+      secretName: supv-tls
+
+dataIngress:
+  enabled: true
+  host: data.supv.example.com
+  className: traefik
+  passthroughVia: ingressRouteTCP
+
+dataCert:
+  enabled: true
+  issuerName: letsencrypt-prod
+  issuerKind: ClusterIssuer
+```
+
 ## Required tools (chart dependencies)
 
 | Dependency | Chart | Default | Purpose |
@@ -1066,6 +1147,26 @@ subchart values.
 | `imageCache.registryIngress.enabled` | bool | `false` | Expose the `registry.dagger.io` mirror via a dedicated TLS-terminated ingress so the node kubelet can pull the engine image through it (no node-level `/etc/hosts` pin or CA trust). Requires the `registry.dagger.io` preset enabled. |
 | `imageCache.registryIngress.host` | string | `"mirror-registry.example.com"` | Node-reachable hostname for the mirror ingress (must resolve from the engine nodes). Used as `image_cache.mirrors[].external_addr`. |
 | `imageCache.registryIngress.className` | string | `""` | Ingress class name. |
+| `imageCache.registryIngress.controller` | string | `"nginx"` | Ingress controller flavor: `"nginx"` (default) or `"traefik"`. |
+| `imageCache.registryIngress.serviceAnnotations` | object | `{}` | Extra annotations on the targeted mirror Service only. |
+| `imageCache.registryIngress.traefik.entryPoints` | array | `["websecure"]` | Traefik entrypoint names for the mirror router. |
+| `imageCache.registryIngress.traefik.readTimeout` | string | `"300s"` | Mirror per-router read timeout (only when `routerTimeouts` is true, Traefik >= v3.8). |
+| `imageCache.registryIngress.traefik.writeTimeout` | string | `"0s"` | Mirror per-router write timeout (only when `routerTimeouts` is true). |
+| `imageCache.registryIngress.traefik.routerTimeouts` | bool | `false` | Render the mirror per-router timeout annotations (Traefik >= v3.8). |
+| `imageCache.registryIngress.traefik.middlewares` | array | `[]` | Mirror router middlewares. |
+| `imageCache.registryIngress.traefik.priority` | string | `""` | Mirror router priority (empty = omitted). |
+| `imageCache.registryIngress.traefik.tlsOptions` | string | `""` | Mirror router TLS options ref. |
+| `imageCache.registryIngress.traefik.certResolver` | string | `""` | Mirror router certificate resolver. |
+| `imageCache.registryIngress.traefik.serversTransport.enabled` | bool | `false` | Render a `ServersTransport` for the mirror backend (opt-in; `rootCAName` required — no default CA). |
+| `imageCache.registryIngress.traefik.serversTransport.serverName` | string | `""` | Mirror backend TLS server name (default `<release>-registry-dagger-io-mirror.<ns>.svc`). |
+| `imageCache.registryIngress.traefik.serversTransport.insecureSkipVerify` | bool | `false` | Disable mirror backend cert verification (opt-in; NOTES.txt warning). |
+| `imageCache.registryIngress.traefik.serversTransport.rootCAKind` | string | `"ConfigMap"` | Mirror root CA ref kind. |
+| `imageCache.registryIngress.traefik.serversTransport.rootCAName` | string | `""` | Mirror root CA object name (required when enabled). |
+| `imageCache.registryIngress.traefik.serversTransport.dialTimeout` | string | `"30s"` | Mirror backend dial timeout. |
+| `imageCache.registryIngress.traefik.serversTransport.responseHeaderTimeout` | string | `"0s"` | Mirror backend response-header timeout. |
+| `imageCache.registryIngress.traefik.serversTransport.idleConnTimeout` | string | `"90s"` | Mirror backend idle keep-alive timeout. |
+| `imageCache.registryIngress.traefik.serversTransport.maxIdleConnsPerHost` | int | `0` | Mirror max idle conns per host (0 = Traefik default). |
+| `imageCache.registryIngress.traefik.annotations` | object | `{}` | Extra annotations merged after the chart-rendered Traefik set. |
 | `imageCache.registryIngress.annotations` | object | `{}` | Ingress annotations (e.g. `cert-manager.io/cluster-issuer` for a public cert). |
 | `imageCache.registryIngress.tls.secretName` | string | `""` | TLS cert Secret name for the ingress host (e.g. a cert-manager Let's Encrypt cert). Required in practice so the kubelet trusts the pull; the ingress terminates TLS, so this does NOT require `imageCache.tls.enabled`. |
 | `imageCache.resources.requests.cpu` | string | `"100m"` | Mirror CPU request. |
@@ -1140,6 +1241,8 @@ subchart values.
 | `service.data.port` | int | `443` | Data-plane service port (maps to the fixed supervisor :8443). |
 | `service.data.nodePort` | string | `""` | Data-plane node port (when type=NodePort and no ingress). |
 | `service.data.host` | string | `""` | Routable hostname/IP for the data plane when exposed via LoadBalancer/NodePort. |
+| `service.control.annotations` | object | `{}` | Extra annotations on the `<fullname>-control` Service (merged after the chart-rendered Traefik service annotations). |
+| `service.data.annotations` | object | `{}` | Extra annotations on the `<fullname>-data` Service. |
 
 ### Ingress
 
@@ -1147,6 +1250,26 @@ subchart values.
 |---|---|---|---|
 | `ingress.enabled` | bool | `true` | Enable control-plane Ingress (web UI + API). |
 | `ingress.className` | string | `""` | Ingress class name (empty = default ingress controller). |
+| `ingress.controller` | string | `"nginx"` | Ingress controller flavor: `"nginx"` (default, NGINX annotation set) or `"traefik"` (Traefik annotation set). See [Traefik ingress](#traefik-ingress). |
+| `ingress.traefik.entryPoints` | array | `"websecure"` | Traefik entrypoint names for the router. |
+| `ingress.traefik.readTimeout` | string | `"3600s"` | Per-router read timeout — only rendered when `ingress.traefik.routerTimeouts` is true (Traefik >= v3.8). |
+| `ingress.traefik.writeTimeout` | string | `"0s"` | Per-router write timeout (total cap; keep `0s` for SSE) — only rendered when `routerTimeouts` is true. |
+| `ingress.traefik.routerTimeouts` | bool | `false` | Render the per-router timeout annotations. Requires Traefik >= v3.8; on older versions they make the provider skip the entire Ingress. |
+| `ingress.traefik.middlewares` | array | `[]` | Router middlewares (`<ns>-<name>@kubernetescrd`). |
+| `ingress.traefik.priority` | string | `""` | Router priority (empty = omitted). |
+| `ingress.traefik.tlsOptions` | string | `""` | Router TLS options ref. |
+| `ingress.traefik.certResolver` | string | `""` | Router certificate resolver (alternative to `ingress.tls[].secretName`). |
+| `ingress.traefik.backendScheme` | string | `"https"` | `service.serversscheme` annotation on the control Service. |
+| `ingress.traefik.serversTransport.enabled` | bool | `true` | Render the `ServersTransport` CRD trusting the minting-CA bundle (requires Traefik >= v3.4 + CRDs). |
+| `ingress.traefik.serversTransport.serverName` | string | `""` | Backend TLS server name (default `<fullname>-control.<ns>.svc`). |
+| `ingress.traefik.serversTransport.insecureSkipVerify` | bool | `false` | Disable backend cert verification (explicit opt-in; NOTES.txt warning). |
+| `ingress.traefik.serversTransport.rootCAKind` | string | `"ConfigMap"` | Root CA ref kind: `ConfigMap` or `Secret`. |
+| `ingress.traefik.serversTransport.rootCAName` | string | `""` | Root CA object name (default `<fullname>-minting-ca-bundle`; required when `rootCAKind=Secret`). |
+| `ingress.traefik.serversTransport.dialTimeout` | string | `"30s"` | Backend dial timeout. |
+| `ingress.traefik.serversTransport.responseHeaderTimeout` | string | `"0s"` | Backend response-header timeout (0s = none). |
+| `ingress.traefik.serversTransport.idleConnTimeout` | string | `"90s"` | Backend idle keep-alive timeout. |
+| `ingress.traefik.serversTransport.maxIdleConnsPerHost` | int | `0` | Max idle conns per host (0 = Traefik default 2). |
+| `ingress.traefik.annotations` | object | `{}` | Extra annotations merged after the chart-rendered Traefik set. |
 | `ingress.proxyBodySize` | string | `"64m"` | nginx `proxy-body-size` annotation value. Must be >= the supervisor's `otel.ingestMaxBodySize` so large OTLP log batches are not rejected with 413 at the ingress. |
 | `ingress.annotations` | object | `{}` | Ingress annotations. |
 | `ingress.hosts` | array | see `values.yaml` | Ingress host rules. |
@@ -1160,11 +1283,13 @@ subchart values.
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `dataIngress.enabled` | bool | `false` | Expose data plane via TLS passthrough on a dedicated host. |
-| `dataIngress.host` | string | `"data.supv.example.com"` | Hostname for the data plane. |
+| `dataIngress.host` | string | `"data.supv.example.com"` | Hostname for the data plane (e.g. data.supv.example.com). Must resolve to the same IP as the control plane ingress. In ingressRouteTCP mode it must be an exact hostname — no wildcards or backticks (the render fails otherwise). |
 | `dataIngress.className` | string | `""` | Ingress class name. |
 | `dataIngress.annotations` | object | `{}` | Additional ingress annotations. |
-| `dataIngress.passthroughVia` | string | `"annotation"` | How the TLS passthrough is implemented: `"annotation"` (community ingress-nginx `ssl-passthrough` Ingress) or `"transportServer"` (F5 NGINX Ingress Controller `TransportServer`; requires controller `enableTLSPassthrough=true`; host must not be claimed by any other Ingress/VirtualServer; no data Ingress renders, so use `dataCert.enabled: true` for cert-manager renewal). |
+| `dataIngress.passthroughVia` | string | `"annotation"` | How the TLS passthrough is implemented: `"annotation"` (community ingress-nginx `ssl-passthrough` Ingress), `"transportServer"` (F5 NGINX Ingress Controller `TransportServer`), or `"ingressRouteTCP"` (Traefik v3 `IngressRouteTCP` with `tls.passthrough` + exact `HostSNI` match; requires the Traefik CRDs + `kubernetesCRD` provider; host must differ from every HTTP host — TCP routers win over HTTP routers). In `transportServer`/`ingressRouteTCP` modes no data Ingress renders, so use `dataCert.enabled: true` (DNS-01 solver) for cert-manager renewal. |
 | `dataIngress.sessionTimeout` | string | `"24h"` | Idle timeout between successive read/write operations on the passthrough stream (`transportServer` only; F5 `sessionParameters.timeout`). The controller default is 10m, which cuts long-lived idle engine sessions. |
+| `dataIngress.traefik.entryPoints` | array | `["websecure"]` | Entrypoint names for the `IngressRouteTCP` (`ingressRouteTCP` mode only). |
+| `dataIngress.traefik.priority` | int | `0` | `IngressRouteTCP` route priority (0 = omitted; `ingressRouteTCP` mode only). |
 | `dataIngress.tls.secretName` | string | `""` | Secret name for the data-plane TLS cert. |
 
 ### Data-plane certificate (cert-manager)

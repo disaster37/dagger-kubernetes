@@ -1,4 +1,6 @@
 {{- if .Values.ingress.enabled }}
+{{- include "dagger-kubernetes.validateTraefik" . }}
+{{- $controller := include "dagger-kubernetes.ingressController" (dict "root" . "block" .Values.ingress "name" "ingress") }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -7,6 +9,7 @@ metadata:
   labels:
     {{- include "dagger-kubernetes.labels" . | nindent 4 }}
   annotations:
+    {{- if eq $controller "nginx" }}
     nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
     nginx.ingress.kubernetes.io/proxy-body-size: {{ .Values.ingress.proxyBodySize | default "64m" | quote }}
     # /v1/engine is a long-lived WebSocket; keep the proxy from closing it.
@@ -24,6 +27,9 @@ metadata:
     # unreliable (and triggers worker reloads on pod churn); proxy via the
     # ClusterIP instead.
     nginx.org/use-cluster-ip: "true"
+    {{- else }}
+    {{- include "dagger-kubernetes.traefikRouterAnnotations" (dict "root" . "block" .Values.ingress "name" "ingress" "tlsEnabled" (not (empty .Values.ingress.tls)) "readDefault" "3600s") | nindent 4 }}
+    {{- end }}
     {{- with .Values.ingress.annotations }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

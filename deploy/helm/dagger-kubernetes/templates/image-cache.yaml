@@ -3,6 +3,15 @@
 {{- $ns := include "dagger-kubernetes.namespace" . }}
 {{- $backend := .Values.imageCache.storage.backend | default "s3" }}
 {{- $tlsEnabled := .Values.imageCache.tls.enabled }}
+{{- $registryIngress := .Values.imageCache.registryIngress | default dict }}
+{{- $mirrorCtl := include "dagger-kubernetes.ingressController" (dict "root" $root "block" $registryIngress "name" "imageCache.registryIngress") }}
+{{- $mirrorTargetSlug := include "dagger-kubernetes.imageCacheSlug" "registry.dagger.io" }}
+{{- $mirrorPreset := index .Values.imageCache.presets "registry.dagger.io" | default dict }}
+{{- /* The registryIngress targets exactly one mirror Service (the
+registry.dagger.io preset slug); only that Service carries the Traefik
+service annotations — every other mirror Service stays untouched. */}}
+{{- $mirrorTraefik := and $registryIngress.enabled $mirrorPreset.enabled (eq $mirrorCtl "traefik") }}
+{{- $mirrorST := ($registryIngress.traefik | default dict).serversTransport | default dict }}
 {{- $tlsSecret := "" }}
 {{- if $tlsEnabled }}
 {{- $tlsSecret = required "imageCache.tls.enabled requires imageCache.tls.secretName (a Secret with tls.crt + tls.key valid for every mirror hostname, e.g. a wildcard *.<namespace>.svc cert)" .Values.imageCache.tls.secretName }}
@@ -237,6 +246,17 @@ metadata:
     {{- include "dagger-kubernetes.labels" $root | nindent 4 }}
     app.kubernetes.io/component: image-cache
     dagger-kubernetes.io/registry: {{ .slug }}
+  {{- if and $mirrorTraefik (eq .slug $mirrorTargetSlug) }}
+  annotations:
+    {{- $transportRef := "" }}
+    {{- if $mirrorST.enabled }}
+    {{- $transportRef = printf "%s-%s@kubernetescrd" $ns (include "dagger-kubernetes.serversTransportName" (dict "root" $root "suffix" "mirror")) }}
+    {{- end }}
+    {{- include "dagger-kubernetes.traefikServiceAnnotations" (dict "root" $root "scheme" (ternary "https" "http" $tlsEnabled) "transportRef" $transportRef) | nindent 4 }}
+    {{- with $registryIngress.serviceAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
 spec:
   type: ClusterIP
   selector:

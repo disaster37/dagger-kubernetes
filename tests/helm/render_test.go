@@ -1938,3 +1938,440 @@ func TestChecksumSecretIgnoresMetricsTokenRotation(t *testing.T) {
 		t.Fatal("metrics token rotation must not change checksum/secret: /metrics re-reads the token per request")
 	}
 }
+
+// traefikAPIVersion is the Traefik v3 CRD API group; offline `helm template`
+// runs must declare it for the Traefik CRD modes (IngressRouteTCP,
+// ServersTransport) to render.
+const traefikAPIVersion = "traefik.io/v1alpha1"
+
+// renderRaw runs `helm template` and returns the raw stdout, so substring
+// assertions (forbid lists) can run against exactly what the cluster would
+// receive. It skips cleanly when Helm is not installed.
+func renderRaw(t *testing.T, extraArgs ...string) string {
+	t.Helper()
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not installed; skipping chart render assertions")
+	}
+	args := make([]string, 0, 7+len(extraArgs))
+	args = append(args, "template", "test-release", chartPath(t), "--namespace", "test-ns",
+		"--api-versions", raftAdmissionAPIVersion)
+	args = append(args, extraArgs...)
+	out, err := exec.Command(helm, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template: %v\n%s", err, string(out))
+	}
+	return string(out)
+}
+
+// findByKindName picks the rendered resource with the exact kind and name.
+func findByKindName(t *testing.T, docs []map[string]any, kind, name string) map[string]any {
+	t.Helper()
+	for _, doc := range docs {
+		if doc["kind"] != kind {
+			continue
+		}
+		if nested(doc, "metadata", "name") == name {
+			return doc
+		}
+	}
+	t.Fatalf("%s %q not rendered", kind, name)
+	return nil
+}
+
+// annotationsOf returns the metadata.annotations map of a rendered resource.
+func annotationsOf(t *testing.T, doc map[string]any) map[string]any {
+	t.Helper()
+	ann, _ := nested(doc, "metadata", "annotations").(map[string]any)
+	if ann == nil {
+		t.Fatalf("resource %v has no annotations", nested(doc, "metadata", "name"))
+	}
+	return ann
+}
+
+const traefikFullname = "test-release-dagger-kubernetes"
+
+// TestRenderedTraefikControlIngress proves the control-plane Ingress switches
+// from the NGINX annotation set to the Traefik set under
+// ingress.controller=traefik, that the per-router timeout annotations stay
+// opt-in (routerTimeouts, Traefik >= v3.8 only), and that the control Service
+// carries the backend scheme + ServersTransport ref.
+func TestRenderedTraefikControlIngress(t *testing.T) {
+	base := []string{
+		"--api-versions", traefikAPIVersion,
+		"--set", "ingress.controller=traefik",
+		"--set", "ingress.className=traefik",
+		"--set", "ingress.tls[0].hosts[0]=supv.example.com",
+		"--set", "ingress.tls[0].secretName=supv-tls",
+	}
+
+	t.Run("traefik annotations replace the nginx set", func(t *testing.T) {
+		docs := render(t, base...)
+		ing := findByKindName(t, docs, "Ingress", traefikFullname)
+		ann := annotationsOf(t, ing)
+		if got := ann["traefik.ingress.kubernetes.io/router.entrypoints"]; got != "websecure" {
+			t.Fatalf("router.entrypoints = %#v, want websecure", got)
+		}
+		if got := ann["traefik.ingress.kubernetes.io/router.tls"]; got != "true" {
+			t.Fatalf("router.tls = %#v, want true (spec.tls only provides certs, it does not enable router TLS)", got)
+		}
+		for key := range ann {
+			if strings.HasPrefix(key, "nginx.ingress.kubernetes.io/") || strings.HasPrefix(key, "nginx.org/") {
+				t.Fatalf("nginx annotation %q leaked into traefik mode", key)
+			}
+		}
+		// The per-router timeouts are opt-in (Traefik >= v3.8): absent by default.
+		if _, ok := ann["traefik.ingress.kubernetes.io/router.respondingtimeouts.readtimeout"]; ok {
+			t.Fatal("router.respondingtimeouts.readtimeout must not render unless ingress.traefik.routerTimeouts=true")
+		}
+
+		svc := findByKindName(t, docs, "Service", traefikFullname+"-control")
+		svcAnn := annotationsOf(t, svc)
+		if got := svcAnn["traefik.ingress.kubernetes.io/service.serversscheme"]; got != "https" {
+			t.Fatalf("service.serversscheme = %#v, want https", got)
+		}
+		wantRef := "test-ns-" + traefikFullname + "-control-transport@kubernetescrd"
+		if got := svcAnn["traefik.ingress.kubernetes.io/service.serverstransport"]; got != wantRef {
+			t.Fatalf("service.serverstransport = %#v, want %q", got, wantRef)
+		}
+	})
+
+	t.Run("routerTimeouts renders the v3.8 timeout annotations", func(t *testing.T) {
+		docs := render(t, append(base,
+			"--set", "ingress.traefik.routerTimeouts=true")...)
+		ann := annotationsOf(t, findByKindName(t, docs, "Ingress", traefikFullname))
+		if got := ann["traefik.ingress.kubernetes.io/router.respondingtimeouts.readtimeout"]; got != "3600s" {
+			t.Fatalf("readtimeout = %#v, want 3600s", got)
+		}
+		if got := ann["traefik.ingress.kubernetes.io/router.respondingtimeouts.writetimeout"]; got != "0s" {
+			t.Fatalf("writetimeout = %#v, want 0s (finite writeTimeout cuts SSE streams)", got)
+		}
+	})
+
+	t.Run("serversTransport disabled drops the ref but keeps the scheme", func(t *testing.T) {
+		docs := render(t, append(base,
+			"--set", "ingress.traefik.serversTransport.enabled=false")...)
+		svcAnn := annotationsOf(t, findByKindName(t, docs, "Service", traefikFullname+"-control"))
+		if got := svcAnn["traefik.ingress.kubernetes.io/service.serversscheme"]; got != "https" {
+			t.Fatalf("service.serversscheme = %#v, want https", got)
+		}
+		if _, ok := svcAnn["traefik.ingress.kubernetes.io/service.serverstransport"]; ok {
+			t.Fatal("service.serverstransport must not render when serversTransport.enabled=false")
+		}
+		for _, doc := range docs {
+			if doc["kind"] == "ServersTransport" {
+				t.Fatal("ServersTransport must not render when serversTransport.enabled=false")
+			}
+		}
+	})
+}
+
+// TestRenderedTraefikServersTransport proves the control-plane
+// ServersTransport trusts the minting-CA bundle by default (secure default:
+// Traefik verifies backend certs against system roots otherwise and 502s
+// against the minting-CA internal leaf) and honors custom values.
+func TestRenderedTraefikServersTransport(t *testing.T) {
+	base := []string{
+		"--api-versions", traefikAPIVersion,
+		"--set", "ingress.controller=traefik",
+	}
+
+	t.Run("defaults", func(t *testing.T) {
+		docs := render(t, base...)
+		st := findByKindName(t, docs, "ServersTransport", traefikFullname+"-control-transport")
+		if got := nested(st, "spec", "serverName"); got != traefikFullname+"-control.test-ns.svc" {
+			t.Fatalf("serverName = %#v, want the internal control SNI", got)
+		}
+		if got := nested(st, "spec", "insecureSkipVerify"); got != false {
+			t.Fatalf("insecureSkipVerify = %#v, want false (secure default)", got)
+		}
+		rootCAs, _ := nested(st, "spec", "rootCAs").([]any)
+		if len(rootCAs) != 1 {
+			t.Fatalf("rootCAs = %#v, want exactly one ref", rootCAs)
+		}
+		ref, _ := rootCAs[0].(map[string]any)
+		if got := ref["configMap"]; got != traefikFullname+"-minting-ca-bundle" {
+			t.Fatalf("rootCAs[0].configMap = %#v, want the minting-CA bundle", got)
+		}
+		if got := nested(st, "spec", "forwardingTimeouts", "dialTimeout"); got != "30s" {
+			t.Fatalf("dialTimeout = %#v, want 30s", got)
+		}
+		if got := nested(st, "spec", "forwardingTimeouts", "responseHeaderTimeout"); got != "0s" {
+			t.Fatalf("responseHeaderTimeout = %#v, want 0s (provisioning calls take minutes)", got)
+		}
+		if got := nested(st, "spec", "forwardingTimeouts", "idleConnTimeout"); got != "90s" {
+			t.Fatalf("idleConnTimeout = %#v, want 90s", got)
+		}
+	})
+
+	t.Run("custom values override", func(t *testing.T) {
+		docs := render(t, append(base,
+			"--set", "ingress.traefik.serversTransport.serverName=custom.example.com",
+			"--set", "ingress.traefik.serversTransport.dialTimeout=10s",
+			"--set", "ingress.traefik.serversTransport.responseHeaderTimeout=5m",
+			"--set", "ingress.traefik.serversTransport.idleConnTimeout=2m",
+			"--set", "ingress.traefik.serversTransport.maxIdleConnsPerHost=8",
+			"--set", "ingress.traefik.serversTransport.rootCAKind=Secret",
+			"--set", "ingress.traefik.serversTransport.rootCAName=my-ca",
+		)...)
+		st := findByKindName(t, docs, "ServersTransport", traefikFullname+"-control-transport")
+		if got := nested(st, "spec", "serverName"); got != "custom.example.com" {
+			t.Fatalf("serverName = %#v", got)
+		}
+		if got := nested(st, "spec", "forwardingTimeouts", "dialTimeout"); got != "10s" {
+			t.Fatalf("dialTimeout = %#v, want 10s", got)
+		}
+		if got := nested(st, "spec", "forwardingTimeouts", "responseHeaderTimeout"); got != "5m" {
+			t.Fatalf("responseHeaderTimeout = %#v, want 5m", got)
+		}
+		if got := nested(st, "spec", "forwardingTimeouts", "idleConnTimeout"); got != "2m" {
+			t.Fatalf("idleConnTimeout = %#v, want 2m", got)
+		}
+		if got := nested(st, "spec", "maxIdleConnsPerHost"); got != 8.0 {
+			t.Fatalf("maxIdleConnsPerHost = %#v, want 8", got)
+		}
+		rootCAs, _ := nested(st, "spec", "rootCAs").([]any)
+		ref, _ := rootCAs[0].(map[string]any)
+		if got := ref["secret"]; got != "my-ca" {
+			t.Fatalf("rootCAs[0].secret = %#v, want my-ca", got)
+		}
+	})
+}
+
+// TestRenderedTraefikDataIngressRouteTCP proves the data-plane passthrough
+// renders as an IngressRouteTCP with an exact HostSNI match, passthrough TLS
+// (no secretName — the supervisor terminates mTLS itself), and that neither a
+// data Ingress nor a TransportServer leaks into the same render.
+func TestRenderedTraefikDataIngressRouteTCP(t *testing.T) {
+	docs := render(t,
+		"--api-versions", traefikAPIVersion,
+		"--set", "dataIngress.enabled=true",
+		"--set", "dataIngress.host=data.example.com",
+		"--set", "dataIngress.passthroughVia=ingressRouteTCP",
+		"--set", "dataIngress.className=traefik",
+	)
+	rt := findByKindName(t, docs, "IngressRouteTCP", traefikFullname+"-data")
+	if got := rt["apiVersion"]; got != traefikAPIVersion {
+		t.Fatalf("apiVersion = %#v, want %s", got, traefikAPIVersion)
+	}
+	if got := nested(rt, "spec", "ingressClassName"); got != "traefik" {
+		t.Fatalf("ingressClassName = %#v, want traefik", got)
+	}
+	if got := nested(rt, "spec", "tls", "passthrough"); got != true {
+		t.Fatalf("tls.passthrough = %#v, want true", got)
+	}
+	if got := nested(rt, "spec", "tls", "secretName"); got != nil {
+		t.Fatalf("tls.secretName = %#v, want absent (passthrough does not terminate)", got)
+	}
+	routes, _ := nested(rt, "spec", "routes").([]any)
+	if len(routes) != 1 {
+		t.Fatalf("routes = %#v, want exactly one", routes)
+	}
+	route, _ := routes[0].(map[string]any)
+	if got := route["match"]; got != "HostSNI(`data.example.com`)" {
+		t.Fatalf("match = %#v, want the exact HostSNI (never a wildcard)", got)
+	}
+	services, _ := route["services"].([]any)
+	svc, _ := services[0].(map[string]any)
+	if got := svc["name"]; got != traefikFullname+"-data" {
+		t.Fatalf("backend service = %#v", got)
+	}
+	if got := svc["port"]; got != 443.0 {
+		t.Fatalf("backend port = %#v, want 443", got)
+	}
+	for _, doc := range docs {
+		switch doc["kind"] {
+		case "TransportServer":
+			t.Fatal("TransportServer must not render in ingressRouteTCP mode")
+		case "Ingress":
+			if nested(doc, "metadata", "name") == traefikFullname+"-data" {
+				t.Fatal("data Ingress must not render in ingressRouteTCP mode")
+			}
+		}
+	}
+}
+
+// TestRenderedTraefikPassthroughHostCollision proves the TCP-router-precedence
+// hijack guard: a data host equal to any HTTP host fails the render (Traefik
+// evaluates TCP routers before HTTP routers on the same entrypoint).
+func TestRenderedTraefikPassthroughHostCollision(t *testing.T) {
+	out := renderErr(t,
+		"--api-versions", traefikAPIVersion,
+		"--set", "dataIngress.enabled=true",
+		"--set", "dataIngress.host=supv.example.com",
+		"--set", "dataIngress.passthroughVia=ingressRouteTCP",
+	)
+	if !strings.Contains(out, "collides with an ingress.hosts[] host") {
+		t.Fatalf("render error = %s, want the host-collision message", out)
+	}
+}
+
+// TestRenderedTraefikRequiresCRDAPI proves the Traefik CRD modes fail closed
+// when the traefik.io/v1alpha1 API is not declared.
+func TestRenderedTraefikRequiresCRDAPI(t *testing.T) {
+	t.Run("ingressRouteTCP", func(t *testing.T) {
+		out := renderErr(t,
+			"--set", "dataIngress.enabled=true",
+			"--set", "dataIngress.host=data.example.com",
+			"--set", "dataIngress.passthroughVia=ingressRouteTCP",
+		)
+		if !strings.Contains(out, "traefik.io/v1alpha1") {
+			t.Fatalf("render error = %s, want the CRD install instructions", out)
+		}
+	})
+	t.Run("control serversTransport", func(t *testing.T) {
+		out := renderErr(t, "--set", "ingress.controller=traefik")
+		if !strings.Contains(out, "traefik.io/v1alpha1") {
+			t.Fatalf("render error = %s, want the CRD install instructions", out)
+		}
+	})
+}
+
+// TestRenderedTraefikInvalidEnums proves the fail-closed validation of the
+// new enums and of every Traefik-facing duration (Go units only — Traefik
+// rejects d/w and unitless values, and an annotation parse error makes the
+// provider skip the whole Ingress).
+func TestRenderedTraefikInvalidEnums(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"bogus controller", []string{"--set", "ingress.controller=bogus"}, `ingress.controller must be "nginx" or "traefik"`},
+		{"bogus mirror controller", []string{"--set", "imageCache.registryIngress.controller=bogus"}, `imageCache.registryIngress.controller must be "nginx" or "traefik"`},
+		{"bogus passthroughVia", []string{"--set", "dataIngress.enabled=true", "--set", "dataIngress.passthroughVia=bogus"}, `dataIngress.passthroughVia must be one of`},
+		{"wildcard data host", []string{"--api-versions", traefikAPIVersion, "--set", "dataIngress.enabled=true", "--set", "dataIngress.host=*", "--set", "dataIngress.passthroughVia=ingressRouteTCP"}, "exact dedicated hostname"},
+		{"backtick in data host", []string{"--api-versions", traefikAPIVersion, "--set", "dataIngress.enabled=true", "--set", "dataIngress.host=evil`HostSNI(`*", "--set", "dataIngress.passthroughVia=ingressRouteTCP"}, "exact dedicated hostname"},
+		{"garbage duration", []string{"--api-versions", traefikAPIVersion, "--set", "ingress.controller=traefik", "--set", "ingress.traefik.routerTimeouts=true", "--set", "ingress.traefik.readTimeout=abc"}, "not a valid Traefik duration"},
+		{"unitless duration", []string{"--api-versions", traefikAPIVersion, "--set", "ingress.controller=traefik", "--set", "ingress.traefik.routerTimeouts=true", "--set", "ingress.traefik.readTimeout=90"}, "not a valid Traefik duration"},
+		{"negative duration", []string{"--api-versions", traefikAPIVersion, "--set", "ingress.controller=traefik", "--set", "ingress.traefik.routerTimeouts=true", "--set", "ingress.traefik.readTimeout=-5s"}, "must not be negative"},
+		{"d/w unit duration", []string{"--api-versions", traefikAPIVersion, "--set", "ingress.controller=traefik", "--set", "ingress.traefik.routerTimeouts=true", "--set", "ingress.traefik.readTimeout=7d"}, "not a valid Traefik duration"},
+		{"readTimeout longer than writeTimeout", []string{"--api-versions", traefikAPIVersion, "--set", "ingress.controller=traefik", "--set", "ingress.traefik.routerTimeouts=true", "--set", "ingress.traefik.readTimeout=3600s", "--set", "ingress.traefik.writeTimeout=60s"}, "must not be longer than writeTimeout"},
+		{"bad serversTransport duration", []string{"--api-versions", traefikAPIVersion, "--set", "ingress.controller=traefik", "--set", "ingress.traefik.serversTransport.dialTimeout=abc"}, "not a valid Traefik duration"},
+		{"bogus rootCAKind", []string{"--api-versions", traefikAPIVersion, "--set", "ingress.controller=traefik", "--set", "ingress.traefik.serversTransport.rootCAKind=Configmap"}, `rootCAKind must be "ConfigMap" or "Secret"`},
+		{"secret rootCAKind without name", []string{"--api-versions", traefikAPIVersion, "--set", "ingress.controller=traefik", "--set", "ingress.traefik.serversTransport.rootCAKind=Secret"}, "rootCAName is required"},
+		{"mirror transport without rootCAName", []string{"--api-versions", traefikAPIVersion, "--set", "imageCache.enabled=true", "--set", "imageCache.presets.registry\\.dagger\\.io.enabled=true", "--set", "imageCache.registryIngress.enabled=true", "--set", "imageCache.registryIngress.controller=traefik", "--set", "imageCache.registryIngress.traefik.serversTransport.enabled=true"}, "rootCAName is required"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := renderErr(t, tc.args...)
+			if !strings.Contains(out, tc.want) {
+				t.Fatalf("render error = %s, want it to contain %q", out, tc.want)
+			}
+		})
+	}
+}
+
+// TestRenderedTraefikMirrorIngress proves the mirror ingress Traefik flavor:
+// router annotations on the mirror Ingress, serversscheme on the targeted
+// mirror Service only (https when imageCache.tls.enabled), and every other
+// mirror Service left unannotated.
+func TestRenderedTraefikMirrorIngress(t *testing.T) {
+	base := []string{
+		"--api-versions", traefikAPIVersion,
+		"--set", "imageCache.enabled=true",
+		"--set", "imageCache.presets.registry\\.dagger\\.io.enabled=true",
+		"--set", "imageCache.registryIngress.enabled=true",
+		"--set", "imageCache.registryIngress.controller=traefik",
+		"--set", "imageCache.registryIngress.host=mirror.example.com",
+	}
+
+	t.Run("plain http backend", func(t *testing.T) {
+		docs := render(t, base...)
+		ing := findByKindName(t, docs, "Ingress", "test-release-registry-dagger-io-mirror")
+		ann := annotationsOf(t, ing)
+		if got := ann["traefik.ingress.kubernetes.io/router.entrypoints"]; got != "websecure" {
+			t.Fatalf("router.entrypoints = %#v, want websecure", got)
+		}
+		if _, ok := ann["nginx.ingress.kubernetes.io/backend-protocol"]; ok {
+			t.Fatal("nginx backend-protocol must not render in traefik mode")
+		}
+		target := findByKindName(t, docs, "Service", "test-release-registry-dagger-io-mirror")
+		if got := annotationsOf(t, target)["traefik.ingress.kubernetes.io/service.serversscheme"]; got != "http" {
+			t.Fatalf("targeted mirror serversscheme = %#v, want http", got)
+		}
+		// Every other mirror Service stays unannotated.
+		for _, doc := range docs {
+			if doc["kind"] != "Service" {
+				continue
+			}
+			name, _ := nested(doc, "metadata", "name").(string)
+			if !strings.HasSuffix(name, "-mirror") || name == "test-release-registry-dagger-io-mirror" {
+				continue
+			}
+			if ann, _ := nested(doc, "metadata", "annotations").(map[string]any); len(ann) > 0 {
+				t.Fatalf("non-targeted mirror Service %q must stay unannotated, got %v", name, ann)
+			}
+		}
+	})
+
+	t.Run("https backend", func(t *testing.T) {
+		docs := render(t, append(base,
+			"--set", "imageCache.tls.enabled=true",
+			"--set", "imageCache.tls.secretName=mirror-tls",
+		)...)
+		target := findByKindName(t, docs, "Service", "test-release-registry-dagger-io-mirror")
+		if got := annotationsOf(t, target)["traefik.ingress.kubernetes.io/service.serversscheme"]; got != "https" {
+			t.Fatalf("targeted mirror serversscheme = %#v, want https when imageCache.tls.enabled", got)
+		}
+	})
+
+	t.Run("routerTimeouts readTimeout falls back to the mirror default 300s", func(t *testing.T) {
+		docs := render(t, append(base,
+			"--set", "imageCache.registryIngress.traefik.routerTimeouts=true",
+			"--set", "imageCache.registryIngress.traefik.readTimeout=null",
+		)...)
+		ann := annotationsOf(t, findByKindName(t, docs, "Ingress", "test-release-registry-dagger-io-mirror"))
+		if got := ann["traefik.ingress.kubernetes.io/router.respondingtimeouts.readtimeout"]; got != "300s" {
+			t.Fatalf("mirror readtimeout = %#v, want the 300s mirror default (not the 3600s control default)", got)
+		}
+		if got := ann["traefik.ingress.kubernetes.io/router.respondingtimeouts.writetimeout"]; got != "0s" {
+			t.Fatalf("mirror writetimeout = %#v, want 0s", got)
+		}
+	})
+}
+
+// TestRenderedDefaultHasNoTraefik proves the default render is unchanged: no
+// Traefik annotation, CRD, or resource leaks with default values, and the
+// default passthroughVia=annotation still renders the ssl-passthrough Ingress.
+func TestRenderedDefaultHasNoTraefik(t *testing.T) {
+	out := renderRaw(t)
+	for _, unwanted := range []string{
+		"traefik.ingress.kubernetes.io",
+		"traefik.io",
+		"IngressRouteTCP",
+		"ServersTransport",
+		"router.respondingtimeouts",
+	} {
+		if strings.Contains(out, unwanted) {
+			t.Fatalf("default render unexpectedly contains %q", unwanted)
+		}
+	}
+	// The default data-plane mode is unchanged: annotation passthrough Ingress.
+	docs := render(t,
+		"--set", "dataIngress.enabled=true",
+		"--set", "dataIngress.host=data.example.com",
+	)
+	ing := findByKindName(t, docs, "Ingress", traefikFullname+"-data")
+	if got := annotationsOf(t, ing)["nginx.ingress.kubernetes.io/ssl-passthrough"]; got != "true" {
+		t.Fatalf("default data ingress ssl-passthrough = %#v, want true", got)
+	}
+}
+
+// TestRenderedTraefikAnnotationsMergeLast proves user annotation maps still
+// win over the chart-rendered Traefik set (same contract as the nginx mode).
+func TestRenderedTraefikAnnotationsMergeLast(t *testing.T) {
+	docs := render(t,
+		"--api-versions", traefikAPIVersion,
+		"--set", "ingress.controller=traefik",
+		"--set", "ingress.annotations.traefik\\.ingress\\.kubernetes\\.io/router\\.entrypoints=custom-ep",
+		"--set", "ingress.traefik.annotations.traefik\\.ingress\\.kubernetes\\.io/router\\.tls\\.options=my-tls-options",
+	)
+	ann := annotationsOf(t, findByKindName(t, docs, "Ingress", traefikFullname))
+	if got := ann["traefik.ingress.kubernetes.io/router.entrypoints"]; got != "custom-ep" {
+		t.Fatalf("router.entrypoints = %#v, want the user override custom-ep (ingress.annotations merges last)", got)
+	}
+	if got := ann["traefik.ingress.kubernetes.io/router.tls.options"]; got != "my-tls-options" {
+		t.Fatalf("router.tls.options = %#v, want the traefik.annotations override my-tls-options", got)
+	}
+}

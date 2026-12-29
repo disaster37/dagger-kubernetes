@@ -59,6 +59,12 @@ type helmVariant struct {
 // requires. `helm template` runs offline, so it must be declared explicitly.
 const raftAdmissionAPIVersion = "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy"
 
+// traefikAPIVersion is the Traefik v3 CRD API group the Traefik exposition
+// modes (IngressRouteTCP passthrough, ServersTransport backend trust) require.
+// `helm template` runs offline, so it must be declared explicitly; the default
+// variants prove no Traefik resource leaks without an opt-in.
+const traefikAPIVersion = "traefik.io/v1alpha1"
+
 // helmTemplateMatrix lists the --set combinations from the original CI.
 // The TLS variants exercise the three data-plane server-certificate cases
 // (embedded default, cert-manager via dataCert, custom secret via
@@ -106,6 +112,15 @@ var helmTemplateMatrix = []helmVariant{
 			// (Tempo 2.9 overrides.defaults.global); the 5 MB default can
 			// truncate large Dagger traces and drop the root finish record.
 			"max_bytes_per_trace: 32000000",
+		},
+		// The Traefik exposition modes are opt-in: the default render must
+		// stay byte-identical to the pre-Traefik chart (no Traefik annotation,
+		// CRD, or resource leaks).
+		forbid: []string{
+			"traefik.ingress.kubernetes.io",
+			"traefik.io",
+			"IngressRouteTCP",
+			"ServersTransport",
 		},
 	},
 	{
@@ -324,6 +339,74 @@ var helmTemplateMatrix = []helmVariant{
 			"gateway: shared",
 		},
 	},
+	// Traefik control-plane exposition: the standard Ingress carries the
+	// Traefik router annotation set instead of the NGINX one, the control
+	// Service carries the backend scheme + ServersTransport ref, and the
+	// ServersTransport CRD trusts the minting-CA bundle (secure default:
+	// Traefik verifies backend certs against system roots otherwise).
+	{
+		sets: []string{
+			"--set", "ingress.controller=traefik",
+			"--set", "ingress.className=traefik",
+			"--set", "ingress.tls[0].hosts[0]=supv.example.com",
+			"--set", "ingress.tls[0].secretName=supv-tls",
+		},
+		expect: []string{
+			"traefik.ingress.kubernetes.io/router.entrypoints",
+			`traefik.ingress.kubernetes.io/router.tls: "true"`,
+			"kind: ServersTransport",
+			"service.serversscheme",
+			"service.serverstransport",
+			"- configMap: \"dagger-kubernetes-dagger-kubernetes-minting-ca-bundle\"",
+		},
+		forbid: []string{
+			"nginx.ingress.kubernetes.io/backend-protocol",
+			"nginx.org/",
+			// The per-router timeout annotations are opt-in (Traefik >= v3.8:
+			// on older versions they make the provider skip the whole Ingress).
+			"router.respondingtimeouts",
+		},
+	},
+	// Traefik data-plane TLS passthrough: an IngressRouteTCP with an exact
+	// HostSNI match and tls.passthrough (no secretName — the supervisor
+	// terminates mTLS itself) replaces both the data Ingress and the F5
+	// TransportServer.
+	{
+		sets: []string{
+			"--set", "dataIngress.enabled=true",
+			"--set", "dataIngress.host=data.example.com",
+			"--set", "dataIngress.passthroughVia=ingressRouteTCP",
+			"--set", "dataIngress.className=traefik",
+		},
+		expect: []string{
+			"kind: IngressRouteTCP",
+			"apiVersion: traefik.io/v1alpha1",
+			"passthrough: true",
+			"HostSNI(`data.example.com`)",
+		},
+		forbid: []string{
+			"kind: TransportServer",
+			"ssl-passthrough",
+		},
+	},
+	// Traefik mirror ingress: the registry.dagger.io mirror Ingress carries
+	// the Traefik router annotations and only the targeted mirror Service
+	// carries the backend scheme annotation.
+	{
+		sets: []string{
+			"--set", "imageCache.enabled=true",
+			"--set", `imageCache.presets.registry\.dagger\.io.enabled=true`,
+			"--set", "imageCache.registryIngress.enabled=true",
+			"--set", "imageCache.registryIngress.controller=traefik",
+			"--set", "imageCache.registryIngress.host=mirror.example.com",
+			"--set", "imageCache.tls.enabled=true",
+			"--set", "imageCache.tls.secretName=mirror-tls",
+		},
+		expect: []string{
+			"traefik.ingress.kubernetes.io/router.entrypoints",
+			`traefik.ingress.kubernetes.io/service.serversscheme: "https"`,
+		},
+	},
 }
 
 // DaggerKubernetes is the root type for the dagger-kubernetes module.
@@ -485,9 +568,13 @@ func (m *DaggerKubernetes) Helm(ctx context.Context) error {
 	for i, variant := range helmTemplateMatrix {
 		// The Raft bootstrap-Secret admission guard is on by default and fails
 		// closed without its API, so every offline template run declares it.
+		// The Traefik CRD API is declared too so the Traefik matrix variants
+		// render offline; the default variant's forbid list proves no Traefik
+		// resource leaks without an explicit opt-in.
 		cmd := append([]string{
 			"helm", "template", "dagger-kubernetes", chartDir, "--debug",
 			"--api-versions", raftAdmissionAPIVersion,
+			"--api-versions", traefikAPIVersion,
 		}, variant.sets...)
 		ctr := base.WithExec(cmd)
 		if _, err := ctr.Sync(ctx); err != nil {

@@ -1,8 +1,11 @@
 {{- if .Values.imageCache.enabled }}
+{{- include "dagger-kubernetes.validateTraefik" . }}
 {{- $preset := index .Values.imageCache.presets "registry.dagger.io" | default dict }}
 {{- if and $preset.enabled .Values.imageCache.registryIngress.enabled }}
 {{- $slug := include "dagger-kubernetes.imageCacheSlug" "registry.dagger.io" }}
 {{- $svc := printf "%s-%s-mirror" .Release.Name $slug }}
+{{- $registryIngress := .Values.imageCache.registryIngress }}
+{{- $controller := include "dagger-kubernetes.ingressController" (dict "root" . "block" $registryIngress "name" "imageCache.registryIngress") }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -12,24 +15,28 @@ metadata:
     {{- include "dagger-kubernetes.labels" . | nindent 4 }}
     app.kubernetes.io/component: image-cache
   annotations:
+    {{- if eq $controller "nginx" }}
     {{- if .Values.imageCache.tls.enabled }}
     nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
     {{- end }}
-    {{- with .Values.imageCache.registryIngress.annotations }}
+    {{- else }}
+    {{- include "dagger-kubernetes.traefikRouterAnnotations" (dict "root" . "block" $registryIngress "name" "imageCache.registryIngress" "tlsEnabled" (not (empty $registryIngress.tls.secretName)) "readDefault" "300s") | nindent 4 }}
+    {{- end }}
+    {{- with $registryIngress.annotations }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
-  {{- if .Values.imageCache.registryIngress.className }}
-  ingressClassName: {{ .Values.imageCache.registryIngress.className }}
+  {{- if $registryIngress.className }}
+  ingressClassName: {{ $registryIngress.className }}
   {{- end }}
   tls:
     - hosts:
-        - {{ .Values.imageCache.registryIngress.host | quote }}
-      {{- if .Values.imageCache.registryIngress.tls.secretName }}
-      secretName: {{ .Values.imageCache.registryIngress.tls.secretName | quote }}
+        - {{ $registryIngress.host | quote }}
+      {{- if $registryIngress.tls.secretName }}
+      secretName: {{ $registryIngress.tls.secretName | quote }}
       {{- end }}
   rules:
-    - host: {{ .Values.imageCache.registryIngress.host | quote }}
+    - host: {{ $registryIngress.host | quote }}
       http:
         paths:
           - path: /

@@ -1,4 +1,5 @@
-{{- if and .Values.dataIngress.enabled (ne .Values.dataIngress.passthroughVia "transportServer") }}
+{{- if and .Values.dataIngress.enabled (eq .Values.dataIngress.passthroughVia "annotation") }}
+{{- include "dagger-kubernetes.validateTraefik" . }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

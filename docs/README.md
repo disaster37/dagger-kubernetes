@@ -181,9 +181,20 @@ The chart never asks for URLs: `server.public_url` (UI + API) and
 Gateway API exposition (`gateway.enabled`, [ADR-060](design/ADR-060-gateway-api-exposition.md))
 the URLs follow `gateway.control.host` / `gateway.data.host`, and the Gateway
 takes precedence over the Ingress when both are enabled (useful during a
-migration). See
+migration). The ingress controller flavor is selectable per block:
+`ingress.controller: "traefik"` renders the Traefik annotation set on the
+control-plane Ingress (with a `ServersTransport` trusting the minting-CA
+bundle by default), `dataIngress.passthroughVia: "ingressRouteTCP"` renders
+the data-plane mTLS passthrough as a Traefik `IngressRouteTCP`
+(`tls.passthrough` + exact `HostSNI` match), and
+`imageCache.registryIngress.controller: "traefik"` does the same for the
+mirror ([ADR-081](design/ADR-081-traefik-ingress-support.md)). See
 [Exposition & URLs](../deploy/helm/dagger-kubernetes/README.md#exposition--urls)
-for the full precedence table.
+for the full precedence table and
+[Traefik ingress](../deploy/helm/dagger-kubernetes/README.md#traefik-ingress)
+for the prerequisites (Traefik v3; `ServersTransport` rootCAs need >= v3.4,
+`IngressRouteTCP` ingressClassName >= v3.7, per-router timeout annotations
+>= v3.8 and stay opt-in).
 
 The chart also bundles the **S3 cache store**: MinIO is installed as an
 optional subchart (`minio.enabled`, default `true`) — a standalone server
@@ -3154,7 +3165,17 @@ peers, same-namespace destinations, DNS (UDP/TCP 53), the **Kubernetes API**
 flows that relied on flat networking — most commonly an external ingress
 controller reaching the control port — so configure `controlFrom` (and
 `dataFrom`/`egressCIDRs`) to match your cluster; extend the allowlists rather
-than expecting a disable key.
+than expecting a disable key. When the ingress controller is Traefik
+(`ingress.controller: "traefik"`, `dataIngress.passthroughVia:
+"ingressRouteTCP"`, or `imageCache.registryIngress.controller: "traefik"`),
+add the Traefik controller's namespace/pod selector to these lists if you
+narrow them — the defaults (same-namespace pods + `0.0.0.0/0` for control,
+`0.0.0.0/0` for data) already admit a Traefik controller in any namespace.
+Traefik mode also verifies the control-plane backend certificate against the
+minting-CA bundle by default (rendered `ServersTransport`);
+`ingress.traefik.serversTransport.insecureSkipVerify: true` disables that
+verification and is surfaced as a NOTES.txt warning — prefer the default
+trust. See [ADR-081](design/ADR-081-traefik-ingress-support.md).
 
 ### Kubernetes API egress on post-DNAT CNIs
 
