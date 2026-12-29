@@ -233,6 +233,13 @@ supervisor:
 ##   StatefulSet pod names, peer discovery from the headless Service DNS, and
 ##   the internal CA is auto-bootstrapped in the <release>-raft-ca Secret.
   config:
+## @param supervisor.config.server.controlReadTimeout Read timeout for control-plane requests (SEC-004). Must be `> 0`. Default: "60s".
+## @param supervisor.config.server.controlWriteTimeout Write timeout for control-plane responses (SEC-004). Must be `> 0`. Default: "60s".
+## @param supervisor.config.server.controlIdleTimeout Idle keep-alive timeout for control-plane connections (SEC-004). Must be `> 0`. Default: "120s".
+## @param supervisor.config.server.controlKeepAliveTimeout TCP keep-alive interval for control-plane connections (SEC-004). Must be `> 0`. Default: "120s".
+## @param supervisor.config.server.maxControlConns Concurrent control-plane connection cap (SEC-004); excess connections are closed and counted. Default: 4096.
+## @param supervisor.config.server.metricsRequireAuth Require the bearer token from the generated metrics Secret on the public /metrics endpoint (SEC-005). In-cluster scrapers on the internal mTLS listener bypass it. Default: true.
+## @param supervisor.config.server.otelIngestPerAccountRpm OTLP ingest budget per telemetry service account and repository per minute (SEC-001). Trusted engine/run credentials are not budgeted. `0` disables. Default: 120.
 ## @param supervisor.config.server.forwardRetry.enabled Retry the follower->leader forward hop across a leader change. `false` restores a single attempt; the local Raft catch-up barrier still uses totalBudget. Default: true.
 ## @param supervisor.config.server.forwardRetry.maxAttempts Attempt ceiling per forwarded request. Default: 3.
 ## @param supervisor.config.server.forwardRetry.perAttemptTimeout Per-attempt ceiling, armed only when a retry can follow (ADR-073). Must be `> 0`. Default: "2s".
@@ -240,6 +247,18 @@ supervisor:
 ## @param supervisor.config.server.forwardRetry.retryAfterSeconds Retry-After hint (seconds) sent with 503/504 responses. Default: 1.
 ## @param supervisor.config.server.forwardRetry.responseHeaderTimeout Bound on the follower->leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= supervisor.config.fleet.engineWaitReadyTimeout`. Default: "15m".
     server:
+      controlReadTimeout: "60s"
+      controlWriteTimeout: "60s"
+      controlIdleTimeout: "120s"
+      controlKeepAliveTimeout: "120s"
+      maxControlConns: 4096
+      metricsRequireAuth: true
+## @param supervisor.config.server.metricsAuthTokenSecret.name Pre-created Secret holding the /metrics bearer token (SEC-005). Empty = the chart generates `<fullname>-metrics-token` on first render and reuses it across upgrades via helm lookup; token rotation needs no pod restart (/metrics re-reads the file per request), and the token is excluded from the supervisor checksum/secret digest for the same reason.
+      metricsAuthTokenSecret:
+        name: ""
+## @param supervisor.config.server.metricsAuthTokenSecret.key Key inside that Secret. Default: "token".
+        key: "token"
+      otelIngestPerAccountRpm: 120
       forwardRetry:
         enabled: true
         maxAttempts: 3
@@ -548,12 +567,10 @@ supervisor:
       jobImagePullSecrets: []
 ## @param supervisor.config.checks.timeout Per-check-run Job timeout.
       timeout: "30m"
-## @param supervisor.config.checks.githubOidcIssuer GitHub Actions OIDC issuer URL.
-      githubOidcIssuer: "https://token.actions.githubusercontent.com"
-## @param supervisor.config.checks.gitlabOidcIssuer Default GitLab CI OIDC issuer URL.
-      gitlabOidcIssuer: "https://gitlab.com"
-## @param supervisor.config.checks.oidcAudience Expected audience of CI OIDC ID tokens.
-      oidcAudience: "dagger-kubernetes"
+## @param supervisor.config.checks.webhookDedupProcessingTimeout How long a webhook delivery may stay "processing" before the sweeper retries it (SEC-007). Must be `> 0`. Default: "5m".
+      webhookDedupProcessingTimeout: "5m"
+## @param supervisor.config.checks.webhookDedupRetention How long terminal webhook delivery records are retained for duplicate suppression (SEC-007). Must be `> 0`. Default: "72h".
+      webhookDedupRetention: "72h"
 ## @param supervisor.config.checks.silent Run check-runner CLI calls with --silent (0.21.8+ skips the per-session frontend telemetry DB, lowering memory for concurrent runs).
       silent: false
 ## @param supervisor.config.checks.affectedOnly Enable smart-checks affected-only dispatch (dagger check --since=<before>, beta.33+): only checks the push affects are dispatched. Default false (full dispatch).
@@ -1252,7 +1269,77 @@ gateway:
 ## @param serviceMonitor.labels [object] Labels applied to the ServiceMonitor.
 ## @param serviceMonitor.interval Scrape interval.
 ## @param serviceMonitor.scrapeTimeout Scrape timeout.
+## @section NetworkPolicy
+## SEC-006 / plan §9: default-deny NetworkPolicy for the supervisor pods.
+## Always rendered for the supervisor (no optional mode, per the approved
+## plan). Raft (8081), the internal control listener (8082) and the data relay
+## (8444) accept supervisor pods only; the control port (8080) accepts the
+## ingress/gateway, same-namespace CI job pods and the kubelet probes; the data
+## plane (8443) is open per exposure (mTLS client certificates remain the real
+## control). Egress is limited to supervisor peers, same-namespace dependencies,
+## kube-system DNS, the Kubernetes API (Service VIP port AND the post-DNAT
+## endpoint port — see `apiServer`), and TCP 443 to `egressCIDRs`. UPGRADE
+## IMPACT: on clusters whose CNI enforces NetworkPolicy, the policy appears
+## with this release and denies anything not listed above — review
+## `controlFrom`, `dataFrom`, `apiServer.cidrs` and `egressCIDRs` against your
+## cluster before upgrading, and note that an ingress controller in another
+## namespace must be added to `controlFrom` or scraping/probing/ingress breaks.
+## Extend the allowlists for flows the defaults do not cover; there is no
+## disable key.
+##
+## POST-DNAT CNI NOTE: kube-router evaluates
+## egress AFTER DNAT, so the kube-API Service <VIP>:443 is checked as
+## <node-IP>:6443 and a TCP-443-only allowlist rejects every NEW API
+## connection. Long-lived established connections mask this for hours after
+## the cutover, then the supervisor CrashLoops at bootstrap. The `apiServer`
+## rule below allows both ports so a fresh cluster cannot die this way.
+networkPolicy:
+## @param networkPolicy.controlPort Supervisor control-plane port (ingress, CI job callbacks, kubelet probes).
+  controlPort: 8080
+## @param networkPolicy.raftPort Raft peer port (supervisor pods only).
+  raftPort: 8081
+## @param networkPolicy.internalControlPort Internal control listener port (control port + 2; supervisor pods only, mTLS required regardless).
+  internalControlPort: 8082
+## @param networkPolicy.relayPort Data relay port (control port + 4; supervisor pods only).
+  relayPort: 8444
+## @param networkPolicy.dataPort Data-plane port (mTLS; exposure-specific ingress).
+  dataPort: 8443
+## @param networkPolicy.controlFrom [array] Raw NetworkPolicy peers allowed to reach the control port: same-namespace pods (Gateway API allowedRoutes "Same", CI job pods) plus every IP for the kubelet's node-originated liveness/readiness/startup probes. Tighten on existing clusters (add your ingress controller's namespace; scope the ipBlock to node CIDRs).
+  controlFrom:
+    - podSelector: {}
+    - ipBlock:
+        cidr: "0.0.0.0/0"
+## @param networkPolicy.dataFrom [array] Raw NetworkPolicy peers allowed to reach the data plane (8443). Default: anywhere (the data plane is exposed per deployment and enforces mTLS client certificates). Narrow for cluster-internal data planes.
+  dataFrom:
+    - ipBlock:
+        cidr: "0.0.0.0/0"
+## @param networkPolicy.extraInternalControlFrom [array] Extra raw NetworkPolicy peers allowed to reach the internal control port (supervisor pods are always allowed; mTLS remains mandatory).
+  extraInternalControlFrom: []
+## @param networkPolicy.apiServer.servicePort Kubernetes API Service port (the cluster Service VIP). Default: 443.
+## @param networkPolicy.apiServer.nodePort Kubernetes API endpoint port as seen AFTER DNAT by CNIs that evaluate egress post-DNAT (kube-router and others): the VIP <serviceCIDR>.1:443 becomes <node-or-endpoint-IP>:6443. Default: 6443. A wrong value here does not affect pre-DNAT CNIs; on post-DNAT CNIs a wrong value rejects every NEW kube-API connection once established connections age out, causing bootstrap CrashLoops.
+## @param networkPolicy.apiServer.cidrs [array] Destination CIDRs for the kube-API egress rule. Default 0.0.0.0/0 (the Service VIP CIDR and the node CIDR are cluster-specific and cannot be hardcoded). Narrow on real clusters to the service CIDR plus the node CIDR. Must be non-empty: an empty list fails the render (silently dropping API egress is how the incident happened).
+##
+## UPGRADE for clusters that applied an interim API-egress workaround
+## (`networkPolicy.extraEgress` TCP 6443 to the node CIDR): remove that
+## extraEgress entry and configure `networkPolicy.apiServer.cidrs` in the SAME
+## `helm upgrade` — the NetworkPolicy object is replaced atomically, so there
+## is no window without the rule and no duplicate 6443 rule afterwards.
+  apiServer:
+    servicePort: 443
+    nodePort: 6443
+    cidrs:
+      - "0.0.0.0/0"
+## @param networkPolicy.egressCIDRs [array] CIDRs the supervisor may reach over TCP 443 (forge API, external registries, OIDC providers). Default: anywhere HTTPS; tighten on existing clusters. Note: on post-DNAT CNIs this list alone does NOT cover the Kubernetes API Service (see networkPolicy.apiServer).
+  egressCIDRs:
+    - "0.0.0.0/0"
+## @param networkPolicy.extraIngress [array] Extra raw NetworkPolicy ingress rules appended to the allowlist.
+  extraIngress: []
+## @param networkPolicy.extraEgress [array] Extra raw NetworkPolicy egress rules appended to the allowlist.
+  extraEgress: []
+
+## @section ServiceMonitor
 serviceMonitor:
+## @param serviceMonitor.enabled Create a Prometheus Operator ServiceMonitor for /metrics.
   enabled: false
   labels: {}
   interval: 30s

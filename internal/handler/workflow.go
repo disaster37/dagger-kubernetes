@@ -242,10 +242,37 @@ func (s *Server) artifactKeyAllowed(ctx context.Context, id *domain.Identity, ke
 	parts := strings.Split(key, "/")
 	for i := 0; i+2 < len(parts); i++ {
 		if parts[i] == "orgs" && parts[i+2] == "artifacts" {
-			return s.orgAllowed(ctx, id, parts[i+1])
+			if !s.orgAllowed(ctx, id, parts[i+1]) {
+				return false
+			}
+			// SEC-003: a per-run credential is confined to its own run's
+			// artifacts. The key layout is
+			// [prefix/]orgs/<org>/artifacts/<project>/<run>/<name>, so the
+			// run segment must match the credential's RunID; an unparsable
+			// key is denied.
+			if id.Method == domain.AuthRunCredential {
+				if i+4 >= len(parts) || parts[i+4] != id.RunID {
+					return false
+				}
+			}
+			return true
 		}
 	}
 	return false
+}
+
+// runCredentialOwnRun enforces the own-run artifact binding for a per-run
+// credential (SEC-003): a machine run credential may only write artifacts
+// for the run it was minted for, so fork code can never poison another run's
+// artifact keys or trigger its artifact-published workflows.
+func runCredentialOwnRun(id *domain.Identity, runID string) bool {
+	if id == nil {
+		return false
+	}
+	if id.Method != domain.AuthRunCredential {
+		return true
+	}
+	return runID != "" && runID == id.RunID
 }
 
 type completeWorkflowJobRequest struct {
@@ -313,6 +340,11 @@ func (s *Server) handleArtifactUpload(ctx context.Context, c *app.RequestContext
 	}
 	if !s.orgAllowed(ctx, id, req.Org) {
 		writeError(c, consts.StatusForbidden, "forbidden")
+		return
+	}
+	// SEC-003: a per-run credential may only write artifacts for its own run.
+	if !runCredentialOwnRun(id, req.RunID) {
+		writeError(c, consts.StatusForbidden, "run credentials may only access their own run")
 		return
 	}
 	key, err := s.artifacts.Put(ctx, req.Org, req.ProjectID, req.RunID, req.Name, req.Data)

@@ -1,5 +1,19 @@
 # ADR-053: Device flow, CI OIDC, and Cloud GraphQL
 
+> **Revision (2026-12-28, ADR-080 / SEC-001):** three decisions below changed.
+> 1. `POST /v1/oidc` and the whole CI OIDC exchange are **removed**; CI
+>    authenticates with a dedicated least-privilege **ci service account**
+>    (`dct_`) instead.
+> 2. `dag_<org>_` org tokens are **removed entirely** (no issuance, no parse
+>    branch, no `/api/v1/orgs/:org/token` routes). Long-lived org credentials in
+>    runner pods are replaced by **per-run credentials** (hashed server-side,
+>    short-lived, allowlisted per route).
+> 3. `/query` is gated for machine credentials on the **operation type AND the
+>    root field selections** — never on the operation name. `GetOrgCLINotice` is
+>    an operation *name*; its root selection is `org`, which is what the gate
+>    evaluates.
+
+
 ## Status
 Accepted
 

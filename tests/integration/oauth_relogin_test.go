@@ -287,10 +287,10 @@ func TestOAuthAccountLifecycle(t *testing.T) {
 	f := newReloginFixture(t, []string{"devs"})
 
 	// Bootstrap an administrator and a victim account through internal auth.
-	if _, err := f.users.Create(context.Background(), "admin", "admin-pass-123", domain.RoleAdmin); err != nil {
+	if _, err := f.users.Create(context.Background(), service.CreateUserParams{Username: "admin", Password: "admin-pass-123", Role: domain.RoleAdmin}); err != nil {
 		t.Fatalf("create admin: %v", err)
 	}
-	victim, err := f.users.Create(context.Background(), "victim", "victim-pass-123", domain.RoleUser)
+	victim, err := f.users.Create(context.Background(), service.CreateUserParams{Username: "victim", Password: "victim-pass-123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create victim: %v", err)
 	}

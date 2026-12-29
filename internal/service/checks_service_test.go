@@ -99,7 +99,10 @@ func newChecksServiceForTestWithSecret(t *testing.T, fallbackSecret string) (*Ch
 	runner := &fakeCheckRunner{}
 	checkRuns := repository.NewCheckRunRepo(store)
 	workflowSvc := NewWorkflowService(repository.NewWorkflowRepo(store), repository.NewEnvironmentRepo(store), orgsSvc, projectsSvc, sources, &fakeWorkflowParser{wf: &domain.Workflow{Name: "release", AfterChecks: true, On: domain.WorkflowTriggers{Push: true}, Jobs: map[string]domain.WorkflowJob{"build": {Call: "build"}}}}, &fakeEvaluator{}, &fakeArtifactStore{}, &fakeWorkflowRunner{}, secretSvc, WorkflowServiceConfig{}, logger)
-	svc := NewChecksService(sources, secretSvc, projectsSvc, orgsSvc, runner, checkRuns, workflowSvc, []domain.ForgeProvider{provider}, "https://example.com", fallbackSecret, logger)
+	scoped := newMemScopedCreds()
+	workflowSvc.WithScopedCredentials(scoped, 0)
+	svc := NewChecksService(sources, secretSvc, projectsSvc, orgsSvc, runner, checkRuns, workflowSvc, []domain.ForgeProvider{provider}, "https://example.com", fallbackSecret, logger).
+		WithScopedCredentials(scoped, 0)
 	return svc, provider, runner, store
 }
 
@@ -469,7 +472,8 @@ func newChecksServiceWithRecordingProvider(t *testing.T, fallbackSecret, sourceS
 	if err := sources.Upsert(ctx, src); err != nil {
 		t.Fatal(err)
 	}
-	svc := NewChecksService(sources, secretSvc, projectsSvc, orgsSvc, &fakeCheckRunner{}, checkRuns, nil, []domain.ForgeProvider{provider}, "https://example.com", fallbackSecret, logger)
+	svc := NewChecksService(sources, secretSvc, projectsSvc, orgsSvc, &fakeCheckRunner{}, checkRuns, nil, []domain.ForgeProvider{provider}, "https://example.com", fallbackSecret, logger).
+		WithScopedCredentials(newMemScopedCreds(), 0)
 	return svc, provider, store
 }
 

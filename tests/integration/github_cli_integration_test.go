@@ -144,8 +144,12 @@ func newGitHubCLIServer(t *testing.T, loginOAuth bool) *githubCLIServer {
 	deviceSvc := service.NewDeviceAuthService(service.NewMemoryDeviceAuthStore(), usersSvc, groupRepo, jwtSvc, 10*time.Minute, 5*time.Second, logger)
 	secretSvc := service.NewSecretService(secretRepo, encKey, logger)
 	runner := &recordingCheckRunner{}
+	scopedCreds := repository.NewScopedCredentialRepo(store)
+	authSvc.SetScopedCredentialRepository(scopedCreds)
 	checksSvc := service.NewChecksService(forgeRepo, secretSvc, projectsSvc, orgsSvc, runner, checkRunRepo, nil, []domain.ForgeProvider{repository.NewGitHubForge(fake.URL)}, "https://example.com", "", logger).
-		WithRepoSettings(repoSettingRepo)
+		WithRepoSettings(repoSettingRepo).
+		WithScopedCredentials(scopedCreds, time.Minute).
+		WithDeliveries(repository.NewWebhookDeliveryRepo(store))
 	githubClient, err := repository.NewGitHubClient(repository.GitHubClientConfig{
 		ClientID: "client-id", ClientSecret: "client-secret",
 		OAuthBaseURL: fake.URL, DefaultAPIURL: fake.URL, HTTPTimeout: 2 * time.Second,
@@ -170,7 +174,7 @@ func newGitHubCLIServer(t *testing.T, loginOAuth bool) *githubCLIServer {
 		WithGitHubConnections(githubConnRepo).WithGitHubAccountSources(githubAccountRepo).
 		WithRepoSettings(repoSettingRepo).WithGitHubIntegrator(integration)
 
-	internal, err := usersSvc.Create(ctx, "internal-dev", "password123", domain.RoleUser)
+	internal, err := usersSvc.Create(ctx, service.CreateUserParams{Username: "internal-dev", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,11 +452,11 @@ func TestGitHubCLIIntegration_InternalAuthOnlyEndToEnd(t *testing.T) {
 func TestGitHubCLIIntegration_StateUserMismatchPreservesStateForOwner(t *testing.T) {
 	srv := newGitHubCLIServer(t, false)
 	ctx := context.Background()
-	alice, err := srv.users.Create(ctx, "alice-internal", "password123", domain.RoleUser)
+	alice, err := srv.users.Create(ctx, service.CreateUserParams{Username: "alice-internal", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatal(err)
 	}
-	bob, err := srv.users.Create(ctx, "bob-internal", "password123", domain.RoleUser)
+	bob, err := srv.users.Create(ctx, service.CreateUserParams{Username: "bob-internal", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatal(err)
 	}

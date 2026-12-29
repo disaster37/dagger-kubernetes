@@ -32,7 +32,7 @@ func TestAuthResolveEmpty(t *testing.T) {
 func TestAuthResolveAPIToken(t *testing.T) {
 	asvc, usvc, _, grepo := newAuthForTest(t, nil)
 	ctx := context.Background()
-	u, _ := usvc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := usvc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	g := &domain.Group{ID: "g1", Name: "G1", AgentAvailable: true}
 	grepo.Create(ctx, g)
 	grepo.SetMembers(ctx, g.ID, []string{u.ID})
@@ -53,7 +53,7 @@ func TestAuthResolveAPIToken(t *testing.T) {
 func TestAuthResolveJWT(t *testing.T) {
 	asvc, usvc, _, grepo := newAuthForTest(t, nil)
 	ctx := context.Background()
-	u, _ := usvc.Create(ctx, "alice", "password123", domain.RoleAdmin)
+	u, _ := usvc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleAdmin})
 	g := &domain.Group{ID: "g1", Name: "G1"}
 	grepo.Create(ctx, g)
 	grepo.SetMembers(ctx, g.ID, []string{u.ID})
@@ -91,7 +91,7 @@ func TestAuthResolveLegacyMiss(t *testing.T) {
 func TestAuthResolveDeletedUserJWT(t *testing.T) {
 	asvc, usvc, urepo, _ := newAuthForTest(t, nil)
 	ctx := context.Background()
-	u, _ := usvc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := usvc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	access, _, _ := asvc.jwt.IssuePair(u, nil)
 	// Delete the user; the JWT is still valid cryptographically but the user is gone.
 	urepo.Delete(ctx, "", u.ID)
@@ -103,7 +103,7 @@ func TestAuthResolveDeletedUserJWT(t *testing.T) {
 func TestAuthResolveOrphanedTokenHash(t *testing.T) {
 	asvc, usvc, urepo, _ := newAuthForTest(t, nil)
 	ctx := context.Background()
-	u, _ := usvc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := usvc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	plaintext, _, _ := asvc.tokens.Generate(ctx, u.ID)
 	// Delete the user but leave the token hash in place (orphaned token).
 	urepo.Delete(ctx, "", u.ID)
@@ -115,7 +115,7 @@ func TestAuthResolveOrphanedTokenHash(t *testing.T) {
 func TestAuthLogin(t *testing.T) {
 	asvc, usvc, _, _ := newAuthForTest(t, nil)
 	ctx := context.Background()
-	usvc.Create(ctx, "alice", "password123", domain.RoleUser)
+	usvc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 
 	access, refresh, u, err := asvc.Login(ctx, "alice", "password123")
 	if err != nil {
@@ -135,7 +135,7 @@ func TestAuthLogin(t *testing.T) {
 func TestAuthRefresh(t *testing.T) {
 	asvc, usvc, _, _ := newAuthForTest(t, nil)
 	ctx := context.Background()
-	u, _ := usvc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, _ := usvc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	_, refresh, _, _ := asvc.Login(ctx, "alice", "password123")
 	_ = u
 
@@ -157,7 +157,7 @@ func TestAuthRefresh(t *testing.T) {
 func TestAuthResolveDeactivatedUser(t *testing.T) {
 	asvc, usvc, urepo, grepo := newAuthForTest(t, nil)
 	ctx := context.Background()
-	u, _ := usvc.Create(ctx, "bob", "password123", domain.RoleUser)
+	u, _ := usvc.Create(ctx, CreateUserParams{Username: "bob", Password: "password123", Role: domain.RoleUser})
 	grepo.memberships["g1"] = map[string]bool{u.ID: true}
 
 	access, _, _, _ := asvc.Login(ctx, "bob", "password123")
@@ -177,7 +177,7 @@ func TestAuthResolveDeactivatedUser(t *testing.T) {
 func TestAuthRefreshDeactivated(t *testing.T) {
 	asvc, usvc, urepo, _ := newAuthForTest(t, nil)
 	ctx := context.Background()
-	u, _ := usvc.Create(ctx, "carol", "password123", domain.RoleUser)
+	u, _ := usvc.Create(ctx, CreateUserParams{Username: "carol", Password: "password123", Role: domain.RoleUser})
 	_, refresh, _, _ := asvc.Login(ctx, "carol", "password123")
 
 	// Deactivate the user.
@@ -195,7 +195,7 @@ func TestAuthRefreshDeactivated(t *testing.T) {
 func TestAuthRefreshSessionMaxAge(t *testing.T) {
 	asvc, usvc, _, grepo := newAuthForTest(t, nil)
 	ctx := context.Background()
-	u, _ := usvc.Create(ctx, "dave", "password123", domain.RoleUser)
+	u, _ := usvc.Create(ctx, CreateUserParams{Username: "dave", Password: "password123", Role: domain.RoleUser})
 	grepo.memberships["g1"] = map[string]bool{u.ID: true}
 
 	// Set up a revalidator with max age.
@@ -220,7 +220,7 @@ func TestAuthRefreshSessionMaxAge(t *testing.T) {
 func TestAuthRefreshRevalidatesOAuth(t *testing.T) {
 	asvc, usvc, urepo, grepo := newAuthForTest(t, nil)
 	ctx := context.Background()
-	u, _ := usvc.Create(ctx, "eve", "password123", domain.RoleUser)
+	u, _ := usvc.Create(ctx, CreateUserParams{Username: "eve", Password: "password123", Role: domain.RoleUser})
 	grepo.memberships["g1"] = map[string]bool{u.ID: true}
 
 	// Set up OAuth user with revalidator that returns ErrForbidden.
@@ -254,7 +254,7 @@ func TestAuthRefreshRevalidatesOAuth(t *testing.T) {
 func TestAuthResolveRejectsStaleTokenVersion(t *testing.T) {
 	asvc, usvc, _, _ := newAuthForTest(t, nil)
 	ctx := context.Background()
-	u, err := usvc.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, err := usvc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -293,7 +293,7 @@ func TestAuthResolveRejectsStaleTokenVersion(t *testing.T) {
 func TestAuthRefreshRejectsStaleTokenVersion(t *testing.T) {
 	asvc, usvc, _, _ := newAuthForTest(t, nil)
 	ctx := context.Background()
-	if _, err := usvc.Create(ctx, "alice", "password123", domain.RoleUser); err != nil {
+	if _, err := usvc.Create(ctx, CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	_, refresh, u, err := asvc.Login(ctx, "alice", "password123")

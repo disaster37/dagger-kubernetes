@@ -123,7 +123,7 @@ func TestGroupMembers(t *testing.T) {
 
 	bearer := env.loginAsAdmin(t)
 	g, _ := env.groups.Create(ctx, env.orgID, service.GroupInput{Name: "G1", AgentAvailable: true})
-	u, _ := env.users.Create(ctx, "alice", "password123", "user")
+	u, _ := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: "user"})
 
 	body := `{"user_ids":["` + u.ID + `"]}`
 	resp := ut.PerformRequest(e, "PUT", env.orgPath("/groups/%s/members", g.ID), &ut.Body{Body: strings.NewReader(body), Len: len(body)},

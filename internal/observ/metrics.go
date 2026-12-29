@@ -40,6 +40,16 @@ type Metrics struct {
 	OrgQuotaHardRejectedTotal     *prometheus.CounterVec
 	WebhookSignatureInvalid       *prometheus.CounterVec
 	GitHubTokenRefreshTotal       *prometheus.CounterVec
+	// ControlConnectionsDroppedTotal counts accepted control-plane
+	// connections closed by the accept-loop guard because the in-flight
+	// connection cap (server.max_control_conns) was reached (SEC-004). It is a
+	// single counter shared by both control listeners.
+	ControlConnectionsDroppedTotal prometheus.Counter
+	// ControlConnectionsInUse is the per-listener gauge of control-plane
+	// connections currently holding a connection slot (SEC-004). The listener
+	// label distinguishes the public control listener from the internal-only
+	// one; each holds an independent semaphore.
+	ControlConnectionsInUse *prometheus.GaugeVec
 
 	// Trace log search cost: how long a /search scan took and how many raw log
 	// entries it examined, labelled by the scan verdict (complete, page_full,
@@ -308,6 +318,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "dagger_kubernetes_raft_desired_reaper_threshold_seconds",
 			Help: "No-contact age required before a non-desired Raft server may be reaped",
 		}),
+		ControlConnectionsDroppedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "dagger_kubernetes_control_connections_dropped_total",
+			Help: "Total control-plane connections dropped because the concurrent connection cap was reached",
+		}),
+		ControlConnectionsInUse: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "dagger_kubernetes_control_connections_in_use",
+			Help: "Control-plane connections currently holding a connection slot (listener label: public|internal)",
+		}, []string{"listener"}),
 		RaftDesiredReaperSkipped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "dagger_kubernetes_raft_desired_reaper_skipped_total",
 			Help: "Total desired-aware reaping passes that declined to act, by reason",
@@ -351,6 +369,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.LeaderForwardTotal,
 			m.WebhookSignatureInvalid,
 			m.GitHubTokenRefreshTotal,
+			m.ControlConnectionsDroppedTotal,
+			m.ControlConnectionsInUse,
 			m.LogSearchDuration,
 			m.LogSearchScanned,
 			m.OrgQuotaUsage,

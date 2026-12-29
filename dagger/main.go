@@ -400,6 +400,13 @@ func (m *DaggerKubernetes) Test(ctx context.Context) (*dagger.File, error) {
 // contracts are enforced in CI — the Go integration wrapper skips those
 // harnesses when Node or the UI deps are absent, which is always the case
 // inside the `test` container.
+//
+// The dispatch-dialog browser harness (tests/workflow-dispatch-modal.mjs) runs
+// AFTER the build because it drives the generated .output/public SPA. It needs
+// Playwright plus a Chromium build, neither of which is a project dependency;
+// the harness prints SKIP and exits 0 when they are unavailable, so this step
+// is a no-op in a browserless container and a real regression test where a
+// browser is installed.
 func (m *DaggerKubernetes) Ui(ctx context.Context) (*dagger.Directory, error) {
 	ctr := dag.Container().
 		From(nodeImage).
@@ -411,7 +418,8 @@ func (m *DaggerKubernetes) Ui(ctx context.Context) (*dagger.Directory, error) {
 		WithExec([]string{"node", "--experimental-vm-modules", "tests/log-preferences.mjs"}).
 		WithExec([]string{"node", "--experimental-vm-modules", "tests/image-cache-gc.mjs"}).
 		WithExec([]string{"npm", "run", "typecheck"}).
-		WithExec([]string{"npm", "run", "build"})
+		WithExec([]string{"npm", "run", "build"}).
+		WithExec([]string{"node", "--experimental-vm-modules", "tests/workflow-dispatch-modal.mjs"})
 
 	if _, err := ctr.Sync(ctx); err != nil {
 		return nil, fmt.Errorf("ui build: %w", err)

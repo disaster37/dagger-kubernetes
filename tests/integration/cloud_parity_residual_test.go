@@ -107,7 +107,7 @@ func newParityServerWith(t *testing.T, graphqlCfg domain.GraphQLConfig, otlp *se
 	secretSvc := service.NewSecretService(secretRepo, []byte("0123456789abcdef0123456789abcdef"), logger)
 	graphql := repository.NewCloudGraphQL(userRepo, orgRepo, groupRepo, traceMetaRepo, checkRunRepo, graphqlCfg)
 
-	admin, err := usersSvc.Create(ctx, "admin", "password123", domain.RoleAdmin)
+	admin, err := usersSvc.Create(ctx, service.CreateUserParams{Username: "admin", Password: "password123", Role: domain.RoleAdmin})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,8 +126,13 @@ func newParityServerWith(t *testing.T, graphqlCfg domain.GraphQLConfig, otlp *se
 
 	workflowSvc := service.NewWorkflowService(workflowRepo, envRepo, orgsSvc, projectsSvc, forgeRepo, repository.NewWorkflowFileParser(), repository.NewWorkflowExprEvaluator(), nil, flowRunner, secretSvc, service.WorkflowServiceConfig{DefaultTimeout: time.Minute, MaxParallel: 1}, logger)
 	forgeProviders := []domain.ForgeProvider{repository.NewGitHubForge(""), repository.NewGitLabForge(""), repository.NewGiteaForge("")}
+	scopedCreds := repository.NewScopedCredentialRepo(store)
+	authSvc.SetScopedCredentialRepository(scopedCreds)
+	workflowSvc.WithScopedCredentials(scopedCreds, time.Minute)
 	checksSvc := service.NewChecksService(forgeRepo, secretSvc, projectsSvc, orgsSvc, checkRunner, checkRunRepo, workflowSvc, forgeProviders, "https://example.com", "", logger).
-		WithTraceMeta(traceMetaRepo)
+		WithTraceMeta(traceMetaRepo).
+		WithScopedCredentials(scopedCreds, time.Minute).
+		WithDeliveries(repository.NewWebhookDeliveryRepo(store))
 	attributionSvc := service.NewAttributionService(projectsSvc, groupRepo, traceMetaRepo, logger)
 	graphql.WithForgeSources(forgeRepo).WithProjects(projectRepo).WithPublicURL("https://example.com")
 	if checkRunner != nil {
@@ -152,6 +157,12 @@ func newParityServerWith(t *testing.T, graphqlCfg domain.GraphQLConfig, otlp *se
 		InternalListener: internal,
 		DataHost:         "localhost",
 		PipelineURL:      "https://example.com",
+		// Exercise the production connection cap: a listener wrapper here would
+		// break the netpoll transport, so this guards the real path.
+		MaxControlConns:     64,
+		ControlReadTimeout:  time.Minute,
+		ControlWriteTimeout: time.Minute,
+		ControlIdleTimeout:  time.Minute,
 	}
 	if mutate != nil {
 		mutate(serverCfg)
@@ -330,7 +341,7 @@ func TestRemoteCachePackRange206AndRevocationClose(t *testing.T) {
 	remote := service.NewRemoteCacheService(index, store, time.Hour, 1<<30, 4, 4<<20, time.Minute, observ.NewMetrics(nil), observ.NewTestLogger())
 	srv := newParityServer(t, domain.GraphQLConfig{MaxDepth: 15, MaxSelections: 250, MaxQueryBytes: 65536, MaxParallelism: 10}, nil, remote, nil, nil)
 
-	orgToken, _, err := srv.tokens.GenerateFor(context.Background(), "org:acme", "dag_acme_")
+	orgToken, _, err := srv.tokens.GenerateFor(context.Background(), "engine:acme", "dge_acme_")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,8 +400,9 @@ func TestRemoteCachePackRange206AndRevocationClose(t *testing.T) {
 		t.Fatalf("body = %q", body)
 	}
 
-	// Revoke the org token and wait for the 4001 close on the next ping.
-	if err := srv.tokens.Revoke(context.Background(), "org:acme"); err != nil {
+	// Revoke the trusted engine token and wait for the 4001 close on the next
+	// ping.
+	if err := srv.tokens.Revoke(context.Background(), "engine:acme"); err != nil {
 		t.Fatal(err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
@@ -459,8 +471,18 @@ func (r *recordingCheckRunner) tokenFor(runID string) string {
 }
 
 func (r *recordingCheckRunner) CancelSuperseded(context.Context, string, string) error { return nil }
-func (r *recordingCheckRunner) JobStatus(context.Context, string) (domain.JobState, error) {
-	return domain.JobStateActive, nil
+func (r *recordingCheckRunner) JobStatus(_ context.Context, runID string) (domain.JobState, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Only a run this fake actually dispatched is "known": dispatch idempotency
+	// (SEC-007) skips runner.Run when the job already exists, so a fake that
+	// always reported an active job would silently suppress every dispatch.
+	for _, spec := range r.runs {
+		if spec.ID == runID {
+			return domain.JobStateActive, nil
+		}
+	}
+	return domain.JobStateUnknown, nil
 }
 
 type recordingWorkflowRunner struct {
@@ -512,7 +534,7 @@ func TestEndToEndWebhookChecksAndWorkflowApproval(t *testing.T) {
 	if err := groupRepo.Create(ctx, group); err != nil {
 		t.Fatal(err)
 	}
-	approver, err := srv.users.Create(ctx, "approver", "password123", domain.RoleUser)
+	approver, err := srv.users.Create(ctx, service.CreateUserParams{Username: "approver", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +545,7 @@ func TestEndToEndWebhookChecksAndWorkflowApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outsider, err := srv.users.Create(ctx, "outsider", "password123", domain.RoleUser)
+	outsider, err := srv.users.Create(ctx, service.CreateUserParams{Username: "outsider", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -583,11 +605,18 @@ func TestEndToEndWebhookChecksAndWorkflowApproval(t *testing.T) {
 	if err := json.Unmarshal(body, &forkRuns); err != nil || len(forkRuns) != 1 {
 		t.Fatalf("fork runs = %s err=%v", body, err)
 	}
-	if _, body := srv.do(t, http.MethodPost, fmt.Sprintf("/api/v1/checks/runs/%s/approve", forkRuns[0].ID), map[string]any{"include_secrets": false}); !bytes.Contains(body, []byte(`"status":"running"`)) { //nolint:bodyclose // srv.do closes the body
-		t.Fatalf("approve fork = %s", body)
+	// SEC-003: REST approval of a fork run is disabled. Only a forge-API
+	// verified approval tag releases a fork pipeline (covered end to end in
+	// webhook_approval_tag_test.go), so this call must be refused and the run
+	// must stay held without a dispatched Job.
+	if resp, body := srv.do(t, http.MethodPost, fmt.Sprintf("/api/v1/checks/runs/%s/approve", forkRuns[0].ID), map[string]any{"include_secrets": false}); resp.StatusCode != http.StatusForbidden || !bytes.Contains(body, []byte("verified PR comment tag")) { //nolint:bodyclose // srv.do closes the body
+		t.Fatalf("approve fork status = %d body=%s, want 403", resp.StatusCode, body)
 	}
-	if checkRunner.count() != 1 {
-		t.Fatalf("check runs = %d", len(checkRunner.runs))
+	if checkRunner.count() != 0 {
+		t.Fatalf("fork approve dispatched %d check runs, want 0", checkRunner.count())
+	}
+	if _, body := srv.do(t, http.MethodGet, "/api/v1/orgs/acme/checks?status=waiting_approval", nil); !bytes.Contains(body, []byte(forkRuns[0].ID)) { //nolint:bodyclose // srv.do closes the body
+		t.Fatalf("fork run left waiting_approval = %s", body)
 	}
 
 	// Default-branch push: load + complete starts the after_checks workflow.
@@ -893,7 +922,7 @@ func TestCloudGraphQLCLIOperationsEndToEnd(t *testing.T) {
 // parityOutsiderToken creates a non-member, non-admin user and returns a token.
 func (p *parityServer) parityOutsiderToken(t *testing.T) string {
 	t.Helper()
-	u, err := p.users.Create(context.Background(), "gql-outsider", "password123", domain.RoleUser)
+	u, err := p.users.Create(context.Background(), service.CreateUserParams{Username: "gql-outsider", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatal(err)
 	}

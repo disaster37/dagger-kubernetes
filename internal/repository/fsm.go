@@ -91,6 +91,15 @@ const (
 	// Image-cache TTL GC usage tracking (issue #84, ADR-079).
 	kindPutImageCacheUsage    // 57
 	kindDeleteImageCacheUsage // 58
+
+	// Per-run credential store and webhook delivery dedup (SEC-003/SEC-007),
+	// appended after every existing kind so persisted IDs never change.
+	kindUpsertScopedCredential         // 59
+	kindDeleteScopedCredentialsByRun   // 60
+	kindDeleteExpiredScopedCredentials // 61
+	kindPutWebhookDeliveryIfAbsent     // 62
+	kindCASWebhookDelivery             // 63
+	kindDeleteExpiredWebhookDeliveries // 64
 )
 
 // command is a single Raft log payload: a kind plus a JSON payload decoded by
@@ -143,6 +152,10 @@ type (
 		OAuthGroupIDs        []string    `json:"oauth_group_ids,omitempty"`
 		OAuthGroups          []string    `json:"oauth_groups,omitempty"`
 		OAuthAdmin           bool        `json:"oauth_admin,omitempty"`
+		AccountType          string      `json:"account_type,omitempty"`
+		ServiceScope         string      `json:"service_scope,omitempty"`
+		ServiceRepos         []string    `json:"service_repos,omitempty"`
+		AssignedOrgID        string      `json:"assigned_org_id,omitempty"`
 		DeactivatedAt        *time.Time  `json:"deactivated_at,omitempty"`
 		DisabledAt           *time.Time  `json:"disabled_at,omitempty"`
 		DeletedAt            *time.Time  `json:"deleted_at,omitempty"`
@@ -761,6 +774,10 @@ func (c *cmdUser) toDomain() *domain.User {
 		OAuthGroupIDs:        c.OAuthGroupIDs,
 		OAuthGroups:          c.OAuthGroups,
 		OAuthAdmin:           c.OAuthAdmin,
+		AccountType:          c.AccountType,
+		ServiceScope:         c.ServiceScope,
+		ServiceRepos:         c.ServiceRepos,
+		AssignedOrgID:        c.AssignedOrgID,
 		DeactivatedAt:        c.DeactivatedAt,
 		DisabledAt:           c.DisabledAt,
 		DeletedAt:            c.DeletedAt,
@@ -787,6 +804,10 @@ func cmdUserFrom(u *domain.User) *cmdUser {
 		OAuthGroupIDs:        u.OAuthGroupIDs,
 		OAuthGroups:          u.OAuthGroups,
 		OAuthAdmin:           u.OAuthAdmin,
+		AccountType:          u.AccountType,
+		ServiceScope:         u.ServiceScope,
+		ServiceRepos:         u.ServiceRepos,
+		AssignedOrgID:        u.AssignedOrgID,
 		DeactivatedAt:        u.DeactivatedAt,
 		DisabledAt:           u.DisabledAt,
 		DeletedAt:            u.DeletedAt,
@@ -877,6 +898,11 @@ type fsmState struct {
 	// imageCacheUsage holds the image-cache TTL GC usage records (issue #84,
 	// ADR-079), keyed by domain.ImageCacheUsageKey (mirrorID\x00repo\x00tag).
 	imageCacheUsage map[string]*domain.ImageCacheUsageEntry
+	// scopedCredentials holds per-run credentials keyed by token hash.
+	scopedCredentials map[string]*domain.ScopedCredential
+	// webhookDeliveries holds delivery-dedup records keyed by
+	// provider\x00sourceID\x00deliveryID.
+	webhookDeliveries map[string]*domain.WebhookDelivery
 
 	meta map[string]string
 
@@ -919,6 +945,8 @@ func newState() *fsmState {
 		githubOAuthStates:        make(map[string]*domain.GitHubOAuthState),
 		environments:             make(map[string]*domain.Environment),
 		checkRuns:                make(map[string]*domain.CheckRunRecord),
+		scopedCredentials:        make(map[string]*domain.ScopedCredential),
+		webhookDeliveries:        make(map[string]*domain.WebhookDelivery),
 		workflowDefs:             make(map[string]*domain.WorkflowDef),
 		workflowRuns:             make(map[string]*domain.WorkflowRun),
 		workflowCounters:         make(map[string]int64),
@@ -1048,6 +1076,22 @@ func (f *FSM) applyCommand(cmd *command) (interface{}, error) {
 	if cmd.Kind == kindSetMeta {
 		return nil, f.applySetMetaLocked(cmd)
 	}
+	// The legacy security format numbered the per-run credential and
+	// webhook-delivery kinds 57-62; the image-cache GC kinds took 57/58 in
+	// this line, and the security kinds
+	// moved to 59-64. Log entries written in the legacy format therefore
+	// collide with the new numbers and MUST be routed by payload shape before
+	// the current
+	// handlers (including the entity switch that owns kinds 59-64) see them,
+	// or a legacy scoped-credential upsert (kind 57, {"credential":…})
+	// would be stored as a zero-value image-cache usage entry and poison
+	// snapshots, and a legacy delivery record (kind 60, {"delivery":…})
+	// would be swallowed by the delete-by-run handler as a no-op. Legacy
+	// image-cache payloads ({"entry":…} / {"mirror_id":…}) carry none of the
+	// legacy markers and fall through untouched.
+	if err, handled := s.applyLegacySecurityCommand(cmd); handled {
+		return nil, err
+	}
 	if result, err, handled := s.applyEntityCommand(cmd); handled {
 		return result, err
 	}
@@ -1174,6 +1218,50 @@ func (s *fsmState) applyEntityCommand(cmd *command) (interface{}, error, bool) {
 			delete(s.checkRuns, p.ID)
 			return nil
 		}), true
+	case kindUpsertScopedCredential:
+		return nil, applyPayload(cmd, "scoped credential", func(p cmdScopedCredential) error {
+			return s.upsertScopedCredential(&p.Credential)
+		}), true
+	case kindDeleteScopedCredentialsByRun:
+		return nil, applyPayload(cmd, "delete scoped credentials", func(p cmdDeleteScopedCredential) error {
+			for hash, cred := range s.scopedCredentials {
+				if cred.RunID == p.RunID {
+					delete(s.scopedCredentials, hash)
+				}
+			}
+			return nil
+		}), true
+	case kindDeleteExpiredScopedCredentials:
+		var removed int
+		err := applyPayload(cmd, "delete expired scoped credentials", func(p cmdDeleteExpiredScopedCredential) error {
+			removed = s.deleteExpiredScopedCredentials(p.Now)
+			return nil
+		})
+		return removed, err, true
+	case kindPutWebhookDeliveryIfAbsent:
+		var stored bool
+		err := applyPayload(cmd, "webhook delivery", func(p cmdWebhookDelivery) error {
+			stored = s.putWebhookDeliveryIfAbsent(&p.Delivery)
+			return nil
+		})
+		return stored, err, true
+	case kindCASWebhookDelivery:
+		var (
+			applied bool
+			current *domain.WebhookDelivery
+		)
+		err := applyPayload(cmd, "webhook delivery cas", func(p cmdCASWebhookDelivery) error {
+			applied, current = s.casWebhookDelivery(p.Provider, p.SourceID, p.DeliveryID, p.Transition)
+			return nil
+		})
+		return webhookCASResult{applied: applied, current: current}, err, true
+	case kindDeleteExpiredWebhookDeliveries:
+		var removed int
+		err := applyPayload(cmd, "delete expired webhook deliveries", func(p cmdDeleteExpiredWebhookDelivery) error {
+			removed = s.deleteExpiredWebhookDeliveries(p.Now, p.Retention)
+			return nil
+		})
+		return removed, err, true
 	case kindSyncProjectWorkflowDefs:
 		return nil, applyPayload(cmd, "sync workflow defs", func(p cmdSyncProjectWorkflowDefs) error {
 			return s.syncProjectWorkflowDefs(p.OrgID, p.ProjectID, p.Defs)
@@ -1321,6 +1409,12 @@ func (s *fsmState) applyImageCacheUsageCommand(cmd *command) (error, bool) {
 	case kindPutImageCacheUsage:
 		return applyPayload(cmd, "put image cache usage", func(p cmdPutImageCacheUsage) error {
 			cp := p.Entry
+			// An entry with every key part empty is decode junk (e.g. a
+			// foreign payload that reached this handler); it must never be
+			// stored or it poisons snapshots and the GC index.
+			if cp.MirrorID == "" && cp.Repository == "" && cp.Tag == "" {
+				return domain.ErrValidation
+			}
 			s.imageCacheUsage[domain.ImageCacheUsageKey(cp.MirrorID, cp.Repository, cp.Tag)] = &cp
 			return nil
 		}), true
@@ -1332,6 +1426,96 @@ func (s *fsmState) applyImageCacheUsageCommand(cmd *command) (error, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// applyLegacySecurityCommand replays the six command kinds written in the
+// legacy security format, which numbered the security kinds 57-62 before the
+// image-cache GC kinds 57/58 were reintegrated and the security kinds moved to
+// 59-64. The numeric kinds are shared between the two releases, so this shim
+// disambiguates by the payload's top-level JSON keys — every legacy payload
+// shape is distinct from the current shape on the same kind:
+//
+//	kind | legacy semantics                  | legacy marker     | current semantics
+//	57   | upsert scoped credential           | "credential"      | put image-cache usage
+//	58   | delete scoped credentials by run   | "run_id"          | delete image-cache usage
+//	59   | delete expired scoped credentials  | "now"             | upsert scoped credential
+//	60   | put webhook delivery if absent     | "delivery"        | delete scoped credentials by run
+//	61   | CAS webhook delivery               | "delivery_id"     | delete expired scoped credentials
+//	62   | delete expired webhook deliveries  | "now"+"retention" | put webhook delivery if absent
+//
+// Kinds 63/64 never existed in the legacy format and need no shim. The shim only fires
+// on replay: the current format itself never writes a legacy shape, and every current
+// payload on kinds 57-62 lacks the legacy marker (verified pairwise above).
+//
+//nolint:gocyclo // fixed six-kind legacy dispatch table, not reducible logic
+func (s *fsmState) applyLegacySecurityCommand(cmd *command) (error, bool) {
+	if cmd.Kind < kindPutImageCacheUsage || cmd.Kind > kindPutWebhookDeliveryIfAbsent {
+		return nil, false
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(cmd.Data, &raw); err != nil || raw == nil {
+		return nil, false // not a JSON object: the current handler reports it
+	}
+	_, hasCredential := raw["credential"]
+	_, hasRunID := raw["run_id"]
+	_, hasNow := raw["now"]
+	_, hasDelivery := raw["delivery"]
+	_, hasDeliveryID := raw["delivery_id"]
+	_, hasRetention := raw["retention"]
+	switch cmd.Kind {
+	case kindPutImageCacheUsage: // 57
+		if !hasCredential {
+			return nil, false
+		}
+		return applyPayload(cmd, "legacy scoped credential", func(p cmdScopedCredential) error {
+			return s.upsertScopedCredential(&p.Credential)
+		}), true
+	case kindDeleteImageCacheUsage: // 58
+		if !hasRunID {
+			return nil, false
+		}
+		return applyPayload(cmd, "legacy delete scoped credentials", func(p cmdDeleteScopedCredential) error {
+			for hash, cred := range s.scopedCredentials {
+				if cred.RunID == p.RunID {
+					delete(s.scopedCredentials, hash)
+				}
+			}
+			return nil
+		}), true
+	case kindUpsertScopedCredential: // 59
+		if !hasNow || hasCredential {
+			return nil, false
+		}
+		return applyPayload(cmd, "legacy delete expired scoped credentials", func(p cmdDeleteExpiredScopedCredential) error {
+			s.deleteExpiredScopedCredentials(p.Now)
+			return nil
+		}), true
+	case kindDeleteScopedCredentialsByRun: // 60
+		if !hasDelivery {
+			return nil, false
+		}
+		return applyPayload(cmd, "legacy webhook delivery", func(p cmdWebhookDelivery) error {
+			s.putWebhookDeliveryIfAbsent(&p.Delivery)
+			return nil
+		}), true
+	case kindDeleteExpiredScopedCredentials: // 61
+		if !hasDeliveryID {
+			return nil, false
+		}
+		return applyPayload(cmd, "legacy webhook delivery cas", func(p cmdCASWebhookDelivery) error {
+			s.casWebhookDelivery(p.Provider, p.SourceID, p.DeliveryID, p.Transition)
+			return nil
+		}), true
+	case kindPutWebhookDeliveryIfAbsent: // 62
+		if !hasNow || !hasRetention {
+			return nil, false
+		}
+		return applyPayload(cmd, "legacy delete expired webhook deliveries", func(p cmdDeleteExpiredWebhookDelivery) error {
+			s.deleteExpiredWebhookDeliveries(p.Now, p.Retention)
+			return nil
+		}), true
+	}
+	return nil, false
 }
 
 // applySessionCommand handles the session-lease commands. The session state
@@ -2086,7 +2270,8 @@ func (s *fsmState) deleteOrgCascade(id string) error {
 	return nil
 }
 
-// removeOrgScopedStateLocked removes memberships, secrets, and the org token.
+// removeOrgScopedStateLocked removes memberships, secrets, and the org's
+// trusted engine token.
 func (s *fsmState) removeOrgScopedStateLocked(id string) {
 	for uid := range s.orgMembers[id] {
 		delete(s.orgMembersByUser[uid], id)
@@ -2102,7 +2287,7 @@ func (s *fsmState) removeOrgScopedStateLocked(id string) {
 		}
 	}
 	s.removeGitHubOrgScopedLocked(id)
-	s.deleteToken(fmt.Sprintf("org:%s", id))
+	s.deleteToken(fmt.Sprintf("engine:%s", id))
 }
 
 // defaultGroupInOrgLocked returns the org's "default" group.
@@ -3108,11 +3293,11 @@ func (s *fsmState) deleteProject(id string) error {
 // --- tokens -----------------------------------------------------------------
 
 func (s *fsmState) upsertToken(t *domain.APIToken) error {
-	// Org-scoped dag_<org>_ tokens use a synthetic "org:<orgID>" subject that
-	// has no users-table row. Validate the org exists instead of requiring a
-	// real user owner.
-	if strings.HasPrefix(t.UserID, "org:") {
-		orgID := strings.TrimPrefix(t.UserID, "org:")
+	// The trusted engine token (dge_) uses a synthetic "engine:<orgID>" subject
+	// that has no users-table row. Validate the org exists instead of requiring
+	// a real user owner.
+	if strings.HasPrefix(t.UserID, "engine:") {
+		orgID := strings.TrimPrefix(t.UserID, "engine:")
 		if _, ok := s.orgs[orgID]; !ok {
 			return fmt.Errorf("api token org %s: %w", orgID, domain.ErrNotFound)
 		}

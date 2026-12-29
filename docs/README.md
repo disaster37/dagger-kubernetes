@@ -39,7 +39,17 @@ cache-config env var, so none is emitted.
 - [Local image cache (Zot on-demand mirror)](#local-image-cache-zot-on-demand-mirror)
 - [Pipeline history retention](#pipeline-history-retention)
 - [Authentication](#authentication)
+- [Service accounts & run credentials](#service-accounts--run-credentials)
+  - [CI service account runbook](#ci-service-account-runbook)
+  - [Telemetry service account runbook](#telemetry-service-account-runbook)
+  - [GraphQL (`/query`) policy for machine credentials](#graphql-query-policy-for-machine-credentials)
+  - [Credential capability matrix](#credential-capability-matrix)
+  - [Token rotation](#token-rotation)
+  - [Migration and rollback warnings](#migration-and-rollback-warnings)
+  - [Functional restrictions in this release](#functional-restrictions-in-this-release)
 - [TLS & client certificates](#tls--client-certificates)
+  - [Internal-listener mTLS cutover (maintenance window)](#internal-listener-mtls-cutover-maintenance-window)
+- [Metrics endpoint authentication](#metrics-endpoint-authentication)
 - [Telemetry stack](#telemetry-stack)
 - [Pipeline UI](#pipeline-ui)
 - [CI integrations](#ci-integrations)
@@ -411,6 +421,15 @@ inline comments. The sections below summarise the most important ones.
 |                 | `forward_retry.total_budget`               | `5s`                                                     | Retry and local Raft catch-up budget; never bounds the final response-header wait. Must be `<= 30s`.                                         |
 |                 | `forward_retry.retry_after_seconds`        | `1`                                                      | `Retry-After` hint returned with 503/504 responses (0-60).                                                                                     |
 |                 | `forward_retry.response_header_timeout`    | `15m`                                                    | Bound on the follower→leader wait for response headers (transport-level, all attempts). Must be `> 0`, `<= 1h`, and `>= fleet.engine_wait_ready_timeout`. |
+|                 | `control_read_timeout` / `control_write_timeout` | `60s` / `60s` | Bound reading a control request and writing a response (SEC-004). `0` disables the bound. The read bound covers the TLS handshake plus the whole first request (the server framework only applies it from the second request on); the write bound applies to every response write to a stalled reader. Hijacked (WebSocket) connections manage their own deadlines. |
+|                 | `control_idle_timeout` / `control_keep_alive_timeout` | `120s` / `120s` | Idle keep-alive bound and TCP keep-alive interval on control connections (SEC-004). |
+|                 | `max_control_conns`                       | `4096`                                                   | Concurrent control-connection cap per control listener (public and internal, independent); an over-cap connection is closed immediately and counted (`dagger_kubernetes_control_connections_dropped_total`), and in-use slots are reported by `dagger_kubernetes_control_connections_in_use{listener=public\|internal}` (SEC-004). `0` disables the cap. Note: a scrape of the public `/metrics` endpoint is itself one public connection, so an idle pod reports `in_use{listener="public"} == 1` (the scrape itself), never `0`; the `== 0` assertion is observable only from a scrape of the internal listener (or as "exactly 1, not accumulating" across repeated public scrapes). |
+|                 | `metrics_require_auth`                    | `true`                                                   | Require the bearer token from `metrics_auth_token_file` on the public `/metrics` (SEC-005). The internal mTLS listener bypasses it. |
+|                 | `metrics_auth_token_file`                 | `""`                                                     | File holding the `/metrics` bearer token; re-read per request, constant-time compare. Required when auth is on (missing/empty → `503`). |
+|                 | `otel_ingest_per_account_rpm`             | `120`                                                    | OTLP ingest budget per account and repository (SEC-001); `429` when exceeded. |
+| `forge.github`  | `approval_tag`                            | `/dagger-approve`                                        | Fork PR comment tag that releases a held fork run (ADR-077). |
+| `checks`        | `webhook_dedup_retention`                 | `72h`                                                    | How long terminal webhook-delivery records are kept (SEC-007). |
+|                 | `webhook_dedup_processing_timeout`        | `5m`                                                     | A `received` delivery older than this is retryable (SEC-007). |
 | `auth.internal` | `enabled`                                 | `true`                                                   | Username/password + legacy-token auth. `false` = OAuth-only (requires `auth.oauth` fully configured); auth is always enforced.                |
 |                 | `tokens_file`                             | `/etc/dagger-kubernetes/tokens`                          | One token per line.                                                                                                                           |
 | `auth.oauth`    | `enabled`                                 | `false`                                                  | OAuth for UI login. Single active provider.                                                                                                   |
@@ -2683,6 +2702,199 @@ once after upgrading.
 
 ---
 
+## Service accounts & run credentials
+
+Every credential this platform issues is a least-privilege principal. Two
+org-wide credential classes were **removed** in this release: `dag_<org>_` org
+tokens (issuance, parsing, revocation routes, Connect reveal, dispatch use,
+telemetry provisioning) and the CI OIDC exchange (`POST /v1/oidc`). CI and
+telemetry integrations now authenticate as **service accounts** holding an
+ordinary `dct_` API token, and the supervisor itself mints short-lived
+**per-run credentials** for the runs it dispatches.
+
+Nothing distributes a credential automatically: a token leaves the API exactly
+once, to the caller that created it. `dge_` engine tokens exist only inside
+trusted engine pods and are never revealed by any API route or runbook.
+
+### CI service account runbook
+
+1. **Create the account** (admin only, `POST /api/v1/users`):
+
+   ```bash
+   curl -fsS -X POST "https://<control>/api/v1/users" \
+     -H "Authorization: Bearer <admin-token>" -H 'Content-Type: application/json' \
+     -d '{"username":"ci-acme-web","password":"<random>","role":"user",
+          "account_type":"service","service_scope":"ci","assigned_org_id":"acme"}'
+   ```
+
+   Validation is strict and denies by default: a service account must use
+   `role: user`, must carry an existing `assigned_org_id`, must not be linked to
+   an OAuth identity, and a `telemetry` scope additionally requires a non-empty
+   `service_repos` list. A human account may not carry a scope, repos or an
+   assigned org. `account_type` is immutable once created (create a new account
+   instead of converting).
+2. **Make it a member of the assigned org** (org admin,
+   `PUT /api/v1/orgs/acme/members` with
+   `{"username":"ci-acme-web","role":"member"}`). Any other org is rejected with
+   `400`. Membership is re-checked on **every** request, so removing it disables
+   the credential immediately (`401`).
+3. **Mint the token once**: `POST /api/v1/auth/login` with the account
+   credentials, then `POST /api/v1/tokens/me` with the returned access token.
+   The plaintext `dct_…` is returned exactly once — store it as the CI secret
+   `DAGGER_CLOUD_TOKEN`. The platform keeps only its hash.
+4. **Rotate / revoke**: `PUT /api/v1/tokens/me/regenerate` (authenticated with
+   the current `dct_`) or `DELETE /api/v1/tokens/me`; an admin can inspect
+   metadata with `GET /api/v1/users/:id/token` and revoke with
+   `DELETE /api/v1/users/:id/token`. Update the CI secret by hand afterwards.
+5. **Capabilities** (deny-default route allowlist): the reviewed CLI download
+   routes (`/api/v1/cli/versions/latest`, `/api/v1/cli/:version`,
+   `/api/v1/cli/ci-wrapper/latest`) and read-only GraphQL (`POST /query` under
+   the policy below) inside the assigned organization, plus the six token-lifecycle
+   self routes. Everything else is `403`: no approvals, no reruns, no deletes,
+   no GraphQL mutations, no admin or org management, no other organization, no
+   OTLP ingest. A service-account *JWT session* is restricted to the six
+   token-lifecycle routes — every data route requires the account's `dct_`.
+
+### Telemetry service account runbook
+
+1. Create the account as above with
+   `"service_scope":"telemetry","service_repos":["owner/repo"]` (one account per
+   repository, or an explicit list).
+2. Make it a member of the assigned org (step 2 above; same validation).
+3. Mint the `dct_` token (step 3 above) and place it **manually** as the forge
+   repository secret `DAGGER_TELEMETRY_TOKEN`. No automated path exists: the
+   telemetry provisioning route described in
+   [Git webhook CI use cases](#git-webhook-ci-use-cases-issue-91) writes only the
+   non-secret variables `DAGGER_KUBERNETES_URL` / `DAGGER_KUBERNETES_ORG` and
+   never calls the forge secrets API.
+4. Rotate/revoke with the same self-service and admin routes; update the forge
+   secret by hand.
+5. **Capabilities**: OTLP ingest only —
+   `POST /v1/traces`, `/v1/logs`, `/v1/metrics` — bound to the account's
+   organization and `service_repos`. Traces and logs are checked per batch
+   (`CIRepo`/`GitRemote` must match), metrics are checked through the
+   `X-Dagger-Repo` header; a mismatch or a missing header is `403`. Ingest is
+   rate-limited per account and repository
+   (`server.otel_ingest_per_account_rpm`, default `120`, `429` on exceed) on top
+   of the existing body-size and memory limits. Telemetry ingest writes **no**
+   cache events and creates **no** check attribution: the OTLP cache-write and
+   attribution paths are skipped for this credential class. `/query`,
+   `GET /v1/engine`, `POST /v1/engines`, artifacts, callbacks, approvals and
+   provisioning are denied.
+
+The generated workflow snippet exports OTLP only — the CLI stays local, and the
+remote-CI `dagger call` cloud flow is no longer offered to telemetry-mode
+repositories (see [functional restrictions](#functional-restrictions-in-this-release)):
+
+```yaml
+env:
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.DAGGER_KUBERNETES_URL }}
+  OTEL_EXPORTER_OTLP_HEADERS: "Authorization=Bearer ${{ secrets.DAGGER_TELEMETRY_TOKEN }},X-Dagger-Repo=${{ github.repository }}"
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+```
+
+### GraphQL (`/query`) policy for machine credentials
+
+Human JWT sessions and personal `dct_` tokens are unchanged: their existing
+resolver-side org checks stay authoritative. Every **machine** credential passes
+a gate that parses the request document and decides on the **operation type plus
+every root field selection** — never on the operation name. (`GetOrgCLINotice` is
+an operation *name*; its root selection is `org`, and `org` is what the gate
+evaluates.)
+
+- Allowed read-only root fields: `user`, `org` (including `cliNotice`), `trace`,
+  `traces`, `checks`, `moduleChecks`, `billingUsage`.
+- Refused: any mutation or subscription (`createQuickstartOrg`, `rerunChecks`,
+  `rerunLoad`, `updateOrgRepoSettings`, …), every org-wide integration field
+  (`sources`, `sourceRepositories`, `githubConnection`, `repoSettings`,
+  `getRepos`, `entireInstallation*`, `gitlab*`), an unparsable document, an
+  unknown operation name or an unknown fragment. Fail closed, `403`.
+- A **fork run credential** is additionally scoped resolver-side to its own run
+  and repository: `checks`/`moduleChecks` return only its own run, and trace
+  reads are limited to its own repository.
+- A **ci service account** is scoped to its assigned organization; a
+  **telemetry** service account never reaches `/query` (route allowlist).
+
+### Credential capability matrix
+
+| Credential / environment | Org data read | GraphQL other runs/repos | Trusted cache | Other-fork cache | Approve runs | Provision outside own scope |
+|---|---|---|---|---|---|---|
+| Human JWT / `dct_` | Yes (own orgs, resolver-checked) | Yes (own orgs) | Yes (own org ns) | n/a | Humans per role; machine creds never | Admins only, per role |
+| CI service account | Assigned org only (pinned + membership re-checked) | Read-allowlist only, assigned org | No | No | No | No |
+| Telemetry service account | No (ingest-only) | Denied `/query` | **No** (no cache ingest) | No | No | No (`/v1/engines` 403) |
+| Engine `dge_` (trusted pod) | No GraphQL | Denied `/query` | Yes (org ns — trusted) | No | No | No (`/v1/engines` denied) |
+| Run credential — trusted | Own run/repo callbacks | Read-allowlist only | Yes (org ns — trusted run) | No | No | Own scope only |
+| Run credential — fork | Own run only | Own-run/own-repo, resolver-enforced | **No** (`GET /v1/engine` denied; ALL OTLP routes denied) | **No** (cache disabled, credential-free pods) | No | Fork fleet only, own scope |
+| Fork engine pod | **No credential present** | **No credential present** | **No** (no remote cache configured) | **No** | No | No |
+
+Per-run credentials are not long-lived: the server keeps only the SHA-256 hash in
+the replicated store, the plaintext exists solely in the run's own job Secret
+(`DAGGER_RUN_TOKEN`, also used as the cloud bearer), it auto-expires, and the
+entry is deleted when the run reaches a terminal state. Fork-run credentials deny
+`GET /v1/engine` and **every** OTLP route (`/v1/traces`, `/v1/logs`,
+`/v1/metrics`) in `resolveIdentity`, before any handler runs — a denied fork
+request therefore has zero collector, live-stream, remote-cache, trace
+attribution or check attribution effect.
+
+### Token rotation
+
+| Credential | Rotation | Revocation |
+|---|---|---|
+| Service account `dct_` | `PUT /api/v1/tokens/me/regenerate` with the current token | `DELETE /api/v1/tokens/me` or admin `DELETE /api/v1/users/:id/token` |
+| Per-run credential | none needed (auto-expires, `timeout + 15m`) | deleted at terminal state; sweeper removes leftovers |
+| Engine `dge_` | `RevokeEngineToken` + `EnsureEngineToken`; pods pick it up at next provision | same |
+| Forge clone token | rotate at the forge provider; trusted runs read it at next dispatch | n/a (never present in fork pods) |
+| Human `dct_` / JWT | `PUT /api/v1/tokens/me`, re-login | `token_version` bump (ADR-045) |
+
+`dge_` requires no external secret rotation: it exists only inside trusted engine
+pods.
+
+### Migration and rollback warnings
+
+- **Revoke `dag_` tokens BEFORE upgrading**, with the **old** binary, for every
+  org (`DELETE /api/v1/orgs/:org/token`). That route no longer exists after the
+  upgrade; an unrevoked `dag_` bearer then fails closed (`401`) because no parse
+  branch remains.
+- **Do not restore `dag_` tokens on rollback.** Rolling back to a pre-release
+  binary re-enables the org-token routes, the OIDC exchange and the Connect org
+  reveal. If a rollback is unavoidable, re-revoke every org token immediately
+  afterwards, treat the window as an incident, and rotate the forge clone token
+  and any secret the old token could reach.
+- **Telemetry migration**: repositories provisioned before this release hold a
+  `DAGGER_KUBERNETES_TOKEN` Actions secret containing an old `dag_` org token.
+  Run `DELETE /api/v1/orgs/:org/github/repos/:owner/:repo/telemetry/provision`
+  (it deletes the legacy secret and the variables) or delete the secret at the
+  forge, then create telemetry service accounts as above. No automated flow ever
+  places a credential again.
+- **Raft kinds**: the delivery-dedup and per-run credential kinds were
+  renumbered (57-62 in the legacy security format → 59-64) when the image-cache
+  GC kinds 57/58 were reintegrated; the FSM carries a payload-shape
+  compatibility shim (`applyLegacySecurityCommand` in
+  `internal/repository/fsm.go`) so log entries written in the legacy format
+  replay with their original semantics, legacy image-cache entries decode
+  unchanged, and old binary snapshots restore fine.
+
+### Functional restrictions in this release
+
+- **Private forks fail fast**: a fork's public head repository is cloned
+  unauthenticated; a private fork cannot be cloned and the run fails instead of
+  receiving a credential.
+- **Fork remote cache and all fork OTLP ingest are disabled**: untrusted trace
+  IDs and repository attributes cannot be bound to the fork's own run.
+  **Expect to lose fork-run telemetry, including engine-originated telemetry.**
+- **OIDC exchange and `dag_` org tokens are gone**: CI moves to ci service
+  accounts (above).
+- **Fork pipelines never start automatically**: they require a verified PR
+  comment tag (see [Git webhook CI use cases](#git-webhook-ci-use-cases-issue-91)).
+- **Automatic telemetry token provisioning is gone**: admins place the token
+  manually; the remote-CI full-CLI flow is not offered for telemetry-mode repos.
+- **`/metrics` requires authentication by default**, and the internal control
+  listener requires mTLS with no optional mode.
+- **Trusted non-fork runs are unchanged**: org-namespace cache, trusted fleets,
+  org clone token.
+
+---
+
 ## TLS & client certificates
 
 The data plane is mTLS-only. The Supervisor:
@@ -2897,6 +3109,143 @@ For local dev (Docker compose) mTLS is relaxed; in Kubernetes the minting CA
 and Raft CA are auto-bootstrapped, and the server cert is either auto-issued
 (`embedded`) or cert-manager-managed — no manual certificate provisioning is
 required.
+
+---
+
+### Internal-listener mTLS cutover (maintenance window)
+
+The pod-to-pod internal control listener (`server.internal_control_addr`, port
+8082) now uses `tls.RequireAndVerifyClientCert` with the minting CA as the client
+CA on **both** listener paths — the static config and the dynamically rotated
+provider (`GetConfigForClient`). There is **no optional mode and no
+`internal_control_client_cert_mode` key**: this release deletes the toggle, the
+`optional` mode, the soak and the follow-up-removal step. The follower→leader
+forward hop presents a minting-CA leaf (`clientLeaf` in the rotator state), so the
+hop keeps working pod-to-pod; a cert-less dialer is rejected.
+
+**Availability impact, stated plainly:** a new required-mode leader rejects
+cert-less handshakes from old followers, and an old leader enforces nothing.
+There is no rolling-compatible mixed state — a mixed old/new cluster breaks the
+follower→leader forward hop (leader-pinned routes return `502`) while providing no
+enforcement.
+
+Cutover procedure:
+
+1. Pick a maintenance window; drain or announce the ingress for the duration.
+2. Perform a **coordinated full restart of every supervisor pod** on the new
+   release simultaneously (scale the StatefulSet to zero and back, or an
+   equivalent stop-the-world rollout). Do not roll one pod at a time.
+3. During the window the control plane is **unavailable**: control-plane writes
+   and leader-pinned routes fail, data-plane mTLS tunnels re-establish after the
+   pods return, and in-flight runs may fail and need a rerun.
+4. Post-cutover checks: a handshake without a client certificate is rejected; a
+   forward hop issued by a follower is accepted by the leader; a minting-CA leaf
+   from another CA is rejected; rotation swaps the client leaf without a restart.
+
+A fresh installation needs no cutover — every pod is already on the new release.
+The chart's default-deny `NetworkPolicy` is part of the same change and is
+always rendered for the supervisor (there is no optional mode). Ingress: raft
+`8081`, internal control `8082` and relay `8444` only from supervisor pods;
+control `8080` from same-namespace pods (kubelet probes included) or
+`networkPolicy.controlFrom` for an external ingress controller; data `8443` from
+any source unless narrowed via `networkPolicy.dataFrom`. Egress: supervisor
+peers, same-namespace destinations, DNS (UDP/TCP 53), the **Kubernetes API**
+(see below), and TCP `443` to `networkPolicy.egressCIDRs`. The policy can break
+flows that relied on flat networking — most commonly an external ingress
+controller reaching the control port — so configure `controlFrom` (and
+`dataFrom`/`egressCIDRs`) to match your cluster; extend the allowlists rather
+than expecting a disable key.
+
+### Kubernetes API egress on post-DNAT CNIs
+
+Some CNIs — kube-router among them — evaluate egress **after DNAT**. The
+supervisor reaches the kube-API through the cluster Service VIP
+(`<serviceCIDR>.1:443`); after DNAT the connection presents as
+`<node-or-endpoint-IP>:6443`, so an allowlist naming only TCP 443 rejects every
+**new** API connection. Long-lived established connections mask the defect for
+hours after a rollout; when they age out, the supervisor cannot bootstrap and
+CrashLoops. The chart therefore renders a dedicated kube-API egress rule with
+**both** ports:
+
+- `networkPolicy.apiServer.servicePort` (default `443`) — the API Service VIP
+  port;
+- `networkPolicy.apiServer.nodePort` (default `6443`) — the post-DNAT API
+  endpoint port;
+- `networkPolicy.apiServer.cidrs` (default `0.0.0.0/0`) — destination CIDRs.
+  The service CIDR and node CIDR are cluster-specific and cannot be hardcoded;
+  narrow them on a real cluster. An empty list **fails the render** instead of
+  silently dropping API egress.
+
+Only the kube-API needs this treatment: other in-cluster destinations (DNS,
+collector, registry mirrors, storage) resolve through Service VIPs whose
+post-DNAT destination is a pod IP that still matches the namespace/pod-selector
+rules, and external destinations (forge, registries, OIDC) are not DNATed.
+
+**Upgrading a cluster that applied an interim workaround:** service was restored
+by adding `networkPolicy.extraEgress` (TCP 6443 to the node CIDR) out of
+band. When this chart is in place, remove that `extraEgress` entry and set
+`networkPolicy.apiServer.cidrs` (to the service + node CIDRs, or keep the
+default) **in the same `helm upgrade`**: the NetworkPolicy object is replaced
+atomically, so there is no window without API egress and no duplicate 6443
+rule afterwards.
+
+**Chart-only upgrades without a pod restart:** two mechanisms keep a
+chart-only upgrade from rolling healthy supervisor pods. First, the generated
+`<fullname>-metrics-token` is reused from the live Secret across upgrades
+(`helm lookup`), so the token does not rotate. Second, the supervisor's
+`checksum/secret` annotation hashes the canonical **data** of the Secrets the
+chart renders (`dagger-kubernetes.secretChecksum`), not the raw template
+output of `secret.yaml` — so template whitespace can never change it. The
+metrics token is deliberately excluded from that digest because `/metrics`
+re-reads the token file on every request: rotating the token needs no pod
+restart, while real changes to any other rendered Secret (admin password,
+JWT, OAuth, S3, registry credentials, CA/TLS material) still roll the pods.
+
+**One-time exception for the first upgrade to this chart revision:** the
+previously deployed `checksum/secret` value was computed from the raw include
+output with a per-render `randAlphaNum` token, so it is not reproducible by any
+render — even a no-op upgrade changes the annotation once. The first `helm
+upgrade` to this revision therefore performs **one** rolling restart of the
+supervisor StatefulSet (the same restart every application upgrade performs);
+every later chart-only upgrade is restart-free. `helm upgrade --dry-run=server`
+against the live cluster is the authoritative pre-flight for the token-reuse
+path, because `helm template` performs no lookup.
+
+---
+
+## Metrics endpoint authentication
+
+`/metrics` requires a bearer token by default
+(`server.metrics_require_auth: true`; set it to `false` only for a deliberate
+dev/test opt-out). The token is read from
+`server.metrics_auth_token_file` **on every request**, so rotation needs no
+restart, and it is compared in constant time. If the file is missing, unreadable
+or empty while auth is required, **startup fails** with a configuration error;
+if the file disappears at runtime the endpoint answers `503` per request (with
+a warning log) instead of exposing metrics.
+
+- **Public listener**: `Authorization: Bearer <token>` → `200`; anything else →
+  `401`. A user or machine `dct_`/JWT bearer does **not** unlock `/metrics`.
+- **Internal listener bypass**: a request that arrives on the mTLS-enforced
+  internal listener is allowed without the token (the listener itself is
+  client-certificate authenticated from this release).
+- **Helm**: the chart creates a `<release>-metrics-token` Secret and mounts it
+  into the supervisor, wiring `server.metrics_auth_token_file`. Set
+  `supervisor.config.server.metricsAuthTokenSecret.name` (and `.key`, default
+  `token`) to manage the Secret yourself — the chart then neither generates nor
+  renders a plaintext token. The `ServiceMonitor` authenticates with
+  `authorization.credentialsFile`, which is a path **inside the Prometheus pod**:
+  mount the same Secret into Prometheus (for example
+  `prometheus.prometheusSpec.secrets: [<secret>]`) so it appears under
+  `/etc/prometheus/secrets/<secret>/<key>`. Scraping the internal listener is not
+  an option — it requires a client certificate that Prometheus cannot present.
+- `/metrics` still exposes deployment telemetry only (no user data); keep it off
+  the public internet at the network edge as well.
+
+The former raw VictoriaMetrics proxy (`GET /api/v1/metrics`) is **removed** —
+the route returns `404`. Use the trace-scoped engine metrics endpoint
+(`GET /api/v1/traces/:id/metrics`), which builds PromQL server-side under the
+trace-visibility rules (ADR-037 consultation note).
 
 ---
 
@@ -3385,15 +3734,36 @@ with `enrollment_mode`):
 | `workflows` | Webhook → run `.dagger/workflows/*.yaml`. A workflow with `checks: true` or a `call:` matching `checks`/`test` suppresses the separate checks dispatch (avoids double checks). |
 | `telemetry` | Nothing runs in dagger-kubernetes. Provision GitHub Actions secrets/vars so a GHA runner's Dagger CLI sends traces/logs/metrics here. |
 
-**Fork PR approval tag**: external fork PRs hold in `waiting_approval`. A user
-with write+ permission posts `/dagger-approve` (configurable via
-`forge.github.approval_tag`) as a PR comment to approve, bound to the head SHA.
+**Fork PR approval tag**: external fork PRs hold in `waiting_approval` and never
+start automatically. A user whose forge permission is in **`{admin, write}`**
+posts `/dagger-approve` (configurable via `forge.github.approval_tag`) as a
+comment **on the pull request**. `maintain` is deliberately **excluded**: a forge
+maintainer cannot start an untrusted fork pipeline. The approval binds to the
+**pull request number and the head SHA**:
+
+- a comment on another PR approves nothing (`approval_pr_mismatch`);
+- a new head SHA (a push on the PR) needs a new tag — the new record waits again;
+- replayed deliveries cannot release a run;
+- **REST approve/rerun are rejected for fork runs** (`403 fork runs require a
+  verified PR comment tag`), and machine credentials can never approve.
+
 `/dagger-approve include-secrets` requires BOTH GitHub repo `admin` permission
 AND the dagger org-admin role — the commenter's GitHub login is resolved to a
 local user (via `GET /users/{login}` → OAuth identity keyed by numeric ID) and
 their org membership role is checked. Any failure denies the whole tag (fail
 closed, never a silent downgrade). Verified via the GitHub collaborator
 permission API + payload `author_association` cross-check.
+
+**Fork run isolation**: an approved fork run is dispatched onto a dedicated
+credential-free fork fleet (`<org>-fork` scope). Fork pods get **no**
+`DAGGER_CLOUD_TOKEN`, **no** `remoteCache` section in `engine.json`, **no** engine
+token Secret, **no** forge/org clone token (the public head repo is cloned
+unauthenticated; a private fork fails fast) and **no** remote cache on any path
+(`GET /v1/engine` is denied). Fork remote cache and **all** fork OTLP ingest
+(`/v1/traces`, `/v1/logs`, `/v1/metrics`) are disabled: fork trace IDs and
+attributes cannot be bound to the fork's own run. Expect to lose fork-run
+telemetry, including engine-originated telemetry — that is the deliberate trade,
+not a misconfiguration.
 
 **Webhook rate limiting**: per-source (default 60/min) and per-org (default
 300/min) fixed 1-minute-window limits. Exceeding returns `429` with `Retry-After`.
@@ -3405,12 +3775,23 @@ and `mine` (`true`/`false`) query params. Server-side default hides
 `remote-ci` unless explicitly requested.
 
 **Telemetry provisioning** (use case 3, kill switch
-`forge.github.telemetry_provisioning_enabled`): 
-`POST /api/v1/orgs/:org/github/repos/:owner/:repo/telemetry/provision`
-provisions `DAGGER_KUBERNETES_TOKEN` (secret) + `DAGGER_KUBERNETES_URL` /
-`DAGGER_KUBERNETES_ORG` (variables) on the GitHub repo.
+`forge.github.telemetry_provisioning_enabled`):
+`POST /api/v1/orgs/:org/github/repos/:owner/:repo/telemetry/provision` writes
+**only the two non-secret variables** `DAGGER_KUBERNETES_URL` and
+`DAGGER_KUBERNETES_ORG`. It **mints no credential and never calls the GitHub
+Actions secrets API**. The repository authenticates with a manually placed
+telemetry service-account token — see
+[Telemetry service account runbook](#telemetry-service-account-runbook).
 
-See ADR-075, ADR-076, ADR-077 for design details.
+**Webhook delivery dedup**: every delivery gets a state machine record
+(`received → dispatched | ignored | failed → failed_permanent`). A redelivery of
+a terminal delivery is a no-op; a transient failure is retried at most three
+times; a `received` entry older than `checks.webhook_dedup_processing_timeout`
+(5m) is retryable; terminal entries are retained for
+`checks.webhook_dedup_retention` (72h). Dispatch is idempotent by job name, so a
+crash after dispatch never produces a second job.
+
+See ADR-075, ADR-076, ADR-077, ADR-080 for design details.
 
 ### GitHub Actions
 

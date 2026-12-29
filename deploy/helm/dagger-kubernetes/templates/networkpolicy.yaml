@@ -1,0 +1,147 @@
+{{- if .Values.supervisor.enabled }}
+{{- if not .Values.networkPolicy.apiServer.cidrs }}
+{{- fail "networkPolicy.apiServer.cidrs must list at least one CIDR (the Kubernetes API Service VIP and the post-DNAT API endpoint are cluster-specific; set them or keep the 0.0.0.0/0 default) — an empty list would silently drop supervisor egress to the kube-API" }}
+{{- end }}
+{{- /*
+SEC-006 / plan §9: default-deny NetworkPolicy for the supervisor pods. The
+mTLS requirement on the internal control listener is unchanged and remains
+the primary control; this policy is the network layer beneath it:
+
+  Ingress:
+    - raft (8081), internal control (8082) and the data relay (8444):
+      supervisor pods only. The relay joins the pod-to-pod rule because a
+      follower tunnels raw data-plane connections to the leader over it;
+      restricting it to supervisor pods is strictly tighter than the
+      pre-policy state, never looser.
+    - control (8080): ingress/gateway pods, the CI job pods that call back
+      from the same namespace, and the kubelet's node IP (liveness/readiness/
+      startup probes hit this port). Tighten networkPolicy.controlFrom to your
+      ingress namespace and node CIDR on an existing cluster.
+    - data (8443): exposure-specific — the mTLS client certificate is the real
+      control. networkPolicy.dataFrom defaults to "anywhere" and must be
+      narrowed for cluster-internal data planes.
+  Egress:
+    - supervisor peers on raft/internal/relay ports;
+    - any pod in the release namespace (telemetry collector, registry mirrors,
+      object storage, gateway);
+    - DNS (UDP/TCP 53) to kube-system (CoreDNS and NodeLocal DNSCache);
+    - the Kubernetes API on its Service VIP port AND the post-DNAT endpoint
+      port (kube-router evaluates egress after DNAT: the API Service
+      <VIP>:443 presents as <node-IP>:6443 — see networkPolicy.apiServer);
+    - TCP 443 to networkPolicy.egressCIDRs (forge API, external registries,
+      OIDC providers) — tighten the default 0.0.0.0/0 on an existing cluster.
+
+Everything else is denied. There is no optional mode: the policy is always
+rendered for the supervisor pods, and per the approved plan §9 no disable key
+exists. Clusters that need additional flows must extend the allowlists
+(controlFrom, dataFrom, egressCIDRs, extraIngress/extraEgress).
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "dagger-kubernetes.fullname" . }}-networkpolicy
+  namespace: {{ include "dagger-kubernetes.namespace" . }}
+  labels:
+    {{- include "dagger-kubernetes.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "dagger-kubernetes.supervisorSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Raft, internal control and data relay: supervisor replicas only.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "dagger-kubernetes.supervisorSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.raftPort }}
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.internalControlPort }}
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.relayPort }}
+    {{- with .Values.networkPolicy.extraInternalControlFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.networkPolicy.internalControlPort }}
+    {{- end }}
+    # Control plane: ingress/gateway + CI job pods + kubelet probes.
+    - from:
+        {{- toYaml .Values.networkPolicy.controlFrom | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.controlPort }}
+    # Data plane: exposure-specific (mTLS client certificates are enforced).
+    - from:
+        {{- toYaml .Values.networkPolicy.dataFrom | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.dataPort }}
+    {{- with .Values.networkPolicy.extraIngress }}
+    - {{- toYaml . | nindent 4 }}
+    {{- end }}
+  egress:
+    # Supervisor peers: raft, internal control and data relay.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "dagger-kubernetes.supervisorSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.raftPort }}
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.internalControlPort }}
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.relayPort }}
+    # Same-namespace dependencies: telemetry collector, registry mirrors,
+    # object storage, gateway.
+    - to:
+        - podSelector: {}
+    # DNS: CoreDNS / NodeLocal DNSCache both live in kube-system.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Kubernetes API egress, post-DNAT CNI-safe. The supervisor talks to the
+    # kube-API through the cluster Service VIP (e.g. <serviceCIDR>.1:443).
+    # CNIs that evaluate egress AFTER DNAT (kube-router and others) see the
+    # connection as <node-or-endpoint-IP>:6443, so an allowlist that names
+    # only TCP 443 silently kills every NEW API connection once established
+    # connections age out — the supervisor then cannot bootstrap and
+    # CrashLoops. Both the VIP port and the
+    # post-DNAT endpoint port are therefore allowed. On a pre-DNAT CNI the
+    # 6443 rule is unreachable for the VIP and merely allows the API
+    # endpoint directly if a deployment targets it.
+    - to:
+        {{- range .Values.networkPolicy.apiServer.cidrs }}
+        - ipBlock:
+            cidr: {{ quote . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.apiServer.servicePort }}
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.apiServer.nodePort }}
+    # Forge API, external registries and OIDC providers over HTTPS.
+    - to:
+        {{- range .Values.networkPolicy.egressCIDRs }}
+        - ipBlock:
+            cidr: {{ quote . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- with .Values.networkPolicy.extraEgress }}
+    - {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

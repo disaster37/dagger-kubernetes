@@ -108,6 +108,13 @@ func run(c *cli.Context) error {
 	// The pipeline-view base URL is server.public_url. config.Load already
 	// validated it as an absolute http(s) URL.
 
+	// SEC-005 (plan §8): metrics auth is required by default, so a missing,
+	// unreadable or empty token file is a startup error, not a runtime 503.
+	// Dev/test opts out explicitly with server.metrics_require_auth=false.
+	if err := handler.ValidateMetricsAuthStartup(cfg.Server.MetricsRequireAuth, cfg.Server.MetricsAuthTokenFile); err != nil {
+		return fmt.Errorf("metrics auth: %w", err)
+	}
+
 	// The k8s clientset is needed early: it selects the TLS provider
 	// (Secret-backed minting CA) and is reused for raft TLS auto-mode and the
 	// fleet provider below.
@@ -241,6 +248,7 @@ func run(c *cli.Context) error {
 	tokenRepo := repository.NewTokenRepo(raftStore)
 	traceMetaRepo := repository.NewTraceMetaRepo(raftStore)
 	checkRunRepo := repository.NewCheckRunRepo(raftStore)
+	scopedCredentialRepo := repository.NewScopedCredentialRepo(raftStore)
 	cloudGraphQL := repository.NewCloudGraphQL(userRepo, orgRepo, groupRepo, traceMetaRepo, checkRunRepo, cfg.GraphQL)
 
 	usersSvc := service.NewUserService(userRepo, groupRepo, logger)
@@ -249,6 +257,7 @@ func run(c *cli.Context) error {
 	tokensSvc := service.NewTokenService(tokenRepo, logger, tokenEncKey)
 	orgMetaStore := repository.NewMetaStore(raftStore)
 	orgsSvc := service.NewOrgService(orgRepo, groupRepo, tokensSvc, logger).
+		WithUsers(userRepo).
 		WithMetaStore(orgMetaStore).
 		WithFleetIsolation(cfg.Fleet.Isolation).
 		WithDefaultQuotas(cfg.Org.DefaultQuotas)
@@ -258,10 +267,6 @@ func run(c *cli.Context) error {
 	cloudGraphQL.WithOrgCreator(func(ctx context.Context, name, display string) (*domain.Org, error) {
 		return orgsSvc.Create(ctx, service.OrgInput{Name: name, DisplayName: display})
 	})
-	ciOIDCSvc := service.NewCIOIDCService(map[string]string{
-		"github": cfg.Checks.GitHubOIDCIssuer,
-		"gitlab": cfg.Checks.GitLabOIDCIssuer,
-	}, cfg.Checks.OIDCAudience, orgsSvc, projectsSvc, logger)
 
 	secretRepo := repository.NewSecretRepo(raftStore)
 	forgeSourceRepo := repository.NewForgeSourceRepo(raftStore)
@@ -337,6 +342,8 @@ func run(c *cli.Context) error {
 
 	authSvc := service.NewAuthService(usersSvc, groupRepo, tokensSvc, jwtSvc, legacyValidator, logger)
 	authSvc.SetOrgRepository(orgRepo)
+	authSvc.SetScopedCredentialRepository(scopedCredentialRepo)
+	authSvc.SetOrgMembership(orgsSvc)
 	usersSvc.SetOrgRepository(orgRepo)
 	deviceAuthSvc := service.NewDeviceAuthService(service.NewMemoryDeviceAuthStore(), usersSvc, groupRepo, jwtSvc, cfg.Auth.Device.CodeTTL, cfg.Auth.Device.PollInterval, logger)
 
@@ -565,15 +572,15 @@ func run(c *cli.Context) error {
 			// the internal listener's minting-CA leaf is only trusted by the
 			// supervisor's follower->leader relay.
 			kp.SetRemoteCache(remoteCacheBaseURL(cfg.Server.PublicURL, cfg.Server.InternalControlURL), "")
-			kp.SetOrgTokenProvider(func(ctx context.Context, orgID string) (string, error) {
-				return orgsSvc.EnsureToken(ctx, orgID)
+			kp.SetEngineTokenProvider(func(ctx context.Context, orgID string) (string, error) {
+				return orgsSvc.EnsureEngineToken(ctx, orgID)
 			})
 			orgsSvc.SetOnTokenChange(func(ctx context.Context, orgID, token string) {
 				if token == "" {
-					_ = kp.DeleteOrgTokenSecret(ctx, orgID)
+					_ = kp.DeleteEngineTokenSecret(ctx, orgID)
 					return
 				}
-				if err := kp.EnsureOrgTokenSecret(ctx, orgID, token); err != nil {
+				if err := kp.EnsureEngineTokenSecret(ctx, orgID, token); err != nil {
 					logger.WithError(err).WithField("org", orgID).Warn("sync engine token secret failed")
 				}
 			})
@@ -597,7 +604,8 @@ func run(c *cli.Context) error {
 		artifactStore, workflowRunner, secretSvc,
 		service.WorkflowServiceConfig{DefaultTimeout: cfg.Workflows.DefaultTimeout, MaxParallel: cfg.Workflows.MaxParallel},
 		logger,
-	).WithEnabled(cfg.Workflows.Enabled)
+	).WithEnabled(cfg.Workflows.Enabled).
+		WithScopedCredentials(scopedCredentialRepo, cfg.Workflows.DefaultTimeout)
 	checksSvc := service.NewChecksService(forgeSourceRepo, secretSvc, projectsSvc, orgsSvc, checkRunner, checkRunRepo, workflowSvc, forgeProviders, cfg.Server.PublicURL, cfg.Forge.WebhookSecret, logger).
 		WithEnabled(cfg.Checks.Enabled).
 		WithSilent(cfg.Checks.Silent).
@@ -614,9 +622,12 @@ func run(c *cli.Context) error {
 		)).
 		WithWorkflowDefs(workflowRepo).
 		WithGitHubAPI(githubClient).
-		WithApprovalTag(cfg.Forge.GitHub.ApprovalTag)
+		WithApprovalTag(cfg.Forge.GitHub.ApprovalTag).
+		WithDeliveries(repository.NewWebhookDeliveryRepo(raftStore)).
+		WithDedupWindow(cfg.Checks.WebhookDedupProcessingTimeout, cfg.Checks.WebhookDedupRetention).
+		WithScopedCredentials(scopedCredentialRepo, cfg.Checks.Timeout)
 	telemetryProvisioningSvc := service.NewTelemetryProvisioningService(
-		repoSettingRepo, forgeSourceRepo, secretSvc, orgsSvc, githubClient,
+		repoSettingRepo, forgeSourceRepo, secretSvc, githubClient,
 		cfg.Server.PublicURL, cfg.Forge.GitHub.TelemetryProvisioningEnabled, logger,
 	)
 	// Issue #91: leaving telemetry mode or unclaiming a repo deprovisions the
@@ -637,7 +648,7 @@ func run(c *cli.Context) error {
 	// Process-only liveness watchdog: a local Raft read that cannot complete
 	// means the raft goroutine/mutex is wedged and only a restart recovers.
 	progressWatchdog := startProgressWatchdog(ctx, cfg.Raft.LivezWatchdogInterval, raftStore.ProgressProbe, logger)
-	connectSvc := service.NewConnectService(cfg, versionResolver, tokensSvc, logger).WithOrgService(orgsSvc)
+	connectSvc := service.NewConnectService(cfg, versionResolver, tokensSvc, logger)
 
 	// Local image cache: admin list/prune of the configured Zot mirrors over
 	// their OCI Distribution v2 API (chart-rendered image_cache.mirrors). Only
@@ -714,32 +725,39 @@ func run(c *cli.Context) error {
 	}
 
 	server := handler.NewServer(&handler.ServerConfig{
-		ControlAddr:            cfg.Server.ControlAddr,
-		DataAddr:               cfg.Server.DataAddr,
-		DataHost:               cfg.Server.DataHost,
-		CollectorURL:           cfg.Telemetry.CollectorURL,
-		VictoriaURL:            cfg.Telemetry.VictoriaURL,
-		CertPath:               controlTLSCertPath,
-		KeyPath:                controlTLSKeyPath,
-		PipelineURL:            cfg.Server.PublicURL,
-		OTelMaxBodyBytes:       cfg.OTel.IngestMaxBodySize,
-		OTelMaxInflightBytes:   cfg.OTel.MaxInflightBytes,
-		MaxDataConns:           cfg.Server.MaxDataConns,
-		CLIIncludePrereleases:  cfg.CLI.IncludePrereleases,
-		InternalControlURL:     cfg.Server.InternalControlURL,
-		InternalDataHost:       cfg.Server.InternalDataHost,
-		FleetIsolation:         cfg.Fleet.Isolation,
-		ClusterDomain:          cfg.Raft.ClusterDomain,
-		GraphQLLogQueries:      cfg.GraphQL.LogQueries,
-		InternalTLSCert:        &internalTLS,
-		ControlTLSProvider:     controlTLSProvider,
-		DataTLSProvider:        dataTLSProvider,
-		InternalTLSProvider:    dynamicCA.InternalTLSProvider(),
-		ForwardTLSProvider:     dynamicCA.ForwardTLSProvider(),
-		ForwardRetry:           cfg.Server.ForwardRetry,
-		EngineWaitReadyTimeout: cfg.Fleet.EngineWaitReadyTimeout,
-		ProgressOK:             progressWatchdog.OK,
-		LivezWatchdogThreshold: cfg.Raft.LivezWatchdogThreshold,
+		ControlAddr:             cfg.Server.ControlAddr,
+		DataAddr:                cfg.Server.DataAddr,
+		DataHost:                cfg.Server.DataHost,
+		CollectorURL:            cfg.Telemetry.CollectorURL,
+		CertPath:                controlTLSCertPath,
+		KeyPath:                 controlTLSKeyPath,
+		PipelineURL:             cfg.Server.PublicURL,
+		OTelMaxBodyBytes:        cfg.OTel.IngestMaxBodySize,
+		OTelMaxInflightBytes:    cfg.OTel.MaxInflightBytes,
+		MaxDataConns:            cfg.Server.MaxDataConns,
+		ControlReadTimeout:      cfg.Server.ControlReadTimeout,
+		ControlWriteTimeout:     cfg.Server.ControlWriteTimeout,
+		ControlIdleTimeout:      cfg.Server.ControlIdleTimeout,
+		ControlKeepAliveTimeout: cfg.Server.ControlKeepAliveTimeout,
+		MaxControlConns:         cfg.Server.MaxControlConns,
+		MetricsRequireAuth:      cfg.Server.MetricsRequireAuth,
+		MetricsAuthTokenFile:    cfg.Server.MetricsAuthTokenFile,
+		OTelIngestPerAccountRPM: cfg.Server.OTelIngestPerAccountRPM,
+		CLIIncludePrereleases:   cfg.CLI.IncludePrereleases,
+		InternalControlURL:      cfg.Server.InternalControlURL,
+		InternalDataHost:        cfg.Server.InternalDataHost,
+		FleetIsolation:          cfg.Fleet.Isolation,
+		ClusterDomain:           cfg.Raft.ClusterDomain,
+		GraphQLLogQueries:       cfg.GraphQL.LogQueries,
+		InternalTLSCert:         &internalTLS,
+		ControlTLSProvider:      controlTLSProvider,
+		DataTLSProvider:         dataTLSProvider,
+		InternalTLSProvider:     dynamicCA.InternalTLSProvider(),
+		ForwardTLSProvider:      dynamicCA.ForwardTLSProvider(),
+		ForwardRetry:            cfg.Server.ForwardRetry,
+		EngineWaitReadyTimeout:  cfg.Fleet.EngineWaitReadyTimeout,
+		ProgressOK:              progressWatchdog.OK,
+		LivezWatchdogThreshold:  cfg.Raft.LivezWatchdogThreshold,
 	}, &handler.Deps{
 		Logger:                logger,
 		Metrics:               metrics,
@@ -758,7 +776,6 @@ func run(c *cli.Context) error {
 		Projects:              projectsSvc,
 		Orgs:                  orgsSvc,
 		DeviceAuth:            deviceAuthSvc,
-		CIOIDC:                ciOIDCSvc,
 		CloudGraphQL:          cloudGraphQL,
 		OTLPStream:            otlpStreamSvc,
 		RemoteCache:           remoteCacheSvc,
@@ -815,7 +832,10 @@ func run(c *cli.Context) error {
 	go otlpStreamSvc.Start(ctx)
 	if cfg.Checks.Enabled {
 		go checksSvc.StartReconciler(ctx, raftStore.IsLeader)
+		// Webhook delivery dedup records expire on the leader (SEC-007).
+		go checksSvc.StartDeliverySweeper(ctx, raftStore.IsLeader)
 	}
+	go sweepExpiredRunCredentials(ctx, scopedCredentialRepo, raftStore.IsLeader, logger)
 	go githubIntegrationSvc.StartWebhookReconciler(ctx)
 	if remoteCacheSvc != nil {
 		go remoteCacheSvc.Start(ctx, raftStore.IsLeader)
@@ -1329,7 +1349,7 @@ func bootstrapAdmin(ctx context.Context, cfg *domain.Config, users *service.User
 		}
 	}
 
-	if _, err := users.Create(ctx, username, password, domain.RoleAdmin); err != nil {
+	if _, err := users.Create(ctx, service.CreateUserParams{Username: username, Password: password, Role: domain.RoleAdmin}); err != nil {
 		// This node never created the user: its generated password (and the
 		// file just written) is not the one in effect — drop the stale copy
 		// so only the creator pod holds a recovery file.
@@ -1446,6 +1466,7 @@ func runMigrateTokens(c *cli.Context) error {
 	tokensSvc := service.NewTokenService(tokenRepo, logger, tokenEncKey)
 	orgMetaStore := repository.NewMetaStore(raftStore)
 	orgsSvc := service.NewOrgService(orgRepo, groupRepo, tokensSvc, logger).
+		WithUsers(userRepo).
 		WithMetaStore(orgMetaStore).
 		WithFleetIsolation(cfg.Fleet.Isolation).
 		WithDefaultQuotas(cfg.Org.DefaultQuotas)
@@ -2141,4 +2162,30 @@ func parseTolerations(raw []string) []corev1.Toleration {
 		tols = append(tols, tol)
 	}
 	return tols
+}
+
+// sweepExpiredRunCredentials deletes expired per-run credentials on the leader
+// so the replicated store stays bounded (SEC-001). Expired entries never
+// resolve even before they are deleted.
+func sweepExpiredRunCredentials(ctx context.Context, repo domain.ScopedCredentialRepository, isLeader func() bool, logger *logrus.Logger) {
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			if isLeader != nil && !isLeader() {
+				continue
+			}
+			removed, err := repo.DeleteExpired(ctx, now.UTC())
+			if err != nil {
+				logger.WithError(err).Warn("expired run credential sweep failed")
+				continue
+			}
+			if removed > 0 {
+				logger.WithField("removed", removed).Info("expired run credentials purged")
+			}
+		}
+	}
 }

@@ -1,5 +1,16 @@
 # ADR-009: Clean Architecture Layering
 
+> **Revision (2026-12-28, ADR-080 / SEC-001..003):** the layering is unchanged,
+> but the credential model moved inside it: `internal/domain` owns the
+> `Identity`/`ScopedCredential`/service-account types, `internal/service` owns
+> resolution and minting (`AuthService.Resolve`, `mintRunCredential`,
+> `EnsureEngineToken`), `internal/repository` persists the hashed per-run
+> credentials in the replicated store and renders credential-free fork pods.
+> Route allowlists are enforced in `internal/handler` (`machineRouteDenied`).
+> Machine credentials (run credentials, engine `dge_`, service accounts) can
+> never approve a run.
+
+
 **Status:** Accepted · **Date:** 2026-08-09 · **Author:** platform team
 
 ## Context

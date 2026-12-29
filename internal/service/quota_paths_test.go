@@ -348,19 +348,20 @@ func TestQuotaEngineAccessErrorPaths(t *testing.T) {
 	groups.perOrgErr = nil
 	groups.perOrg = []*domain.Group{{ID: "g1", OrgID: "acme", AgentAvailable: true}}
 	groups.groups = []*domain.Group{{ID: "g1", OrgID: "acme", AgentAvailable: true}}
-	orgToken := &domain.Identity{UserID: "org:acme", OrgID: "acme"}
-	// No per-user groups, but the org token may use every org group.
-	if _, err := q.CheckEngineAccess(ctx, "acme", orgToken); err != nil {
-		t.Fatalf("org token = %v", err)
+	machine := machineIdentity()
+	// No per-user groups, but an org-pinned machine credential may use every
+	// org group.
+	if _, err := q.CheckEngineAccess(ctx, "acme", machine); err != nil {
+		t.Fatalf("service account = %v", err)
 	}
 
 	groups.perOrg = nil
 	groups.groups = nil
-	if _, err := q.CheckEngineAccess(ctx, "acme", orgToken); err != nil {
-		t.Fatalf("fresh org token = %v", err)
+	if _, err := q.CheckEngineAccess(ctx, "acme", machine); err != nil {
+		t.Fatalf("fresh org service account = %v", err)
 	}
 	groups.listErr = errors.New("boom")
-	if _, err := q.CheckEngineAccess(ctx, "acme", orgToken); err == nil {
+	if _, err := q.CheckEngineAccess(ctx, "acme", machine); err == nil {
 		t.Fatal("expected org group list error")
 	}
 	groups.listErr = nil

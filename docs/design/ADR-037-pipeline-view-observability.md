@@ -1,5 +1,13 @@
 # ADR-037: Pipeline-view observability — internal-span filtering, service detection, exec logs, and trace-scoped engine metrics
 
+> **Revision (2026-12-28, ADR-080 / SEC-002):** the raw `/api/v1/metrics`
+> VictoriaMetrics proxy documented below is **removed**. It was an
+> unauthenticated-by-proxy, unscoped path over the metrics backend. Trace-scoped
+> engine metrics are served by `GET /api/v1/traces/:id/metrics`, which builds
+> PromQL server-side under the trace-visibility authorization rules (D4). No
+> generic metrics proxy route exists.
+
+
 - **Status:** accepted
 - **Date:** 2026-09-17
 - **Deciders:** dagger-kubernetes maintainers

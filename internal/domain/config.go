@@ -67,6 +67,27 @@ type ServerConfig struct {
 	// InternalDataHost is the in-cluster data-plane host returned to
 	// in-cluster engine/runner callers (e.g. <release>-data.<ns>.svc:8443).
 	InternalDataHost string `mapstructure:"internal_data_host"`
+	// ControlReadTimeout bounds reading a control-plane request (SEC-004).
+	ControlReadTimeout time.Duration `mapstructure:"control_read_timeout"`
+	// ControlWriteTimeout bounds writing a control-plane response (SEC-004).
+	ControlWriteTimeout time.Duration `mapstructure:"control_write_timeout"`
+	// ControlIdleTimeout bounds an idle keep-alive control connection (SEC-004).
+	ControlIdleTimeout time.Duration `mapstructure:"control_idle_timeout"`
+	// ControlKeepAliveTimeout bounds the interval between TCP keep-alives on
+	// control connections (SEC-004).
+	ControlKeepAliveTimeout time.Duration `mapstructure:"control_keep_alive_timeout"`
+	// MaxControlConns bounds concurrent control-plane connections (SEC-004).
+	MaxControlConns int `mapstructure:"max_control_conns"`
+	// MetricsRequireAuth requires a bearer token on the public /metrics
+	// endpoint (SEC-005). In-cluster scrapers on the internal listener bypass
+	// it.
+	MetricsRequireAuth bool `mapstructure:"metrics_require_auth"`
+	// MetricsAuthTokenFile is the file holding the bearer token accepted by
+	// /metrics; it is re-read per request so rotations need no restart.
+	MetricsAuthTokenFile string `mapstructure:"metrics_auth_token_file"`
+	// OTelIngestPerAccountRPM bounds OTLP ingest requests per account and
+	// repository (SEC-001).
+	OTelIngestPerAccountRPM int `mapstructure:"otel_ingest_per_account_rpm"`
 	// ForwardRetry bounds the follower->leader forward retry policy (P2-7).
 	ForwardRetry ForwardRetryConfig `mapstructure:"forward_retry"`
 }
@@ -720,12 +741,13 @@ type ChecksConfig struct {
 	JobImagePullSecrets []string `mapstructure:"job_image_pull_secrets"`
 	// Timeout bounds a single check-run Job.
 	Timeout time.Duration `mapstructure:"timeout"`
-	// GitHubOIDCIssuer is the GitHub Actions OIDC issuer URL.
-	GitHubOIDCIssuer string `mapstructure:"github_oidc_issuer"`
-	// GitLabOIDCIssuer is the default GitLab CI OIDC issuer URL.
-	GitLabOIDCIssuer string `mapstructure:"gitlab_oidc_issuer"`
-	// OIDCAudience is the expected audience of CI OIDC ID tokens.
-	OIDCAudience string `mapstructure:"oidc_audience"`
+	// WebhookDedupProcessingTimeout bounds how long a delivery may stay in
+	// the processing state before the sweeper considers it stale and retries
+	// it (SEC-007).
+	WebhookDedupProcessingTimeout time.Duration `mapstructure:"webhook_dedup_processing_timeout"`
+	// WebhookDedupRetention bounds how long a terminal delivery record is
+	// retained for duplicate suppression (SEC-007).
+	WebhookDedupRetention time.Duration `mapstructure:"webhook_dedup_retention"`
 	// Silent runs check-runner CLI invocations with --silent. Engines/CLIs
 	// >= v0.21.8 then skip the per-session frontend telemetry DB (much lower
 	// memory for concurrent runs). Older CLIs still get the flag, which they

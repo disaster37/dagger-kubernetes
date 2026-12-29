@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -114,29 +115,31 @@ func TestCheckRunTestsVisibility(t *testing.T) {
 		t.Fatalf("trace tests = %+v body=%s", trace.Tests, traceBody)
 	}
 
-	// A missing trace identity is not an error and yields no tests. Removing
-	// the stored id and the trace_meta row makes the backfill inert, and the
-	// payload's trace_id is ignored.
-	checkRepo := repository.NewCheckRunRepo(srv.store)
-	stored, err := checkRepo.Get(context.Background(), runID)
-	if err != nil {
-		t.Fatalf("read stored run: %v", err)
-	}
-	stored.Checks[0].TraceID = ""
-	if err := checkRepo.Upsert(context.Background(), stored); err != nil {
-		t.Fatalf("clear stored trace id: %v", err)
-	}
-	if err := traceMeta.Delete(context.Background(), traceID); err != nil {
-		t.Fatalf("delete trace_meta: %v", err)
-	}
+	// A missing trace identity is not an error and yields no tests. A fresh
+	// run proves it: no stored trace id, no trace_meta row, and the payload's
+	// trace_id is ignored in favour of the (absent) server-side identity.
+	// The earlier run is terminal: per the per-run credential model a
+	// terminal record can no longer be mutated through any callback auth
+	// path, so the post-terminal rejection is pinned below instead.
 	srv.traces.set(&domain.TraceInfo{TraceID: "other", RootSpan: &domain.SpanNode{SpanID: "r", Status: "success"}})
-	if resp, body := srv.doWithRunToken(t, fmt.Sprintf("/api/v1/checks/runs/%s/complete", runID), map[string]any{ //nolint:bodyclose // doWithRunToken closes the body
+	secondRunID, secondToken := seedPushRun(t, srv, runner, "def456")
+	if resp, body := srv.doWithRunToken(t, fmt.Sprintf("/api/v1/checks/runs/%s/complete", secondRunID), map[string]any{ //nolint:bodyclose // doWithRunToken closes the body
 		"checks": []map[string]any{{"name": "go", "state": "success", "trace_id": "absent"}},
-	}, runToken); resp.StatusCode != http.StatusOK {
+	}, secondToken); resp.StatusCode != http.StatusOK {
 		t.Fatalf("complete status = %d body=%s", resp.StatusCode, body)
 	}
+	// The first run's terminal record rejects a second complete even through
+	// the identity+run-token fallback: the callback-token hash is cleared
+	// when the run reached its terminal state.
+	if resp, body := srv.doWithRunToken(t, fmt.Sprintf("/api/v1/checks/runs/%s/complete", runID), map[string]any{ //nolint:bodyclose // doWithRunToken closes the body
+		"checks": []map[string]any{{"name": "go", "state": "success"}},
+	}, runToken); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("post-terminal complete status = %d, want 403", resp.StatusCode)
+	} else if !bytes.Contains(body, []byte("invalid run token")) {
+		t.Fatalf("post-terminal complete body = %s, want invalid run token", body)
+	}
 	time.Sleep(50 * time.Millisecond)
-	_, body = srv.do(t, http.MethodGet, fmt.Sprintf("/api/v1/checks/runs/%s", runID), nil) //nolint:bodyclose // do closes the body
+	_, body = srv.do(t, http.MethodGet, fmt.Sprintf("/api/v1/checks/runs/%s", secondRunID), nil) //nolint:bodyclose // do closes the body
 	record = domain.CheckRunRecord{}
 	if err := json.Unmarshal(body, &record); err != nil {
 		t.Fatal(err)

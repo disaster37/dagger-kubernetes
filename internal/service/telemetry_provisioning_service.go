@@ -12,21 +12,29 @@ import (
 	"github.com/disaster/dagger-kubernetes/internal/domain"
 )
 
-// Telemetry provisioning env/secret names (issue #91, D5).
+// Telemetry provisioning variable names (issue #91, D5). Only non-secret
+// variables are provisioned: no credential is ever minted or distributed by
+// this service (SEC-001). Operators place the telemetry service-account token
+// manually as the forge-side Actions secret DAGGER_TELEMETRY_TOKEN.
 const (
-	TelemetrySecretToken = "DAGGER_KUBERNETES_TOKEN" // #nosec G101 -- env var NAME, not a credential value
-	TelemetryVarURL      = "DAGGER_KUBERNETES_URL"
-	TelemetryVarOrg      = "DAGGER_KUBERNETES_ORG"
+	TelemetryVarURL = "DAGGER_KUBERNETES_URL"
+	TelemetryVarOrg = "DAGGER_KUBERNETES_ORG"
+	// TelemetryRepoHeaderEnv is the env var carrying the canonical repo slug
+	// sent as the X-Dagger-Repo ingest binding header.
+	TelemetryRepoHeaderEnv = "DAGGER_TELEMETRY_REPO"
+	// TelemetryTokenSecretEnv is the NAME of the manually managed forge secret
+	// holding the telemetry service account's dct_ token.
+	TelemetryTokenSecretEnv = "DAGGER_TELEMETRY_TOKEN" // #nosec G101 -- env var NAME, not a credential value
 )
 
-// TelemetryProvisioningService provisions GitHub Actions secrets/variables on
-// enrolled telemetry-mode repos so remote-CI traces/logs/metrics flow to
-// dagger-kubernetes out of the box (issue #91 use case 3, D4/D5).
+// TelemetryProvisioningService provisions GitHub Actions variables on enrolled
+// telemetry-mode repos so remote-CI traces/logs/metrics flow to
+// dagger-kubernetes (issue #91 use case 3, D4/D5). Credentials are never
+// provisioned automatically.
 type TelemetryProvisioningService struct {
 	repoSettings domain.RepoSettingRepository
 	sources      domain.ForgeSourceRepository
 	secrets      *SecretService
-	orgs         *OrgService
 	github       domain.GitHubActionsAPI
 	publicURL    string
 	enabled      bool
@@ -38,7 +46,6 @@ func NewTelemetryProvisioningService(
 	repoSettings domain.RepoSettingRepository,
 	sources domain.ForgeSourceRepository,
 	secrets *SecretService,
-	orgs *OrgService,
 	github domain.GitHubActionsAPI,
 	publicURL string,
 	enabled bool,
@@ -48,7 +55,6 @@ func NewTelemetryProvisioningService(
 		repoSettings: repoSettings,
 		sources:      sources,
 		secrets:      secrets,
-		orgs:         orgs,
 		github:       github,
 		publicURL:    publicURL,
 		enabled:      enabled,
@@ -56,8 +62,10 @@ func NewTelemetryProvisioningService(
 	}
 }
 
-// Provision provisions the GitHub Actions secret + variables on the repo.
-// Idempotent: re-running retries only missing items (PUT/PATCH semantics).
+// Provision provisions the non-secret GitHub Actions variables on the repo.
+// Idempotent: re-running retries only missing items (PATCH semantics). No
+// credential is minted or written: the telemetry service-account token is
+// placed manually by the operator (SEC-001, decision 3).
 func (s *TelemetryProvisioningService) Provision(ctx context.Context, orgID, canonicalRepo, provisionedBy string) (*domain.TelemetryProvisioningStatus, error) {
 	if !s.enabled {
 		return nil, domain.ErrTelemetryProvisioningDisabled
@@ -77,10 +85,6 @@ func (s *TelemetryProvisioningService) Provision(ctx context.Context, orgID, can
 	if err != nil {
 		return nil, fmt.Errorf("open forge token: %w", err)
 	}
-	orgToken, err := s.orgs.EnsureToken(ctx, orgID)
-	if err != nil {
-		return nil, fmt.Errorf("ensure org token: %w", err)
-	}
 	owner, repo := splitOwnerRepo(setting.Repo)
 	if owner == "" || repo == "" {
 		return nil, fmt.Errorf("%w: invalid repo slug %q", domain.ErrValidation, setting.Repo)
@@ -95,23 +99,7 @@ func (s *TelemetryProvisioningService) Provision(ctx context.Context, orgID, can
 		status.VariablesProvisioned = existing.VariablesProvisioned
 	}
 
-	// Step 1: fetch the repo's Actions public key.
-	key, err := s.github.GetActionsPublicKey(ctx, apiBase, token, owner, repo)
-	if err != nil {
-		status.LastError = fmt.Sprintf("get actions public key: %v", err)
-		_ = s.persistStatus(ctx, orgID, canonicalRepo, status) // best-effort: the provisioning error is the primary signal
-		return status, fmt.Errorf("get actions public key: %w", err)
-	}
-
-	// Step 2: provision the DAGGER_KUBERNETES_TOKEN secret.
-	if err := s.github.PutActionsSecret(ctx, apiBase, token, owner, repo, TelemetrySecretToken, orgToken, key); err != nil {
-		status.LastError = fmt.Sprintf("put secret %s: %v", TelemetrySecretToken, err)
-		_ = s.persistStatus(ctx, orgID, canonicalRepo, status) // best-effort: the provisioning error is the primary signal
-		return status, fmt.Errorf("put secret %s: %w", TelemetrySecretToken, err)
-	}
-	status.SecretsProvisioned = []string{TelemetrySecretToken}
-
-	// Step 3: provision the variables (create, fall back to update on conflict).
+	// Provision the variables (create, fall back to update on conflict).
 	vars := map[string]string{
 		TelemetryVarURL: s.publicURL,
 		TelemetryVarOrg: orgID,
@@ -203,7 +191,11 @@ func (s *TelemetryProvisioningService) Status(ctx context.Context, orgID, canoni
 	return setting.TelemetryProvisioning, nil
 }
 
-// GenerateWorkflowSnippet returns a ready-to-commit .github/workflows/dagger-telemetry.yaml.
+// GenerateWorkflowSnippet returns a ready-to-commit
+// .github/workflows/dagger-telemetry.yaml. It exports OTLP only: the CLI stays
+// local and no remote-CI cloud flow is offered to telemetry-mode repos
+// (SEC-001). The bearer token is the manually managed forge secret
+// DAGGER_TELEMETRY_TOKEN bound to the repo's telemetry service account.
 func (s *TelemetryProvisioningService) GenerateWorkflowSnippet(ctx context.Context, orgID, canonicalRepo string) (string, error) {
 	setting, err := s.repoSettings.Get(ctx, orgID, canonicalRepo)
 	if err != nil {
@@ -225,14 +217,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Dagger CLI
         run: curl -fsSL https://dl.dagger.io/dagger/install.sh | BIN_DIR=/usr/local/bin sh
+      # OTLP export only. DAGGER_TELEMETRY_TOKEN must be created manually in the
+      # repository settings and holds the telemetry service account's dct_
+      # token; it is never provisioned by the supervisor.
       - name: Run Dagger pipeline
         env:
-          DAGGER_CLOUD_URL: ${{ vars.%s }}
-          DAGGER_CLOUD_TOKEN: ${{ secrets.%s }}
-          DAGGER_ORG: ${{ vars.%s }}
-          _EXPERIMENTAL_DAGGER_RUNNER_HOST: dagger-cloud://self
-        run: dagger call -m . <pipeline-target>
-`, TelemetryVarURL, TelemetrySecretToken, TelemetryVarOrg), nil
+          OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.%s }}
+          OTEL_EXPORTER_OTLP_HEADERS: "Authorization=Bearer ${{ secrets.%s }},X-Dagger-Repo=${{ github.repository }}"
+          OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+        run: dagger run -- dotenv-required false dagger call <pipeline-target>
+`, TelemetryVarURL, TelemetryTokenSecretEnv), nil
 }
 
 // persistStatus writes the provisioning status back to the RepoSetting.

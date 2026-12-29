@@ -2,6 +2,8 @@ package helm_test
 
 import (
 	"bytes"
+	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -1381,5 +1383,558 @@ func TestRenderedSupervisorGomemlimitRejectsInvalidUnit(t *testing.T) {
 				t.Fatalf("GOMEMLIMIT = %q (rendered=%v), want %q", got, ok, value)
 			}
 		})
+	}
+}
+
+// findSupervisorNetworkPolicy picks the supervisor NetworkPolicy by its
+// chart-issued name (dependency charts also render NetworkPolicies).
+func findSupervisorNetworkPolicy(t *testing.T, docs []map[string]any) map[string]any {
+	t.Helper()
+	for _, doc := range docs {
+		if doc["kind"] != "NetworkPolicy" {
+			continue
+		}
+		if strings.HasSuffix(fmt.Sprint(nested(doc, "metadata", "name")), "-networkpolicy") {
+			return doc
+		}
+	}
+	t.Fatal("supervisor NetworkPolicy not rendered")
+	return nil
+}
+
+// networkPolicyRuleByPort returns the (first) ingress or egress rule whose
+// ports list the given TCP port, or nil when no rule covers it — the
+// default-deny assertion: an uncovered port is denied.
+func networkPolicyRuleByPort(policy map[string]any, direction string, port float64) map[string]any {
+	rules, _ := nested(policy, "spec", direction).([]any)
+	for _, raw := range rules {
+		rule, _ := raw.(map[string]any)
+		if rule == nil {
+			continue
+		}
+		ports, _ := rule["ports"].([]any)
+		for _, rawPort := range ports {
+			p, _ := rawPort.(map[string]any)
+			if p == nil || p["protocol"] != "TCP" {
+				continue
+			}
+			if got, _ := p["port"].(float64); got == port {
+				return rule
+			}
+		}
+	}
+	return nil
+}
+
+// networkPolicyRuleByExactTCPPorts returns the first rule whose TCP port set
+// is EXACTLY ports (order-insensitive). It distinguishes rules that share a
+// port — the kube-API rule (443+6443) and the forge HTTPS rule (443 only).
+//
+//nolint:unparam // direction mirrors networkPolicyRuleByPort; only egress rules share ports today
+func networkPolicyRuleByExactTCPPorts(policy map[string]any, direction string, ports ...float64) map[string]any {
+	want := map[float64]bool{}
+	for _, p := range ports {
+		want[p] = true
+	}
+	rules, _ := nested(policy, "spec", direction).([]any)
+	for _, raw := range rules {
+		rule, _ := raw.(map[string]any)
+		if rule == nil {
+			continue
+		}
+		rawPorts, _ := rule["ports"].([]any)
+		gotTCP := map[float64]bool{}
+		other := false
+		for _, rawPort := range rawPorts {
+			p, _ := rawPort.(map[string]any)
+			if p == nil {
+				other = true
+				continue
+			}
+			if proto, _ := p["protocol"].(string); proto != "TCP" {
+				other = true
+				continue
+			}
+			got, _ := p["port"].(float64)
+			gotTCP[got] = true
+		}
+		if other || len(gotTCP) != len(want) {
+			continue
+		}
+		match := true
+		for p := range want {
+			if !gotTCP[p] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return rule
+		}
+	}
+	return nil
+}
+
+// rulePeers flattens a rule's from/to peer list for structural assertions.
+func rulePeers(rule map[string]any, key string) []map[string]any {
+	out := []map[string]any{}
+	raws, _ := rule[key].([]any)
+	for _, raw := range raws {
+		peer, _ := raw.(map[string]any)
+		if peer != nil {
+			out = append(out, peer)
+		}
+	}
+	return out
+}
+
+// peerHasOnlySupervisorPods reports whether the peer list is exactly one
+// same-namespace podSelector carrying the supervisor component label.
+func peerHasOnlySupervisorPods(t *testing.T, peers []map[string]any) bool {
+	t.Helper()
+	if len(peers) != 1 {
+		return false
+	}
+	if _, ok := peers[0]["podSelector"]; !ok {
+		return false
+	}
+	if _, ok := peers[0]["ipBlock"]; ok {
+		return false
+	}
+	if _, ok := peers[0]["namespaceSelector"]; ok {
+		return false
+	}
+	return nested(peers[0], "podSelector", "matchLabels", "app.kubernetes.io/component") == "supervisor"
+}
+
+// TestRenderedNetworkPolicyDefaultDeny pins the SEC-006 / plan §9 default:
+// the policy ships enabled by default and is default-deny (Ingress+Egress)
+// with exactly the approved exception set — raft 8081, internal control 8082
+// and the relay 8444 from supervisor pods only, control 8080 for ingress, CI
+// job pods and kubelet probes, data 8443 per exposure, plus the DNS /
+// same-namespace / 443-egressCIDRs egress exceptions.
+func TestRenderedNetworkPolicyDefaultDeny(t *testing.T) {
+	docs := render(t)
+	policy := findSupervisorNetworkPolicy(t, docs)
+
+	types, _ := nested(policy, "spec", "policyTypes").([]any)
+	if len(types) != 2 {
+		t.Fatalf("policyTypes = %#v, want Ingress+Egress (default-deny)", types)
+	}
+	if types[0] != "Ingress" || types[1] != "Egress" {
+		t.Fatalf("policyTypes = %#v, want [Ingress Egress]", types)
+	}
+	// The policy selects the supervisor pods only.
+	if nested(policy, "spec", "podSelector", "matchLabels", "app.kubernetes.io/component") != "supervisor" {
+		t.Fatalf("podSelector = %#v, want the supervisor selector labels", nested(policy, "spec", "podSelector", "matchLabels"))
+	}
+
+	// Pod-to-pod ports: supervisor pods only, never a namespace or CIDR peer.
+	for _, port := range []float64{8081, 8082, 8444} {
+		rule := networkPolicyRuleByPort(policy, "ingress", port)
+		if rule == nil {
+			t.Fatalf("ingress rule for port %v missing", port)
+		}
+		if !peerHasOnlySupervisorPods(t, rulePeers(rule, "from")) {
+			t.Fatalf("ingress rule for port %v must allow supervisor pods only, got %#v", port, rule["from"])
+		}
+	}
+
+	// Control port: same-namespace pods + kubelet probes; an ingress
+	// controller in ANOTHER namespace is NOT allowed by default (negative
+	// assertion — operators must extend networkPolicy.controlFrom).
+	control := networkPolicyRuleByPort(policy, "ingress", 8080)
+	if control == nil {
+		t.Fatal("ingress rule for the control port 8080 missing")
+	}
+	controlPeers := rulePeers(control, "from")
+	var hasSameNamespace, hasKubeletIP bool
+	for _, peer := range controlPeers {
+		if ps, ok := peer["podSelector"].(map[string]any); ok && len(ps) == 0 {
+			hasSameNamespace = true
+		}
+		if cidr, _ := nested(peer, "ipBlock", "cidr").(string); cidr == "0.0.0.0/0" {
+			hasKubeletIP = true
+		}
+		if _, ok := peer["namespaceSelector"]; ok {
+			t.Fatalf("default control rule must not open a whole namespace: %#v", peer)
+		}
+	}
+	if !hasSameNamespace || !hasKubeletIP {
+		t.Fatalf("control peers = %#v, want same-namespace pods and the kubelet probe ipBlock", controlPeers)
+	}
+
+	// Data plane: per exposure (default anywhere; mTLS still enforced).
+	data := networkPolicyRuleByPort(policy, "ingress", 8443)
+	if data == nil {
+		t.Fatal("ingress rule for the data port 8443 missing")
+	}
+	if cidr, _ := nested(rulePeers(data, "from")[0], "ipBlock", "cidr").(string); cidr != "0.0.0.0/0" {
+		t.Fatalf("data peers = %#v, want the per-exposure default anywhere", data["from"])
+	}
+
+	// A port with no rule is denied: nothing else may be open.
+	if rule := networkPolicyRuleByPort(policy, "ingress", 9999); rule != nil {
+		t.Fatalf("unexpected ingress rule for port 9999: %#v", rule)
+	}
+
+	// Egress: supervisor peers on the pod-to-pod ports.
+	for _, port := range []float64{8081, 8082, 8444} {
+		rule := networkPolicyRuleByPort(policy, "egress", port)
+		if rule == nil || !peerHasOnlySupervisorPods(t, rulePeers(rule, "to")) {
+			t.Fatalf("egress rule for port %v must target supervisor pods only, got %#v", port, rule)
+		}
+	}
+	// Egress: DNS to kube-system on UDP+TCP 53.
+	dnsRule := networkPolicyRuleByPort(policy, "egress", 53)
+	if dnsRule == nil {
+		t.Fatal("egress DNS rule for port 53 missing")
+	}
+	if nested(rulePeers(dnsRule, "to")[0], "namespaceSelector", "matchLabels", "kubernetes.io/metadata.name") != "kube-system" {
+		t.Fatalf("DNS egress peers = %#v, want kube-system", dnsRule["to"])
+	}
+	// Egress: HTTPS to egressCIDRs (forge/registry/OIDC) — the rule whose
+	// ONLY TCP port is 443, distinct from the kube-API rule (443+6443).
+	https := networkPolicyRuleByExactTCPPorts(policy, "egress", 443)
+	if https == nil {
+		t.Fatal("egress rule for TCP 443 missing")
+	}
+	if cidr, _ := nested(rulePeers(https, "to")[0], "ipBlock", "cidr").(string); cidr != "0.0.0.0/0" {
+		t.Fatalf("443 egress peers = %#v, want the default egressCIDRs anywhere", https["to"])
+	}
+}
+
+// TestRenderedNetworkPolicyTightened proves the operator-tightening surface:
+// controlFrom restricted to a concrete ingress namespace + node CIDR, a
+// narrowed data plane, narrowed egress CIDRs, and appended extra rules. The
+// overrides go through a values file because CIDRs contain dots, which the
+// --set key parser would treat as path separators.
+func TestRenderedNetworkPolicyTightened(t *testing.T) {
+	values := filepath.Join(t.TempDir(), "np-tightened.yaml")
+	tightened := `networkPolicy:
+  controlFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+    - ipBlock:
+        cidr: 10.0.0.0/8
+  dataFrom:
+    - ipBlock:
+        cidr: 10.244.0.0/16
+  egressCIDRs:
+    - 140.82.112.0/20
+`
+	if err := os.WriteFile(values, []byte(tightened), 0o600); err != nil {
+		t.Fatalf("write values file: %v", err)
+	}
+	docs := render(t, "--values", values)
+	policy := findSupervisorNetworkPolicy(t, docs)
+
+	control := rulePeers(networkPolicyRuleByPort(policy, "ingress", 8080), "from")
+	if len(control) != 2 {
+		t.Fatalf("tightened controlFrom = %#v, want the two configured peers", control)
+	}
+	if nested(control[0], "namespaceSelector", "matchLabels", "kubernetes.io/metadata.name") != "ingress-nginx" {
+		t.Fatalf("tightened controlFrom[0] = %#v, want the ingress-nginx namespace", control[0])
+	}
+	if cidr, _ := nested(control[1], "ipBlock", "cidr").(string); cidr != "10.0.0.0/8" {
+		t.Fatalf("tightened controlFrom[1] = %#v, want the node CIDR", control[1])
+	}
+
+	data := rulePeers(networkPolicyRuleByPort(policy, "ingress", 8443), "from")
+	if cidr, _ := nested(data[0], "ipBlock", "cidr").(string); cidr != "10.244.0.0/16" {
+		t.Fatalf("tightened dataFrom = %#v, want the pod CIDR only", data)
+	}
+
+	// The forge HTTPS rule is the one whose ONLY TCP port is 443 (the
+	// kube-API rule carries 443+6443 and keeps its own defaults here).
+	https := rulePeers(networkPolicyRuleByExactTCPPorts(policy, "egress", 443), "to")
+	if len(https) != 1 {
+		t.Fatalf("tightened egressCIDRs = %#v, want exactly one CIDR", https)
+	}
+	if cidr, _ := nested(https[0], "ipBlock", "cidr").(string); cidr != "140.82.112.0/20" {
+		t.Fatalf("tightened 443 egress = %#v, want the configured CIDR", https)
+	}
+
+	// The pod-to-pod ports stay supervisor-only no matter the tightening.
+	if rule := networkPolicyRuleByPort(policy, "ingress", 8082); rule == nil || !peerHasOnlySupervisorPods(t, rulePeers(rule, "from")) {
+		t.Fatalf("internal control rule must stay supervisor-only, got %#v", rule)
+	}
+}
+
+// TestRenderedNetworkPolicyHasNoDisablePath pins the approved-plan §9 contract
+// that no optional mode exists: setting a (now non-existent) enabled key must
+// not suppress the default-deny policy — it always renders for the supervisor.
+func TestRenderedNetworkPolicyHasNoDisablePath(t *testing.T) {
+	docs := render(t, "--set", "networkPolicy.enabled=false")
+	findSupervisorNetworkPolicy(t, docs)
+}
+
+// TestRenderedNetworkPolicyApiServerEgress pins the post-DNAT kube-API fix:
+// CNIs that evaluate egress after DNAT see the
+// API Service <VIP>:443 as <node-IP>:6443, so the allowlist must carry BOTH
+// the VIP port and the post-DNAT endpoint port, or every NEW kube-API
+// connection is rejected once established connections age out and the
+// supervisor CrashLoops at bootstrap. It also proves every other approved
+// egress exception survives and that unrelated egress stays denied.
+func TestRenderedNetworkPolicyApiServerEgress(t *testing.T) {
+	docs := render(t)
+	policy := findSupervisorNetworkPolicy(t, docs)
+
+	// The kube-API rule: exactly the two configured ports, default CIDRs.
+	api := networkPolicyRuleByExactTCPPorts(policy, "egress", 443, 6443)
+	if api == nil {
+		t.Fatal("kube-API egress rule for 443+6443 missing")
+	}
+	apiPeers := rulePeers(api, "to")
+	if len(apiPeers) != 1 {
+		t.Fatalf("kube-API egress peers = %#v, want the single default CIDR", apiPeers)
+	}
+	if cidr, _ := nested(apiPeers[0], "ipBlock", "cidr").(string); cidr != "0.0.0.0/0" {
+		t.Fatalf("kube-API egress peers = %#v, want the default any-CIDR", apiPeers)
+	}
+
+	// Every pre-existing egress exception survives unchanged.
+	for _, port := range []float64{8081, 8082, 8444} {
+		if rule := networkPolicyRuleByPort(policy, "egress", port); rule == nil || !peerHasOnlySupervisorPods(t, rulePeers(rule, "to")) {
+			t.Fatalf("egress rule for port %v must stay supervisor-pods-only", port)
+		}
+	}
+	if dns := networkPolicyRuleByPort(policy, "egress", 53); dns == nil ||
+		nested(rulePeers(dns, "to")[0], "namespaceSelector", "matchLabels", "kubernetes.io/metadata.name") != "kube-system" {
+		t.Fatal("DNS egress to kube-system must survive")
+	}
+	if https := networkPolicyRuleByExactTCPPorts(policy, "egress", 443); https == nil {
+		t.Fatal("forge/registry HTTPS 443 egress rule must survive")
+	}
+
+	// Negative: no egress rule opens any other port. In particular the
+	// post-DNAT API port must appear exactly once (in the kube-API rule),
+	// and nothing may leak a 6444 or an arbitrary high port.
+	if rule := networkPolicyRuleByPort(policy, "egress", 6444); rule != nil {
+		t.Fatalf("unexpected egress rule for port 6444: %#v", rule)
+	}
+	if rule := networkPolicyRuleByPort(policy, "egress", 9999); rule != nil {
+		t.Fatalf("unexpected egress rule for port 9999: %#v", rule)
+	}
+}
+
+// TestRenderedNetworkPolicyApiServerCustom proves the operator surface of the
+// kube-API rule: custom Service VIP port, custom post-DNAT endpoint port and
+// narrowed destination CIDRs (service CIDR + node CIDR) all render, without
+// touching any other rule. The overrides go through a values file because
+// CIDRs contain dots, which the --set key parser treats as path separators.
+func TestRenderedNetworkPolicyApiServerCustom(t *testing.T) {
+	values := filepath.Join(t.TempDir(), "np-api-custom.yaml")
+	custom := `networkPolicy:
+  apiServer:
+    servicePort: 7443
+    nodePort: 16443
+    cidrs:
+      - 10.96.0.0/12
+      - 192.168.100.0/24
+`
+	if err := os.WriteFile(values, []byte(custom), 0o600); err != nil {
+		t.Fatalf("write values file: %v", err)
+	}
+	docs := render(t, "--values", values)
+	policy := findSupervisorNetworkPolicy(t, docs)
+
+	// The custom kube-API rule carries exactly the configured ports and
+	// CIDRs — proving the post-DNAT port is configurable, not hardcoded.
+	api := networkPolicyRuleByExactTCPPorts(policy, "egress", 7443, 16443)
+	if api == nil {
+		t.Fatal("custom kube-API egress rule for 7443+16443 missing")
+	}
+	apiPeers := rulePeers(api, "to")
+	if len(apiPeers) != 2 {
+		t.Fatalf("custom kube-API egress peers = %#v, want the service + node CIDRs", apiPeers)
+	}
+	got := map[string]bool{}
+	for _, peer := range apiPeers {
+		cidr, _ := nested(peer, "ipBlock", "cidr").(string)
+		got[cidr] = true
+	}
+	if !got["10.96.0.0/12"] || !got["192.168.100.0/24"] {
+		t.Fatalf("custom kube-API egress peers = %#v, want the service and node CIDRs", apiPeers)
+	}
+	// The defaults must NOT linger next to the custom rule.
+	if rule := networkPolicyRuleByPort(policy, "egress", 6443); rule != nil {
+		t.Fatalf("default post-DNAT port 6443 must not render alongside the custom rule: %#v", rule)
+	}
+	if rule := networkPolicyRuleByExactTCPPorts(policy, "egress", 443, 6443); rule != nil {
+		t.Fatalf("default kube-API rule must not render alongside the custom rule: %#v", rule)
+	}
+	// Everything else keeps the approved defaults.
+	if dns := networkPolicyRuleByPort(policy, "egress", 53); dns == nil {
+		t.Fatal("DNS egress must survive the custom kube-API configuration")
+	}
+	if https := networkPolicyRuleByExactTCPPorts(policy, "egress", 443); https == nil {
+		t.Fatal("forge HTTPS egress must survive the custom kube-API configuration")
+	}
+}
+
+// TestRenderedNetworkPolicyApiServerCidrsRequired pins the fail-closed guard:
+// an empty networkPolicy.apiServer.cidrs must abort the render instead of
+// silently dropping supervisor egress to the kube-API (the incident class).
+func TestRenderedNetworkPolicyApiServerCidrsRequired(t *testing.T) {
+	values := filepath.Join(t.TempDir(), "np-api-empty.yaml")
+	if err := os.WriteFile(values, []byte("networkPolicy:\n  apiServer:\n    cidrs: []\n"), 0o600); err != nil {
+		t.Fatalf("write values file: %v", err)
+	}
+	out := renderErr(t, "--values", values)
+	if !strings.Contains(out, "networkPolicy.apiServer.cidrs") {
+		t.Fatalf("render error must name networkPolicy.apiServer.cidrs, got: %s", out)
+	}
+}
+
+// supervisorChecksumSecret extracts the supervisor pod template's
+// checksum/secret annotation, the value that triggers a rolling restart of all
+// supervisor pods whenever it changes.
+func supervisorChecksumSecret(t *testing.T, docs []map[string]any) string {
+	t.Helper()
+	sts := findSupervisorStatefulSet(t, docs)
+	ann, _ := nested(sts, "spec", "template", "metadata", "annotations").(map[string]any)
+	if ann == nil {
+		t.Fatal("supervisor pod template has no annotations")
+	}
+	v, _ := ann["checksum/secret"].(string)
+	if v == "" {
+		t.Fatal("supervisor pod template is missing checksum/secret")
+	}
+	return v
+}
+
+// renderChartDir renders an arbitrary chart directory instead of the tracked
+// chart, so tests can re-render a mutated copy of the chart.
+func renderChartDir(t *testing.T, dir string, extraArgs ...string) []map[string]any {
+	t.Helper()
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not installed; skipping chart render assertions")
+	}
+	args := make([]string, 0, 7+len(extraArgs))
+	args = append(args, "template", "test-release", dir, "--namespace", "test-ns",
+		"--api-versions", raftAdmissionAPIVersion)
+	args = append(args, extraArgs...)
+	cmd := exec.Command(helm, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("helm template: %v\n%s", err, stderr.String())
+	}
+	var docs []map[string]any
+	for _, raw := range strings.Split(string(out), "\n---\n") {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatalf("decode rendered manifest: %v\n%s", err, raw)
+		}
+		if len(doc) > 0 {
+			docs = append(docs, doc)
+		}
+	}
+	return docs
+}
+
+// metricsTokenData returns the stringData.token of the chart-generated
+// metrics-token Secret, or "" when it is not rendered.
+func metricsTokenData(t *testing.T, docs []map[string]any) string {
+	t.Helper()
+	for _, doc := range docs {
+		if doc["kind"] != "Secret" {
+			continue
+		}
+		meta, _ := doc["metadata"].(map[string]any)
+		if meta == nil || meta["name"] != "test-release-dagger-kubernetes-metrics-token" {
+			continue
+		}
+		data, _ := doc["stringData"].(map[string]any)
+		token, _ := data["token"].(string)
+		return token
+	}
+	return ""
+}
+
+// TestChecksumSecretIgnoresTemplateWhitespace proves checksum/secret is
+// driven by the canonical Secret data (dagger-kubernetes.secretChecksum), not
+// by the raw include output of secret.yaml. Whitespace-only template edits
+// must not roll supervisor pods on a chart-only upgrade; this is the
+// regression test for an aborted pre-flight, where a whitespace-only
+// lookup block changed the raw include hash while every rendered Secret
+// object stayed byte-identical.
+func TestChecksumSecretIgnoresTemplateWhitespace(t *testing.T) {
+	base := supervisorChecksumSecret(t, render(t))
+
+	cp, err := exec.LookPath("cp")
+	if err != nil {
+		t.Skip("cp not installed; skipping whitespace-invariance assertion")
+	}
+	dir := t.TempDir()
+	if out, err := exec.Command(cp, "-r", chartPath(t), dir).CombinedOutput(); err != nil {
+		t.Fatalf("copy chart: %v\n%s", err, string(out))
+	}
+	// cp -r into the existing temp dir nests the chart under its basename.
+	secretPath := filepath.Join(dir, "dagger-kubernetes", "templates", "secret.yaml")
+	raw, err := os.ReadFile(secretPath)
+	if err != nil {
+		t.Fatalf("read copied secret.yaml: %v", err)
+	}
+	// Whitespace-only mutations: blank lines after directives (trimmed
+	// anyway), blank lines inside the literal YAML document bodies, a
+	// trailing comment block, and trailing blank lines at EOF. None of them
+	// may change any rendered Secret object.
+	mutated := strings.Replace(string(raw), "{{- if .Values.supervisor.enabled }}",
+		"{{- if .Values.supervisor.enabled }}\n\n", 1)
+	mutated = strings.ReplaceAll(mutated, "type: Opaque\n", "type: Opaque\n\n")
+	mutated = strings.ReplaceAll(mutated, "metadata:\n", "metadata:\n\n")
+	mutated += "\n\n{{/* whitespace-only comment appended by the whitespace test */}}\n\n"
+	if err := os.WriteFile(secretPath, []byte(mutated), 0o600); err != nil {
+		t.Fatalf("write mutated secret.yaml: %v", err)
+	}
+
+	got := supervisorChecksumSecret(t, renderChartDir(t, filepath.Join(dir, "dagger-kubernetes")))
+	if got != base {
+		t.Fatalf("whitespace-only secret.yaml edit changed checksum/secret:\nbase %s\nmutated %s\n"+
+			"checksum/secret must hash canonical Secret data, not raw template output", base, got)
+	}
+}
+
+// TestChecksumSecretTracksSecretDataChanges proves the complementary
+// contract: real changes to chart-rendered Secret data still change the
+// checksum and therefore still trigger the necessary rolling restart.
+func TestChecksumSecretTracksSecretDataChanges(t *testing.T) {
+	base := supervisorChecksumSecret(t, render(t))
+	jwt := supervisorChecksumSecret(t, render(t, "--set", "auth.jwt.secret=rotation-changes-the-checksum"))
+	if jwt == base {
+		t.Fatal("changing auth.jwt.secret must change checksum/secret so pods roll on a real credential rotation")
+	}
+	admin := supervisorChecksumSecret(t, render(t, "--set", "auth.bootstrapAdmin.password=rotation-changes-the-checksum"))
+	if admin == base {
+		t.Fatal("changing auth.bootstrapAdmin.password must change checksum/secret so pods roll on a real credential rotation")
+	}
+}
+
+// TestChecksumSecretIgnoresMetricsTokenRotation proves the metrics bearer
+// token is excluded from the checksum: two fresh renders mint different tokens
+// (randAlphaNum; helm template performs no lookup), yet the checksum is
+// identical — matching the server, which re-reads the token file on every
+// request and therefore needs no restart when the token rotates.
+func TestChecksumSecretIgnoresMetricsTokenRotation(t *testing.T) {
+	docs1 := render(t)
+	docs2 := render(t)
+	token1 := metricsTokenData(t, docs1)
+	token2 := metricsTokenData(t, docs2)
+	if token1 == "" || token2 == "" {
+		t.Fatal("chart-generated metrics-token Secret not rendered with default values")
+	}
+	if token1 == token2 {
+		t.Fatal("expected two fresh renders to mint different metrics tokens")
+	}
+	if supervisorChecksumSecret(t, docs1) != supervisorChecksumSecret(t, docs2) {
+		t.Fatal("metrics token rotation must not change checksum/secret: /metrics re-reads the token per request")
 	}
 }

@@ -108,7 +108,18 @@
 <script setup lang="ts">
 import { fetchImageCacheGCStatus, runImageCacheGC } from '~/api/client'
 import type { ImageCacheGCStatus, ImageCacheGCRunSummary, ImageCachePruneAllItem } from '~/api/types'
-import { effectiveDryRun, gcMirrorHeadline, gcRunRequest, gcSummaryHeadline, type GCDryRunOverride } from '~/utils/imageCacheGC'
+import {
+  GCMirrorAll,
+  effectiveDryRun,
+  gcDryRunOptions,
+  gcMirrorHeadline,
+  gcMirrorId,
+  gcMirrorOptions,
+  gcMirrorScopeText,
+  gcRunRequest,
+  gcSummaryHeadline,
+  type GCDryRunOverride,
+} from '~/utils/imageCacheGC'
 
 const props = defineProps<{
   mirrors: { id: string }[]
@@ -129,7 +140,9 @@ const runResult = ref<ImageCacheGCRunSummary | null>(null)
 const runError = ref<string | null>(null)
 const runErrorColor = ref<'error' | 'warning'>('error')
 
-const mirrorSel = ref('')
+// USelect rejects an empty item value, so the selector uses the GCMirrorAll
+// sentinel; gcMirrorId maps it to the API's empty mirror_id at request time.
+const mirrorSel = ref<string>(GCMirrorAll)
 const dryRunOverride = ref<GCDryRunOverride>('default')
 
 const confirmOpen = ref(false)
@@ -162,16 +175,9 @@ const gcRows = computed(() => {
 const configDryRun = computed(() => status.value?.gc.dry_run ?? false)
 const effectiveDryRunValue = computed(() => effectiveDryRun(configDryRun.value, dryRunOverride.value))
 
-const mirrorOptions = computed(() => [
-  { label: 'All mirrors', value: '' },
-  ...props.mirrors.map((m) => ({ label: m.id, value: m.id })),
-])
+const mirrorOptions = computed(() => gcMirrorOptions(props.mirrors))
 
-const dryRunOptions = computed(() => [
-  { label: `Config default (dry-run: ${configDryRun.value ? 'on' : 'off'})`, value: 'default' },
-  { label: 'Dry-run — no deletion', value: 'true' },
-  { label: 'Real run — deletes manifests', value: 'false' },
-])
+const dryRunOptions = computed(() => gcDryRunOptions(configDryRun.value))
 
 // The manual run response is itself the new last_run_summary; until the next
 // run it is rendered in place of the status-carried one.
@@ -236,7 +242,7 @@ async function loadStatus(): Promise<void> {
 function askRun(): void {
   const destructive = !effectiveDryRunValue.value
   confirmDestructive.value = destructive
-  const scope = mirrorSel.value === '' ? 'all mirrors' : `mirror ${mirrorSel.value}`
+  const scope = gcMirrorScopeText(mirrorSel.value)
   if (destructive) {
     confirmTitle.value = 'Run GC now (deletes manifests)'
     confirmMessage.value = `Run the TTL garbage collector on ${scope}? Tags with no activity for ${status.value?.gc.max_age ?? ''} are unlinked immediately; blob bytes are reclaimed by Zot GC after gcDelay.`
@@ -257,7 +263,8 @@ async function executeRun(): Promise<void> {
   runError.value = null
   runResult.value = null
   try {
-    runResult.value = await runImageCacheGC(gcRunRequest(mirrorSel.value, dryRunOverride.value))
+    const mirrorId = gcMirrorId(mirrorSel.value)
+    runResult.value = await runImageCacheGC(gcRunRequest(mirrorId, dryRunOverride.value))
     // The run response is the new last_run_summary; a status refresh updates
     // last_run_at / next_run_at / tracked_tags alongside it.
     await loadStatus()

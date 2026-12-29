@@ -29,7 +29,7 @@ spec:
         {{- include "dagger-kubernetes.supervisorSelectorLabels" . | nindent 8 }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        checksum/secret: {{ include "dagger-kubernetes.secretChecksum" . | sha256sum }}
         {{- with .Values.supervisor.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -185,6 +185,11 @@ spec:
               mountPath: /etc/dagger-kubernetes/data-tls
               readOnly: true
             {{- end }}
+            {{- if .Values.supervisor.config.server.metricsRequireAuth }}
+            - name: metrics-token
+              mountPath: /etc/dagger-kubernetes/metrics-token
+              readOnly: true
+            {{- end }}
             - name: db
               mountPath: /var/lib/dagger-kubernetes
             - name: cache-scratch
@@ -247,6 +252,14 @@ spec:
         - name: data-tls
           secret:
             secretName: {{ include "dagger-kubernetes.dataTLSSecretName" . | default .Values.dataCert.secretName | default (printf "%s-data-tls" (include "dagger-kubernetes.fullname" .)) }}
+        {{- end }}
+        {{- if .Values.supervisor.config.server.metricsRequireAuth }}
+        - name: metrics-token
+          secret:
+            secretName: {{ .Values.supervisor.config.server.metricsAuthTokenSecret.name | default (printf "%s-metrics-token" (include "dagger-kubernetes.fullname" .)) }}
+            items:
+              - key: {{ .Values.supervisor.config.server.metricsAuthTokenSecret.key | default "token" }}
+                path: token
         {{- end }}
         - name: cache-scratch
           emptyDir:

@@ -186,6 +186,30 @@ func OrgServiceName(org, version string) string {
 	return EngineServiceName(org, version)
 }
 
+// ForkScopeSuffix marks a credential-free fork engine fleet scope. Fork fleets
+// are dedicated StatefulSets whose pods carry NO bearer credential and NO
+// remote-cache configuration, so no org-wide credential is ever fork-reachable.
+const ForkScopeSuffix = "-fork"
+
+// ForkScope returns the fork fleet scope for an organization storage ID
+// ("org-<16hex>" -> "org-<16hex>-fork"). An empty base stays empty.
+func ForkScope(base string) string {
+	if base == "" {
+		return ""
+	}
+	return base + ForkScopeSuffix
+}
+
+// ParseForkScope splits a fleet scope into its trusted base and whether it is a
+// fork scope.
+func ParseForkScope(scope string) (base string, fork bool) {
+	base, found := strings.CutSuffix(scope, ForkScopeSuffix)
+	if !found {
+		return scope, false
+	}
+	return base, true
+}
+
 // ScopedFleetProvider is implemented by providers that can scope their
 // StatefulSets/Services/PVCs to an organization (fleet.isolation=per_org) and
 // enumerate the actually-deployed scopes.

@@ -1,5 +1,15 @@
 # ADR-077: External PR approval tag and webhook rate limiting
 
+> **Revision (2026-12-28, ADR-080 / SEC-003):** the approval roles below are
+> narrowed to `{admin, write}`. **`maintain` is EXCLUDED**: a forge maintainer
+> cannot start an untrusted fork pipeline (this ADR previously documented
+> `{admin, maintain, write}`). The tag is additionally bound to the **pull
+> request number and the head SHA** (a tag on another PR, or on a superseded
+> SHA, approves nothing), and **REST approve/rerun are disabled for fork runs**
+> (`403 fork runs require a verified PR comment tag`). Fork pods receive no
+> forge or org clone token, and fork fleets are credential-free.
+
+
 ## Status
 Accepted
 

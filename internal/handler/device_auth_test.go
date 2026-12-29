@@ -14,6 +14,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/route"
 
 	"github.com/disaster/dagger-kubernetes/internal/domain"
+	"github.com/disaster/dagger-kubernetes/internal/service"
 )
 
 // newDeviceEngine registers the POST /oauth/token + device approve routes used
@@ -133,7 +134,7 @@ func TestHandleDeviceToken(t *testing.T) {
 			name:       "approved_success",
 			wantStatus: http.StatusOK,
 			body: func(env *testEnv, t *testing.T) (string, string) {
-				u, err := env.users.Create(context.Background(), "device-ok", "password123", domain.RoleUser)
+				u, err := env.users.Create(context.Background(), service.CreateUserParams{Username: "device-ok", Password: "password123", Role: domain.RoleUser})
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -39,7 +39,7 @@ func snapshotEnvValue(snap *domain.ConnectEnvSnapshot, name string) string {
 // JWT bearer for the user (the "JWT user with a recoverable token" shape).
 func loginJWTUserWithToken(t *testing.T, env *testEnv) string {
 	t.Helper()
-	u, err := env.users.Create(context.Background(), "alice", "password123", domain.RoleUser)
+	u, err := env.users.Create(context.Background(), service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestConnectEnvRevealed(t *testing.T) {
 	env := newTestEnv(t)
 	e := newAuthEngine(env.server)
 
-	u, err := env.users.Create(context.Background(), "alice", "password123", domain.RoleUser)
+	u, err := env.users.Create(context.Background(), service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestConnectEnvTokenMissing(t *testing.T) {
 	env := newTestEnv(t)
 	e := newAuthEngine(env.server)
 
-	if _, err := env.users.Create(context.Background(), "alice", "password123", domain.RoleUser); err != nil {
+	if _, err := env.users.Create(context.Background(), service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser}); err != nil {
 		t.Fatalf("create user: %v", err)
 	}
 	bearer := loginAsUser(t, env)
@@ -191,7 +191,7 @@ func TestConnectEnvTokenNotRecoverable(t *testing.T) {
 	e := newAuthEngine(env.server)
 	ctx := context.Background()
 
-	u, err := env.users.Create(ctx, "alice", "password123", domain.RoleUser)
+	u, err := env.users.Create(ctx, service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}
@@ -248,7 +248,7 @@ func TestConnectEnvNoTokenInLogs(t *testing.T) {
 	}, env.server.versionResolver, env.server.tokens, logger)
 
 	e := newAuthEngine(env.server)
-	u, err := env.users.Create(context.Background(), "alice", "password123", domain.RoleUser)
+	u, err := env.users.Create(context.Background(), service.CreateUserParams{Username: "alice", Password: "password123", Role: domain.RoleUser})
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}

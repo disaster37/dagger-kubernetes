@@ -82,13 +82,30 @@ func (m *Manager) effectiveOrg(orgID string) string {
 }
 
 func (m *Manager) Acquire(ctx context.Context, version string) (*domain.AcquireResult, error) {
-	return m.AcquireForOrg(ctx, "", version)
+	return m.AcquireForScope(ctx, "", version, false)
 }
 
 // AcquireForOrg provisions/acquires an engine replica scoped to orgID when
 // fleet.isolation=per_org.
 func (m *Manager) AcquireForOrg(ctx context.Context, orgID, version string) (*domain.AcquireResult, error) {
+	return m.AcquireForScope(ctx, orgID, version, false)
+}
+
+// AcquireForScope provisions/acquires an engine replica scoped to (orgID, fork).
+// A fork scope addresses a dedicated credential-free fork StatefulSet. Fork
+// capacity is charged to the real organization that owns the PR (plan §6.2);
+// a trusted (non-fork) acquire keeps its pre-existing quota accounting, which
+// consults the effective (isolation-collapsed) org — "" under shared isolation.
+func (m *Manager) AcquireForScope(ctx context.Context, orgID, version string, fork bool) (*domain.AcquireResult, error) {
 	effOrg := m.effectiveOrg(orgID)
+	quotaOrg := effOrg
+	if fork {
+		// A fork fleet is always dedicated, even under shared isolation: a fork
+		// run must never land on the trusted shared fleet. Shared isolation
+		// therefore still yields a per-org fork StatefulSet.
+		effOrg = domain.ForkScope(orgID)
+		quotaOrg = orgID
+	}
 	provider := m.providerForOrg(effOrg)
 	image := provider.GetEngineImage(version)
 	if err := provider.EnsureStatefulSet(version, image); err != nil {
@@ -104,21 +121,7 @@ func (m *Manager) AcquireForOrg(ctx context.Context, orgID, version string) (*do
 	}
 	m.observeReplicas(orgID, version, replicas)
 
-	var bestMatch *domain.Replica
-	bestPinned := m.maxSessionsPerReplica + 1
-
-	for i := range replicas {
-		r := &replicas[i]
-		if !r.Ready {
-			continue
-		}
-		pinned := m.sessions.PinnedSessionsOnReplica(r.Name)
-		if pinned < m.maxSessionsPerReplica && pinned < bestPinned {
-			bestMatch = r
-			bestPinned = pinned
-		}
-	}
-
+	bestMatch, bestPinned := m.bestSchedulableReplica(replicas)
 	if bestMatch != nil {
 		m.logger.WithFields(logrus.Fields{
 			"version": version,
@@ -134,16 +137,8 @@ func (m *Manager) AcquireForOrg(ctx context.Context, orgID, version string) (*do
 	}
 
 	currentCount := len(replicas)
-	if m.engineCap != nil {
-		if hard, capErr := m.engineCap(ctx, effOrg); capErr != nil {
-			return nil, capErr
-		} else if hard > 0 && int64(currentCount+1) > hard {
-			return nil, fmt.Errorf("%w: %s limit (%d) reached", domain.ErrOrgQuotaExceeded, domain.QuotaEngines, hard)
-		}
-	}
-	maxReplicas := m.maxReplicasPerVersion
-	if currentCount >= maxReplicas {
-		return nil, fmt.Errorf("%w: at capacity for version %s (%d/%d replicas)", domain.ErrEngineCapacity, version, currentCount, maxReplicas)
+	if err := m.checkCapacity(ctx, quotaOrg, version, currentCount); err != nil {
+		return nil, err
 	}
 
 	// Attach to a pending replica instead of scaling another one up: a client
@@ -195,6 +190,42 @@ func (m *Manager) AcquireForOrg(ctx context.Context, orgID, version string) (*do
 		Version: version,
 		Image:   image,
 	}, nil
+}
+
+// bestSchedulableReplica returns the ready replica holding the fewest pinned
+// sessions that still has free capacity, plus that count. It returns nil when
+// every ready replica is full so the caller scales a new one up.
+func (m *Manager) bestSchedulableReplica(replicas []domain.Replica) (best *domain.Replica, bestPinned int) {
+	bestPinned = m.maxSessionsPerReplica + 1
+	for i := range replicas {
+		r := &replicas[i]
+		if !r.Ready {
+			continue
+		}
+		pinned := m.sessions.PinnedSessionsOnReplica(r.Name)
+		if pinned < m.maxSessionsPerReplica && pinned < bestPinned {
+			best, bestPinned = r, pinned
+		}
+	}
+	return best, bestPinned
+}
+
+// checkCapacity enforces the per-org engine quota and the per-version replica
+// ceiling before another replica is scaled up.
+func (m *Manager) checkCapacity(ctx context.Context, orgID, version string, currentCount int) error {
+	if m.engineCap != nil {
+		hard, err := m.engineCap(ctx, orgID)
+		if err != nil {
+			return err
+		}
+		if hard > 0 && int64(currentCount+1) > hard {
+			return fmt.Errorf("%w: %s limit (%d) reached", domain.ErrOrgQuotaExceeded, domain.QuotaEngines, hard)
+		}
+	}
+	if currentCount >= m.maxReplicasPerVersion {
+		return fmt.Errorf("%w: at capacity for version %s (%d/%d replicas)", domain.ErrEngineCapacity, version, currentCount, m.maxReplicasPerVersion)
+	}
+	return nil
 }
 
 // oldestPendingReplica returns the oldest not-ready replica (lowest ordinal on
@@ -496,11 +527,19 @@ func (m *Manager) DeleteOrgFleets(ctx context.Context, orgID string) error {
 // GetVersionFleet lookups that mis-resolve per-org pod names.
 func (m *Manager) ResolvePodIP(orgID, version, podName string) (string, error) {
 	if orgID != "" {
-		// A lease must point at a pod of its own org's StatefulSet.
-		if !strings.HasPrefix(podName, fmt.Sprintf("%s-", domain.EngineStsName(orgID, version))) {
+		// A lease must point at a pod of its own org's StatefulSet: either the
+		// trusted fleet or the org's dedicated fork fleet. Both names derive
+		// from the same org ID, so this can never attach to another tenant.
+		trusted := fmt.Sprintf("%s-", domain.EngineStsName(orgID, version))
+		forked := fmt.Sprintf("%s-", domain.EngineStsName(domain.ForkScope(orgID), version))
+		switch {
+		case strings.HasPrefix(podName, forked):
+			return m.providerForOrg(domain.ForkScope(orgID)).GetReadyReplicaIP(version, podName)
+		case strings.HasPrefix(podName, trusted):
+			return m.providerForOrg(orgID).GetReadyReplicaIP(version, podName)
+		default:
 			return "", fmt.Errorf("pod %s does not belong to org %s: %w", podName, orgID, domain.ErrForbidden)
 		}
-		return m.providerForOrg(orgID).GetReadyReplicaIP(version, podName)
 	}
 	// Shared isolation: unscoped lookup.
 	return m.provider.GetReadyReplicaIP(version, podName)

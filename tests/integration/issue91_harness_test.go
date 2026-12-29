@@ -359,13 +359,6 @@ func (e *issue91Env) traceRowsAs(t *testing.T, token, query string) []*domain.Tr
 	return rows
 }
 
-const (
-	mockGitHubActionsPublicKeyID = "issue91-key-id"
-	// mockGitHubActionsPublicKey is a fixed 32-byte NaCl box public key (any
-	// 32 bytes box.SealAnonymous accepts; the mock never opens the box).
-	mockGitHubActionsPublicKey = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
-)
-
 // mockGitHubAPI is a hermetic stand-in for the GitHub REST endpoints
 // repository.GitHubClient calls: Actions secrets/variables, collaborator
 // permissions, user lookup, repo tree and repo contents.
@@ -382,8 +375,6 @@ type mockGitHubAPI struct {
 	calls       []string
 	bodies      []string // request bodies, in order
 
-	failPublicKey    bool
-	failPutSecret    bool
 	failVariables    bool
 	failCollaborator bool
 }
@@ -426,10 +417,10 @@ func (m *mockGitHubAPI) setRepoFiles(paths []string, contents map[string]string)
 }
 
 // setFailure toggles one failure mode.
-func (m *mockGitHubAPI) setFailure(publicKey, putSecret, variables, collaborator bool) {
+func (m *mockGitHubAPI) setFailure(variables, collaborator bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.failPublicKey, m.failPutSecret, m.failVariables, m.failCollaborator = publicKey, putSecret, variables, collaborator
+	m.failVariables, m.failCollaborator = variables, collaborator
 }
 
 // countCalls reports how many requests used method on a path containing
@@ -564,34 +555,10 @@ func (m *mockGitHubAPI) serveHTTP(w http.ResponseWriter, r *http.Request) {
 func (m *mockGitHubAPI) serveActions(w http.ResponseWriter, r *http.Request, segs []string, body []byte) {
 	switch segs[4] {
 	case "secrets":
-		if len(segs) == 6 && segs[5] == "public-key" && r.Method == http.MethodGet {
-			if m.failPublicKey {
-				http.Error(w, `{"message":"boom"}`, http.StatusInternalServerError)
-				return
-			}
-			writeMockJSON(w, map[string]string{
-				"key_id": mockGitHubActionsPublicKeyID,
-				"key":    mockGitHubActionsPublicKey,
-			})
-			return
-		}
-		if len(segs) == 6 && r.Method == http.MethodPut {
-			if m.failPutSecret {
-				http.Error(w, `{"message":"boom"}`, http.StatusInternalServerError)
-				return
-			}
-			var payload struct {
-				EncryptedValue string `json:"encrypted_value"`
-				KeyID          string `json:"key_id"`
-			}
-			if err := json.Unmarshal(body, &payload); err != nil || payload.EncryptedValue == "" || payload.KeyID == "" {
-				http.Error(w, `{"message":"invalid payload"}`, http.StatusUnprocessableEntity)
-				return
-			}
-			m.secrets[segs[5]] = payload.EncryptedValue
-			w.WriteHeader(http.StatusCreated)
-			return
-		}
+		// Neither the forge public-key endpoint nor a secret PUT is served: the
+		// supervisor must never mint or distribute CI credentials, so both are
+		// 404s and tests assert zero calls. Only the legacy-secret DELETE that
+		// deprovisioning performs is answered.
 		if len(segs) == 6 && r.Method == http.MethodDelete {
 			delete(m.secrets, segs[5])
 			w.WriteHeader(http.StatusNoContent)

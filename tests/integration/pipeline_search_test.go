@@ -166,7 +166,7 @@ func startPipelineSearchServer(t *testing.T) (controlURL, adminToken string) {
 	tokensSvc := service.NewTokenService(tokenRepo, logger, nil)
 	jwtSvc := service.NewJWTService([]byte("integration-secret-32-bytes-ok!!"), 15*time.Minute, 168*time.Hour)
 
-	admin, err := usersSvc.Create(context.Background(), "admin", "password123", domain.RoleAdmin)
+	admin, err := usersSvc.Create(context.Background(), service.CreateUserParams{Username: "admin", Password: "password123", Role: domain.RoleAdmin})
 	if err != nil {
 		t.Fatalf("create admin: %v", err)
 	}

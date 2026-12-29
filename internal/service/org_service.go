@@ -49,12 +49,20 @@ type OrgService struct {
 	logger         *logrus.Logger
 	fleetIsolation string
 	defaultQuotas  domain.OrgQuotas
+	users          domain.UserRepository
 	onTokenChange  func(ctx context.Context, orgID, token string)
 }
 
 // NewOrgService returns an OrgService.
 func NewOrgService(orgs domain.OrgRepository, groups domain.GroupRepository, tokens *TokenService, logger *logrus.Logger) *OrgService {
 	return &OrgService{orgs: orgs, groups: groups, tokens: tokens, logger: logger}
+}
+
+// WithUsers wires the user repository so membership changes can enforce the
+// service-account organization binding.
+func (s *OrgService) WithUsers(users domain.UserRepository) *OrgService {
+	s.users = users
+	return s
 }
 
 // WithMetaStore wires the replicated metadata store used for bootstrap
@@ -433,10 +441,20 @@ func (s *OrgService) Delete(ctx context.Context, idOrSlug string, force bool, on
 	return nil
 }
 
-// SetMember adds/updates a direct org membership.
+// SetMember adds/updates a direct org membership. A service account can only
+// ever belong to its assigned organization.
 func (s *OrgService) SetMember(ctx context.Context, orgID, userID string, role domain.OrgRole) error {
 	if role != domain.OrgAdmin && role != domain.OrgMember {
 		return fmt.Errorf("%w: invalid org role %q", domain.ErrValidation, role)
+	}
+	if s.users != nil {
+		u, err := s.users.Get(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if u.IsServiceAccount() && u.AssignedOrgID != orgID {
+			return fmt.Errorf("%w: service account %s is bound to organization %s", domain.ErrValidation, u.Username, u.AssignedOrgID)
+		}
 	}
 	return s.orgs.SetMember(ctx, orgID, userID, role)
 }
@@ -509,78 +527,51 @@ func (s *OrgService) IsOrgAdmin(ctx context.Context, orgID, userID string) bool 
 	return err == nil && ok && role == domain.OrgAdmin
 }
 
-// GenerateToken issues (or rotates) the org-scoped dag_<slug>_ token.
-func (s *OrgService) GenerateToken(ctx context.Context, orgID string) (string, *domain.APIToken, error) {
-	o, err := s.orgs.Get(ctx, orgID)
-	if err != nil {
-		return "", nil, err
-	}
-	if s.tokens == nil {
-		return "", nil, fmt.Errorf("%w: token service unavailable", domain.ErrValidation)
-	}
-	pt, meta, err := s.tokens.GenerateFor(ctx, orgTokenSubject(o.ID), fmt.Sprintf("dag_%s_", o.Name))
-	if err != nil {
-		return "", nil, err
-	}
-	if s.onTokenChange != nil {
-		s.onTokenChange(ctx, o.ID, pt)
-	}
-	return pt, meta, nil
+// engineTokenSubject is the synthetic token owner for the org's trusted
+// engine token. It is deliberately distinct from any run credential subject.
+func engineTokenSubject(orgID string) string {
+	return fmt.Sprintf("engine:%s", orgID)
 }
 
-// EnsureToken returns the existing org token plaintext when recoverable, or
-// generates a new one.
-func (s *OrgService) EnsureToken(ctx context.Context, orgID string) (string, error) {
+// EnsureEngineToken returns the org's trusted engine token plaintext (dge_),
+// minting it when absent. This token is injected only into trusted engine pods
+// by the fleet provider; it is never returned by an API route, Connect, OIDC,
+// dispatch, telemetry provisioning or any other automated flow (SEC-001).
+func (s *OrgService) EnsureEngineToken(ctx context.Context, orgID string) (string, error) {
 	if s.tokens == nil {
 		return "", fmt.Errorf("%w: token service unavailable", domain.ErrValidation)
 	}
-	pt, err := s.tokens.Reveal(ctx, orgTokenSubject(orgID))
+	pt, err := s.tokens.Reveal(ctx, engineTokenSubject(orgID))
 	if err == nil {
 		return pt, nil
 	}
 	if !errors.Is(err, domain.ErrNotFound) && !errors.Is(err, domain.ErrTokenNotRecoverable) {
 		return "", err
 	}
-	pt, _, err = s.GenerateToken(ctx, orgID)
-	return pt, err
-}
-
-// TokenMeta returns the masked org token metadata.
-func (s *OrgService) TokenMeta(ctx context.Context, orgID string) (*domain.APIToken, error) {
-	if s.tokens == nil {
-		return nil, domain.ErrNotFound
+	o, err := s.orgs.Get(ctx, orgID)
+	if err != nil {
+		return "", err
 	}
-	return s.tokens.Meta(ctx, orgTokenSubject(orgID))
+	pt, _, err = s.tokens.GenerateFor(ctx, engineTokenSubject(o.ID), fmt.Sprintf("dge_%s_", o.Name))
+	if err != nil {
+		return "", err
+	}
+	if s.onTokenChange != nil {
+		s.onTokenChange(ctx, o.ID, pt)
+	}
+	return pt, nil
 }
 
-// RevokeToken deletes the org token.
-func (s *OrgService) RevokeToken(ctx context.Context, orgID string) error {
+// RevokeEngineToken deletes the org's trusted engine token.
+func (s *OrgService) RevokeEngineToken(ctx context.Context, orgID string) error {
 	if s.tokens == nil {
 		return nil
 	}
-	if err := s.tokens.Revoke(ctx, orgTokenSubject(orgID)); err != nil {
+	if err := s.tokens.Revoke(ctx, engineTokenSubject(orgID)); err != nil {
 		return err
 	}
 	if s.onTokenChange != nil {
 		s.onTokenChange(ctx, orgID, "")
 	}
 	return nil
-}
-
-// orgTokenSubject is the synthetic token owner for an org-scoped token.
-func orgTokenSubject(orgID string) string {
-	return fmt.Sprintf("org:%s", orgID)
-}
-
-// ParseOrgToken extracts the org slug from a dag_<org>_<hex> token.
-func ParseOrgToken(token string) (string, bool) {
-	rest, ok := strings.CutPrefix(token, "dag_")
-	if !ok {
-		return "", false
-	}
-	idx := strings.LastIndex(rest, "_")
-	if idx <= 0 || idx == len(rest)-1 {
-		return "", false
-	}
-	return rest[:idx], true
 }

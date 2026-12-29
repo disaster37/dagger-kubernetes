@@ -28,6 +28,55 @@ func ParseRole(s string) (Role, error) {
 	return "", fmt.Errorf("invalid role %q: %w", s, errInvalidRole)
 }
 
+// AccountType distinguishes an interactive human account from an explicit
+// least-privilege service account (ADR-080).
+type AccountType string
+
+const (
+	AccountTypeHuman   AccountType = "human"
+	AccountTypeService AccountType = "service"
+)
+
+// ServiceScope is the least-privilege capability scope of a service account.
+type ServiceScope string
+
+const (
+	// ServiceScopeCI is a CI account: read-only GraphQL inside its assigned
+	// organization plus the reviewed CLI download routes. No approvals, no
+	// mutations, no admin or org management.
+	ServiceScopeCI ServiceScope = "ci"
+	// ServiceScopeTelemetry is an OTLP-only ingest account bound to an explicit
+	// repository allowlist.
+	ServiceScopeTelemetry ServiceScope = "telemetry"
+)
+
+var errInvalidAccountType = errors.New(`must be "human" or "service"`)
+var errInvalidServiceScope = errors.New(`must be "ci" or "telemetry"`)
+
+// ParseAccountType validates and returns an AccountType. The empty string maps
+// to the human default so pre-upgrade records keep working.
+func ParseAccountType(s string) (AccountType, error) {
+	switch AccountType(s) {
+	case "":
+		return AccountTypeHuman, nil
+	case AccountTypeHuman, AccountTypeService:
+		return AccountType(s), nil
+	default:
+		return "", fmt.Errorf("invalid account_type %q: %w", s, errInvalidAccountType)
+	}
+}
+
+// ParseServiceScope validates and returns a ServiceScope. Anything other than
+// "ci" or "telemetry" yields an error.
+func ParseServiceScope(s string) (ServiceScope, error) {
+	switch ServiceScope(s) {
+	case ServiceScopeCI, ServiceScopeTelemetry:
+		return ServiceScope(s), nil
+	default:
+		return "", fmt.Errorf("invalid service_scope %q: %w", s, errInvalidServiceScope)
+	}
+}
+
 // User is a platform user (human or CI identity). Stored in the Raft FSM.
 type User struct {
 	ID            string `json:"id"`
@@ -84,6 +133,22 @@ type User struct {
 	// invalidates cached negative revalidation results for the same identity.
 	OAuthLoginVersion uint64 `json:"-"`
 
+	// AccountType is "" or "human" for interactive accounts and "service" for
+	// explicit least-privilege service accounts. The field is additive: a
+	// pre-upgrade record without the JSON key decodes to "" (human).
+	AccountType string `json:"account_type,omitempty"`
+
+	// ServiceScope is the least-privilege scope of a service account
+	// ("ci" or "telemetry"). Empty for human accounts.
+	ServiceScope string `json:"service_scope,omitempty"`
+
+	// ServiceRepos is the owner/repo allowlist of a telemetry service account.
+	ServiceRepos []string `json:"service_repos,omitempty"`
+
+	// AssignedOrgID is the single organization a service account belongs to.
+	// Required for service accounts, empty for human accounts.
+	AssignedOrgID string `json:"assigned_org_id,omitempty"`
+
 	// TokenVersion is the server-side JWT revocation counter (ADR-045).
 	// Every issued JWT carries the value at issue time; logout and password
 	// changes increment it, and identity resolution rejects tokens whose
@@ -107,6 +172,42 @@ func (u *User) AccessBlocked() bool {
 		return false
 	}
 	return u.DisabledAt != nil || u.DeletedAt != nil || u.DeactivatedAt != nil
+}
+
+// IsServiceAccount reports whether the account is an explicit least-privilege
+// service account.
+func (u *User) IsServiceAccount() bool {
+	return u != nil && u.AccountType == string(AccountTypeService)
+}
+
+// ValidateAccountShape enforces the account invariants shared by create,
+// update and FSM application. It never mutates the record.
+func (u *User) ValidateAccountShape() error {
+	if u == nil {
+		return nil
+	}
+	if !u.IsServiceAccount() {
+		if u.ServiceScope != "" || len(u.ServiceRepos) > 0 || u.AssignedOrgID != "" {
+			return fmt.Errorf("human accounts cannot carry a service scope, service repos or an assigned organization: %w", ErrValidation)
+		}
+		return nil
+	}
+	if u.Role != RoleUser {
+		return fmt.Errorf("service accounts must have the user role: %w", ErrValidation)
+	}
+	if u.OAuthProvider != "" || u.OAuthID != "" {
+		return fmt.Errorf("service accounts cannot be linked to an OAuth identity: %w", ErrValidation)
+	}
+	if _, err := ParseServiceScope(u.ServiceScope); err != nil {
+		return fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	if u.AssignedOrgID == "" {
+		return fmt.Errorf("service accounts require assigned_org_id: %w", ErrValidation)
+	}
+	if u.ServiceScope == string(ServiceScopeTelemetry) && len(u.ServiceRepos) == 0 {
+		return fmt.Errorf("telemetry service accounts require at least one service_repos entry: %w", ErrValidation)
+	}
+	return nil
 }
 
 // UserStateAction is an administrator account-lifecycle action.

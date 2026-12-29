@@ -34,6 +34,33 @@ server:
   max_data_conns: 2048                    # concurrent data-plane tunnels (default 2048).
   internal_control_url: ""                # in-cluster control URL injected into engine/runner pods, e.g. https://<release>-control.<namespace>.svc:8080.
   internal_data_host: ""                  # in-cluster data host returned to in-cluster callers, e.g. <release>-data.<namespace>.svc:8443.
+  # SEC-004 control-plane hardening. Bounded timeouts and a per-listener
+  # connection cap (public control listener and the internal-only one hold
+  # independent slots) so a slow or flooding client cannot pin control-plane
+  # resources. Over-cap connections are dropped immediately and counted by
+  # dagger_kubernetes_control_connections_dropped_total; held slots are exposed
+  # as dagger_kubernetes_control_connections_in_use{listener="public|internal"}.
+  # control_read_timeout bounds the TLS handshake plus the whole first request
+  # (Hertz only applies it from the second request on) and control_write_timeout
+  # bounds each write to a stalled response reader; hijacked (WebSocket)
+  # connections manage their own deadlines.
+  control_read_timeout: "60s"
+  control_write_timeout: "60s"
+  control_idle_timeout: "120s"
+  control_keep_alive_timeout: "120s"
+  max_control_conns: 4096
+  # SEC-005 /metrics hardening. Public scrapes require a bearer token read from
+  # metrics_auth_token_file (rotatable without a restart); in-cluster scrapers
+  # on the internal listener bypass the check. When require_auth is true and no
+  # token file is configured (or the file is missing/empty), the supervisor
+  # REFUSES TO START and /metrics would answer 503 — set the token file or opt
+  # out explicitly with metrics_require_auth: false (dev/test only).
+  metrics_require_auth: true
+  metrics_auth_token_file: ""
+  # SEC-001 OTLP ingest budget for telemetry service accounts, per account and
+  # repository per minute (default 120; 0 disables). Trusted engine and run
+  # credentials are not budgeted by this key.
+  otel_ingest_per_account_rpm: 120
   # Follower->leader forward retry (P2-7). A leader-pinned request is retried
   # only when the previous attempt provably never reached a leader
   # (httpext.ErrNoLeader) or when the method is replay-safe (GET/HEAD/OPTIONS,
@@ -592,9 +619,11 @@ checks:
   job_image: "ghcr.io/disaster37/dagger-kubernetes:latest"
   job_image_pull_secrets: []              # image pull secrets for check-runner Job pods
   timeout: "30m"
-  github_oidc_issuer: "https://token.actions.githubusercontent.com"
-  gitlab_oidc_issuer: "https://gitlab.com"
-  oidc_audience: "dagger-kubernetes"
+  # SEC-007 webhook delivery deduplication (ADR-080). A delivery stays
+  # "processing" for at most processing_timeout before the sweeper retries it,
+  # and terminal records are retained for retention to suppress duplicates.
+  webhook_dedup_processing_timeout: "5m"
+  webhook_dedup_retention: "72h"
   # pass --silent to check-runner CLI calls (0.21.8+: lower per-session memory)
   silent: false
   # smart-checks affected-only dispatch (dagger check --since=<before>, beta.33+):

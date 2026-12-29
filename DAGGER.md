@@ -66,7 +66,7 @@ Outputs:
 |----------|---------|---------|
 | `lint` | `dagger call -m ./dagger --src . lint` | golangci-lint stdout |
 | `test` | `dagger call -m ./dagger --src . test export --path coverage.out` | `coverage.out` file |
-| `ui` | `dagger call -m ./dagger --src . ui export --path ui-dist` | `.output/public/` directory (runs `npm ci`, the Node harnesses `tests/auth-regression.mjs`, `tests/span-tree.mjs`, `tests/log-preferences.mjs`, `tests/image-cache-gc.mjs`, `typecheck`, then `build`) |
+| `ui` | `dagger call -m ./dagger --src . ui export --path ui-dist` | `.output/public/` directory (runs `npm ci`, the Node harnesses `tests/auth-regression.mjs`, `tests/span-tree.mjs`, `tests/log-preferences.mjs`, `tests/image-cache-gc.mjs`, `typecheck`, `build`, then `tests/workflow-dispatch-modal.mjs` — a Playwright/Chromium headless check of the `/workflows` dispatch dialog against the generated SPA, which self-SKIPs when no browser is installed) |
 | `build` | `dagger call -m ./dagger --src . build export --path .` | `bin/` directory with both binaries (the returned directory already contains `bin/`, so export to `.`) |
 | `docker` | `dagger call -m ./dagger --src . docker --version dev` | built `Container` (`--version` optional: baked into the UI footer via the `APP_VERSION` build arg; empty = `unknown`) |
 | `helm` | `dagger call -m ./dagger --src . helm` | (no return value; fails on error) |

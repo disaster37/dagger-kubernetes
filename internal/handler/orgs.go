@@ -2,7 +2,6 @@ package handler
 
 import (
 	"context"
-	"errors"
 	"sort"
 	"time"
 
@@ -367,65 +366,6 @@ func (s *Server) handleOrgRemoveMember(ctx context.Context, c *app.RequestContex
 		return
 	}
 	if err := s.orgs.RemoveMember(ctx, s.canonicalOrgID(ctx, c.Param("org")), c.Param("userID")); err != nil {
-		s.writeServiceError(c, err)
-		return
-	}
-	c.SetStatusCode(consts.StatusNoContent)
-}
-
-// handleOrgTokenMeta returns the masked org token metadata (member/admin only).
-func (s *Server) handleOrgTokenMeta(ctx context.Context, c *app.RequestContext) {
-	id, ok := s.resolveIdentity(ctx, c)
-	if !ok {
-		return
-	}
-	if s.orgs == nil {
-		writeError(c, consts.StatusNotFound, "org not found")
-		return
-	}
-	if !s.orgAllowed(ctx, id, s.canonicalOrgID(ctx, c.Param("org"))) {
-		writeError(c, consts.StatusForbidden, "forbidden")
-		return
-	}
-	t, err := s.orgs.TokenMeta(ctx, s.canonicalOrgID(ctx, c.Param("org")))
-	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			writeJSON(c, domain.ConnectTokenMeta{Exists: false})
-			return
-		}
-		s.writeServiceError(c, err)
-		return
-	}
-	writeJSON(c, t)
-}
-
-// handleOrgTokenGenerate issues/rotates the org-scoped dag_<org>_ token.
-func (s *Server) handleOrgTokenGenerate(ctx context.Context, c *app.RequestContext) {
-	if !s.requireOrgAdmin(ctx, c, s.canonicalOrgID(ctx, c.Param("org"))) {
-		return
-	}
-	if s.orgs == nil {
-		writeError(c, consts.StatusServiceUnavailable, "org service unavailable")
-		return
-	}
-	pt, t, err := s.orgs.GenerateToken(ctx, s.canonicalOrgID(ctx, c.Param("org")))
-	if err != nil {
-		s.writeServiceError(c, err)
-		return
-	}
-	c.JSON(consts.StatusCreated, map[string]any{"token": pt, "meta": t})
-}
-
-// handleOrgTokenRevoke revokes the org token.
-func (s *Server) handleOrgTokenRevoke(ctx context.Context, c *app.RequestContext) {
-	if !s.requireOrgAdmin(ctx, c, s.canonicalOrgID(ctx, c.Param("org"))) {
-		return
-	}
-	if s.orgs == nil {
-		writeError(c, consts.StatusServiceUnavailable, "org service unavailable")
-		return
-	}
-	if err := s.orgs.RevokeToken(ctx, s.canonicalOrgID(ctx, c.Param("org"))); err != nil {
 		s.writeServiceError(c, err)
 		return
 	}

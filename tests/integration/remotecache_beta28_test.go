@@ -196,9 +196,9 @@ func TestRemoteCacheBeta28FakeEngine(t *testing.T) {
 	tokensSvc := service.NewTokenService(tokenRepo, logger, nil)
 	jwtSvc := service.NewJWTService([]byte("integration-secret-32-bytes-ok!!"), 15*time.Minute, 168*time.Hour)
 	orgsSvc, orgID := newIntegrationOrgService(t, store, groupRepo, tokensSvc, logger)
-	orgToken, _, err := tokensSvc.GenerateFor(context.Background(), "org:"+orgID, "dag_default_")
+	orgToken, _, err := tokensSvc.GenerateFor(context.Background(), "engine:"+orgID, "dge_default_")
 	if err != nil {
-		t.Fatalf("mint org token: %v", err)
+		t.Fatalf("mint engine token: %v", err)
 	}
 
 	authSvc := service.NewAuthService(usersSvc, groupRepo, tokensSvc, jwtSvc, nil, logger)
@@ -386,9 +386,9 @@ func TestRemoteCacheBeta28DuplicateHello(t *testing.T) {
 	tokensSvc := service.NewTokenService(tokenRepo, logger, nil)
 	jwtSvc := service.NewJWTService([]byte("integration-secret-32-bytes-ok!!"), 15*time.Minute, 168*time.Hour)
 	orgsSvc, orgID := newIntegrationOrgService(t, store, groupRepo, tokensSvc, logger)
-	orgToken, _, err := tokensSvc.GenerateFor(context.Background(), "org:"+orgID, "dag_default_")
+	orgToken, _, err := tokensSvc.GenerateFor(context.Background(), "engine:"+orgID, "dge_default_")
 	if err != nil {
-		t.Fatalf("mint org token: %v", err)
+		t.Fatalf("mint engine token: %v", err)
 	}
 	authSvc := service.NewAuthService(usersSvc, groupRepo, tokensSvc, jwtSvc, nil, logger)
 	authSvc.SetOrgRepository(repository.NewOrgRepo(store))

@@ -1,5 +1,14 @@
 # ADR-075: Webhook enrollment modes
 
+> **Revision (2026-12-28, ADR-080 / SEC-001):** the `telemetry` mode no longer
+> implies an auto-provisioned credential. A telemetry-mode repository authenticates
+> with a manually placed telemetry service-account token (see ADR-076 revision).
+> That credential is deny-default: OTLP ingest only, bound to its repository
+> allowlist and to a per-account/per-repository rate limit. It is denied GraphQL,
+> cache (including OTLP cache events), engine provisioning, artifacts, callbacks
+> and approvals.
+
+
 ## Status
 Accepted
 

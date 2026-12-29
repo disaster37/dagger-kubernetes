@@ -2343,3 +2343,93 @@ func TestK8sEngineCloudURL(t *testing.T) {
 		t.Errorf("DAGGER_CLOUD_URL appears %d times, want 1", count)
 	}
 }
+
+// TestK8sForkScopeRendersCredentialFreeFleet proves SEC-003's credential scrub
+// at the pod-spec level: a fork-scoped provider renders no engine bearer token,
+// no remote-cache token, no remoteCache.url in the engine config, and no engine
+// token Secret — so a fork engine pod is credential-free and cannot reach the
+// org cache.
+func TestK8sForkScopeRendersCredentialFreeFleet(t *testing.T) {
+	base, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.RemoteCacheURL = "https://cache.example.com"
+		cfg.RemoteCacheToken = "shared-cache-secret"
+		cfg.PublicURL = "https://supv.example.com"
+	})
+	p := base.WithScope(domain.ForkScope("acme")).(*K8sProvider)
+	calls := 0
+	p.SetEngineTokenProvider(func(context.Context, string) (string, error) {
+		calls++
+		return "dge_acme_bearer", nil
+	})
+
+	if err := p.EnsureStatefulSet(testEngineVersion, testEngineImage); err != nil {
+		t.Fatalf("EnsureStatefulSet: %v", err)
+	}
+
+	sts, err := cs.AppsV1().StatefulSets("dagger-kubernetes").Get(context.Background(), p.stsName(testEngineVersion), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get statefulset: %v", err)
+	}
+	env := sts.Spec.Template.Spec.Containers[0].Env
+	for _, v := range env {
+		if v.Name == "DAGGER_CLOUD_TOKEN" {
+			t.Fatalf("a fork engine pod must carry no bearer credential: %+v", v)
+		}
+	}
+
+	cfgMaps, err := cs.CoreV1().ConfigMaps("dagger-kubernetes").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list configmaps: %v", err)
+	}
+	for _, cm := range cfgMaps.Items {
+		rendered := ""
+		for _, v := range cm.Data {
+			rendered += v
+		}
+		if strings.Contains(rendered, "cache.example.com") || strings.Contains(rendered, "shared-cache-secret") {
+			t.Fatalf("fork engine config must not contain a remote cache: %s", rendered)
+		}
+	}
+
+	secrets, err := cs.CoreV1().Secrets("dagger-kubernetes").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list secrets: %v", err)
+	}
+	for _, s := range secrets.Items {
+		if strings.HasSuffix(s.Name, "-engine-token") {
+			t.Fatalf("a fork fleet must not provision an engine token secret: %s", s.Name)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("a fork provider must never resolve an engine token, got %d lookups", calls)
+	}
+}
+
+// TestK8sTrustedScopeKeepsEngineToken is the positive control: a trusted
+// (non-fork) provider still injects the engine bearer token and the remote
+// cache configuration.
+func TestK8sTrustedScopeKeepsEngineToken(t *testing.T) {
+	base, cs := defaultK8sProvider(func(cfg *K8sProviderConfig) {
+		cfg.RemoteCacheURL = "https://cache.example.com"
+		cfg.PublicURL = "https://supv.example.com"
+	})
+	p := base.WithScope("acme").(*K8sProvider)
+	p.SetEngineTokenProvider(func(context.Context, string) (string, error) { return "dge_acme_bearer", nil })
+
+	if err := p.EnsureStatefulSet(testEngineVersion, testEngineImage); err != nil {
+		t.Fatalf("EnsureStatefulSet: %v", err)
+	}
+	sts, err := cs.AppsV1().StatefulSets("dagger-kubernetes").Get(context.Background(), p.stsName(testEngineVersion), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get statefulset: %v", err)
+	}
+	found := false
+	for _, v := range sts.Spec.Template.Spec.Containers[0].Env {
+		if v.Name == "DAGGER_CLOUD_TOKEN" && v.ValueFrom != nil && v.ValueFrom.SecretKeyRef != nil {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("a trusted engine pod must receive the engine bearer token from its Secret")
+	}
+}

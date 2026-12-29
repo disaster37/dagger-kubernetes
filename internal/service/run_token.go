@@ -26,3 +26,10 @@ func VerifyRunToken(hash, token string) bool {
 	}
 	return subtle.ConstantTimeCompare([]byte(hash), []byte(hashRunToken(token))) == 1
 }
+
+// HashRunCredential returns the storage hash of a per-run credential plaintext.
+// Only this hash is persisted; the plaintext lives solely in the run's job
+// environment.
+func HashRunCredential(token string) string {
+	return hashRunToken(token)
+}

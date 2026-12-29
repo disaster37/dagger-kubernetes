@@ -92,6 +92,10 @@ func webhookHeaders(c *app.RequestContext) map[string]string {
 		"X-GitHub-Event":      string(c.Request.Header.Peek("X-GitHub-Event")),
 		"X-Gitlab-Event":      string(c.Request.Header.Peek("X-Gitlab-Event")),
 		"X-Gitea-Event":       string(c.Request.Header.Peek("X-Gitea-Event")),
+		// Provider delivery IDs drive the replicated dedup gate (SEC-007).
+		"X-GitHub-Delivery":   string(c.Request.Header.Peek("X-GitHub-Delivery")),
+		"X-Gitlab-Event-UUID": string(c.Request.Header.Peek("X-Gitlab-Event-UUID")),
+		"X-Gitea-Event-UUID":  string(c.Request.Header.Peek("X-Gitea-Event-UUID")),
 	}
 }
 
@@ -459,6 +463,12 @@ func (s *Server) handleCheckRunApprove(ctx context.Context, c *app.RequestContex
 	if !ok {
 		return
 	}
+	// SEC-003: a fork run is released only by the forge-verified PR comment
+	// tag, never by a REST call.
+	if record.IsFork {
+		writeError(c, consts.StatusForbidden, "fork runs require a verified PR comment tag")
+		return
+	}
 	id := identityOf(c)
 	var req approveCheckRequest
 	if !decodeBody(c, &req) {
@@ -482,6 +492,12 @@ func (s *Server) handleCheckRunRerun(ctx context.Context, c *app.RequestContext)
 	}
 	record, ok := s.loadCheckRunForCaller(ctx, c)
 	if !ok {
+		return
+	}
+	// SEC-003: a fork run is re-dispatched only by a fresh forge-verified PR
+	// comment tag, never by a REST call.
+	if record.IsFork {
+		writeError(c, consts.StatusForbidden, "fork runs require a verified PR comment tag")
 		return
 	}
 	var filters domain.CheckRunFilters

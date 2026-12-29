@@ -141,7 +141,9 @@ func (failingDispatchRunner) Run(context.Context, *domain.CheckRunSpec) error {
 }
 func (failingDispatchRunner) CancelSuperseded(context.Context, string, string) error { return nil }
 func (failingDispatchRunner) JobStatus(context.Context, string) (domain.JobState, error) {
-	return domain.JobStateActive, nil
+	// No job is ever created by this runner, so the dispatch-idempotency check
+	// (SEC-007) must not mask the simulated dispatch failure.
+	return domain.JobStateUnknown, nil
 }
 
 func TestResidualRunnerFailureMarksFailedAndDelete(t *testing.T) {

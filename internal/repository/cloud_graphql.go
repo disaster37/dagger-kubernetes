@@ -18,9 +18,51 @@ import (
 type graphqlIdentityKey struct{}
 
 // GraphQLIdentity is the authenticated caller for a Cloud GraphQL request.
+// RunID/Repo/IsFork describe a machine credential bound to one run: resolvers
+// use them to keep a fork run credential inside its own repository (SEC-001).
 type GraphQLIdentity struct {
 	UserID string
 	OrgID  string
+	RunID  string
+	Repo   string
+	IsFork bool
+}
+
+// machineRepoBinding returns the repository a machine credential is limited to,
+// or "" when the caller is not repository-bound. Only fork runs are bound: a
+// trusted run or CI service account stays org-scoped (the root-field allowlist
+// already keeps it read-only).
+func machineRepoBinding(ctx context.Context) string {
+	id := graphqlIdentity(ctx)
+	if !id.IsFork {
+		return ""
+	}
+	return id.Repo
+}
+
+// machineRunBinding returns the run a machine credential is limited to, or ""
+// when the caller is not run-bound. A fork run credential sees only its own
+// check run: another run of the same repository belongs to a different
+// pipeline, and the fork credential has no business reading it.
+func machineRunBinding(ctx context.Context) string {
+	id := graphqlIdentity(ctx)
+	if !id.IsFork {
+		return ""
+	}
+	return id.RunID
+}
+
+// machineRecordVisible reports whether a check-run record is inside a machine
+// credential's resolver scope: the record must belong to the credential's
+// repository and, for a run-bound credential, be the credential's own run.
+func machineRecordVisible(ctx context.Context, repo, runID string) bool {
+	if bound := machineRepoBinding(ctx); bound != "" && !domain.EqualRepoSlug(repo, bound) {
+		return false
+	}
+	if bound := machineRunBinding(ctx); bound != "" && runID != bound {
+		return false
+	}
+	return true
 }
 
 // WithGraphQLIdentity attaches the caller identity to ctx.

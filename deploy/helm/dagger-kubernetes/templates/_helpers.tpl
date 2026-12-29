@@ -658,3 +658,50 @@ rotation, so it must never reach the cluster:
 {{- fail (printf "supervisor.topologySpread.maxSkew must be >= 1, got %v" .Values.supervisor.topologySpread.maxSkew) -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Canonical digest input for the supervisor `checksum/secret` annotation.
+The annotation must roll supervisor pods when mounted/injected Secret DATA
+changes, and must NOT roll them for template whitespace. Hashing the raw
+`include` output of secret.yaml (the historical design) failed the second
+requirement: a whitespace-only template edit — such as the metrics-token
+lookup block — changed the digest and rolled all pods on a chart-only
+upgrade. This helper instead emits a canonical JSON document (Go's json
+marshaler sorts map keys, so it is deterministic) holding exactly the data
+of the Secrets the chart renders in secret.yaml:
+  <fullname>-admin-password, <fullname>-jwt, <fullname>-oauth,
+  <fullname>-github-integration-oauth, engine-s3-auth, engine-image-auth,
+  <fullname>-minting-ca, <fullname>-tls.
+Deliberate exclusions:
+  * <fullname>-metrics-token: /metrics re-reads the token file on every
+    request, so rotating the token requires no pod restart, and including a
+    per-render randAlphaNum value would make the digest unproducible on
+    fresh installs.
+  * Secrets referenced via *Ref values are not rendered by this chart and
+    never were part of the digest; changing a *Ref name/key updates the pod
+    template env directly, which rolls the pods on its own.
+*/}}
+{{- define "dagger-kubernetes.secretChecksum" -}}
+{{- $secrets := dict -}}
+{{- $fullname := include "dagger-kubernetes.fullname" . -}}
+{{- if and .Values.auth.bootstrapAdmin.password (not .Values.auth.bootstrapAdmin.secretRef.name) -}}
+{{- $_ := set $secrets (printf "%s-admin-password" $fullname) (dict "password" .Values.auth.bootstrapAdmin.password) -}}
+{{- end -}}
+{{- if and .Values.auth.jwt.secret (not .Values.auth.jwt.secretRef.name) -}}
+{{- $_ := set $secrets (printf "%s-jwt" $fullname) (dict "secret" .Values.auth.jwt.secret) -}}
+{{- end -}}
+{{- if and .Values.auth.oauth.clientSecret (not .Values.auth.oauth.clientSecretRef.name) -}}
+{{- $_ := set $secrets (printf "%s-oauth" $fullname) (dict "client_secret" .Values.auth.oauth.clientSecret) -}}
+{{- end -}}
+{{- if and .Values.supervisor.config.forge.github.oauth.clientSecret (not .Values.supervisor.config.forge.github.oauth.clientSecretRef.name) -}}
+{{- $_ := set $secrets (printf "%s-github-integration-oauth" $fullname) (dict "client_secret" .Values.supervisor.config.forge.github.oauth.clientSecret) -}}
+{{- end -}}
+{{- $_ := set $secrets "engine-s3-auth" (dict "accessKey" (include "dagger-kubernetes.s3AccessKey" .) "secretKey" (include "dagger-kubernetes.s3SecretKey" .)) -}}
+{{- $_ := set $secrets "engine-image-auth" (dict ".dockerconfigjson" (.Values.supervisor.config.fleet.engineDockerConfig | default "e30K")) -}}
+{{- if and .Values.supervisor.dataplane.tls.caCrt .Values.supervisor.dataplane.tls.caKey -}}
+{{- $_ := set $secrets (printf "%s-minting-ca" $fullname) (dict "ca.crt" .Values.supervisor.dataplane.tls.caCrt "ca.key" .Values.supervisor.dataplane.tls.caKey) -}}
+{{- end -}}
+{{- if and .Values.supervisor.dataplane.tls.crt .Values.supervisor.dataplane.tls.key -}}
+{{- $_ := set $secrets (printf "%s-tls" $fullname) (dict "tls.crt" (.Values.supervisor.dataplane.tls.crt | b64enc) "tls.key" (.Values.supervisor.dataplane.tls.key | b64enc)) -}}
+{{- end -}}
+{{- $secrets | toJson -}}
+{{- end -}}

@@ -125,30 +125,40 @@ func TestQuotaUsageByGroup(t *testing.T) {
 	}
 }
 
-func TestQuotaOrgTokenAdmitted(t *testing.T) {
-	g := &domain.Group{ID: "g1", OrgID: "acme", Name: "G1", AgentAvailable: true, MaxRunnerSessions: 8}
-	q := newQuotaForTest(t, []*domain.Group{g}, map[string][]string{"g1": {"u"}}, &stubSessionStore{})
-	id := &domain.Identity{UserID: "org:acme", OrgID: "acme", Role: domain.RoleUser}
-	if _, err := q.CheckEngineAccess(context.Background(), "", id); err != nil {
-		t.Fatalf("org token: %v", err)
+// machineIdentity is an org-pinned machine credential (a service account): it
+// has no group membership of its own, so every group in the org lends it its
+// max_runner_sessions budget.
+func machineIdentity() *domain.Identity {
+	return &domain.Identity{
+		UserID:      "svc-1",
+		OrgID:       "acme",
+		Role:        domain.RoleUser,
+		Method:      domain.AuthServiceAccountToken,
+		AccountType: string(domain.AccountTypeService),
 	}
 }
 
-func TestQuotaOrgTokenFreshOrgAdmitted(t *testing.T) {
+func TestQuotaServiceAccountAdmitted(t *testing.T) {
+	g := &domain.Group{ID: "g1", OrgID: "acme", Name: "G1", AgentAvailable: true, MaxRunnerSessions: 8}
+	q := newQuotaForTest(t, []*domain.Group{g}, map[string][]string{"g1": {"u"}}, &stubSessionStore{})
+	if _, err := q.CheckEngineAccess(context.Background(), "", machineIdentity()); err != nil {
+		t.Fatalf("service account: %v", err)
+	}
+}
+
+func TestQuotaServiceAccountFreshOrgAdmitted(t *testing.T) {
 	q := newQuotaForTest(t, nil, nil, &stubSessionStore{})
-	id := &domain.Identity{UserID: "org:acme", OrgID: "acme", Role: domain.RoleUser}
-	if _, err := q.CheckEngineAccess(context.Background(), "", id); err != nil {
+	if _, err := q.CheckEngineAccess(context.Background(), "", machineIdentity()); err != nil {
 		t.Fatalf("fresh org: %v", err)
 	}
 }
 
-func TestQuotaOrgTokenExhausted(t *testing.T) {
+func TestQuotaServiceAccountExhausted(t *testing.T) {
 	g := &domain.Group{ID: "g1", OrgID: "acme", Name: "G1", AgentAvailable: true, MaxRunnerSessions: 1}
 	sessions := &stubSessionStore{}
 	sessions.Register("acme", "fp1", "v", "pod", "inst", "trace", "u")
 	q := newQuotaForTest(t, []*domain.Group{g}, map[string][]string{"g1": {"u"}}, sessions)
-	id := &domain.Identity{UserID: "org:acme", OrgID: "acme", Role: domain.RoleUser}
-	if _, err := q.CheckEngineAccess(ctxBackground(), "", id); err != domain.ErrQuotaExhausted {
+	if _, err := q.CheckEngineAccess(ctxBackground(), "", machineIdentity()); err != domain.ErrQuotaExhausted {
 		t.Fatalf("exhausted: %v", err)
 	}
 }

@@ -89,7 +89,7 @@ type K8sProviderConfig struct {
 	RemoteCacheURL      string                         // engine.json remoteCache.url (>= v1.0.0-beta.28 only)
 	PublicURL           string                         // DAGGER_CLOUD_URL injected into engine pods (OTLP/engine-events target)
 	RemoteCacheToken    string                         // legacy shared DAGGER_CLOUD_TOKEN (single-org shared mode)
-	OrgTokenProvider    func(ctx context.Context, orgID string) (string, error)
+	EngineTokenProvider func(ctx context.Context, orgID string) (string, error)
 	// WaitReadyTimeout bounds WaitForReady. Zero applies the default (10m).
 	WaitReadyTimeout time.Duration
 }
@@ -157,9 +157,9 @@ func (p *K8sProvider) SetRemoteCache(url, token string) {
 	p.cfg.RemoteCacheToken = token
 }
 
-// SetOrgTokenProvider wires on-demand per-org engine token minting.
-func (p *K8sProvider) SetOrgTokenProvider(fn func(ctx context.Context, orgID string) (string, error)) {
-	p.cfg.OrgTokenProvider = fn
+// SetEngineTokenProvider wires on-demand per-org trusted engine token (dge_) minting.
+func (p *K8sProvider) SetEngineTokenProvider(fn func(ctx context.Context, orgID string) (string, error)) {
+	p.cfg.EngineTokenProvider = fn
 }
 
 // WithScope returns a shallow copy of the provider scoped to orgSlug. An empty
@@ -192,8 +192,19 @@ func (p *K8sProvider) serviceName(version string) string {
 // renderEngineConfig renders the fleet-wide Dagger engine configuration for a
 // specific engine version. The remote cache key is version-gated because the
 // engine rejects unknown config keys fatally.
+//
+// Fork-scoped fleets render WITHOUT remoteCache.url: a fork engine pod must not
+// reach the org-namespace cache, and it carries no credential to authenticate
+// there anyway.
 func (p *K8sProvider) renderEngineConfig(version string) ([]byte, error) {
-	return buildEngineConfig(&p.cfg, version).render()
+	cfg := &p.cfg
+	if _, fork := domain.ParseForkScope(p.scope); fork {
+		stripped := *cfg
+		stripped.RemoteCacheURL = ""
+		stripped.RemoteCacheToken = ""
+		cfg = &stripped
+	}
+	return buildEngineConfig(cfg, version).render()
 }
 
 func (p *K8sProvider) EnsureStatefulSet(version, image string) error {
@@ -212,8 +223,10 @@ func (p *K8sProvider) EnsureStatefulSet(version, image string) error {
 		return fmt.Errorf("ensure engine config map: %w", err)
 	}
 
-	if err := p.ensureEngineTokenSecret(ctx); err != nil {
-		return fmt.Errorf("ensure engine token secret: %w", err)
+	if _, fork := domain.ParseForkScope(p.scope); !fork {
+		if err := p.ensureEngineTokenSecret(ctx); err != nil {
+			return fmt.Errorf("ensure engine token secret: %w", err)
+		}
 	}
 
 	name := p.stsName(version)
@@ -360,8 +373,13 @@ func (p *K8sProvider) buildStatefulSet(name, version, image string, labelMap map
 // specs).
 func (p *K8sProvider) engineEnv() []corev1.EnvVar {
 	env := make([]corev1.EnvVar, 0, len(p.cfg.ExtraEnv)+len(p.cfg.ExtraEnvFrom)+1)
+	// Fork engine pods are credential-free by design: they receive neither the
+	// engine bearer token nor the legacy shared remote-cache token, so no
+	// org-wide credential is ever fork-reachable.
+	_, fork := domain.ParseForkScope(p.scope)
 	switch {
-	case p.scope != "" && p.cfg.OrgTokenProvider != nil:
+	case fork:
+	case p.scope != "" && p.cfg.EngineTokenProvider != nil:
 		env = append(env, corev1.EnvVar{
 			Name: "DAGGER_CLOUD_TOKEN",
 			ValueFrom: &corev1.EnvVarSource{
@@ -550,18 +568,18 @@ func engineTokenSecretName(orgID string) string {
 // ensureEngineTokenSecret mints (or refreshes) the org's engine token and
 // writes it to Secret/dagger-engine-token-<orgID>.
 func (p *K8sProvider) ensureEngineTokenSecret(ctx context.Context) error {
-	if p.scope == "" || p.cfg.OrgTokenProvider == nil {
+	if p.scope == "" || p.cfg.EngineTokenProvider == nil {
 		return nil
 	}
-	token, err := p.cfg.OrgTokenProvider(ctx, p.scope)
+	token, err := p.cfg.EngineTokenProvider(ctx, p.scope)
 	if err != nil {
 		return err
 	}
-	return p.EnsureOrgTokenSecret(ctx, p.scope, token)
+	return p.EnsureEngineTokenSecret(ctx, p.scope, token)
 }
 
-// EnsureOrgTokenSecret creates or updates the per-org engine token Secret.
-func (p *K8sProvider) EnsureOrgTokenSecret(ctx context.Context, orgID, token string) error {
+// EnsureEngineTokenSecret creates or updates the per-org engine token Secret.
+func (p *K8sProvider) EnsureEngineTokenSecret(ctx context.Context, orgID, token string) error {
 	if orgID == "" || token == "" {
 		return nil
 	}
@@ -593,8 +611,8 @@ func (p *K8sProvider) EnsureOrgTokenSecret(ctx context.Context, orgID, token str
 	return nil
 }
 
-// DeleteOrgTokenSecret removes the per-org engine token Secret.
-func (p *K8sProvider) DeleteOrgTokenSecret(ctx context.Context, orgID string) error {
+// DeleteEngineTokenSecret removes the per-org engine token Secret.
+func (p *K8sProvider) DeleteEngineTokenSecret(ctx context.Context, orgID string) error {
 	err := p.clientset.CoreV1().Secrets(p.cfg.Namespace).Delete(ctx, engineTokenSecretName(orgID), metav1.DeleteOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete secret: %w", err)

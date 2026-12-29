@@ -56,6 +56,11 @@ type dynamicMintingState struct {
 	keyring      *keyring.TLSKeyring
 	serverLeaf   tls.Certificate
 	internalLeaf tls.Certificate
+	// clientLeaf is the minting-CA-signed client certificate the
+	// follower->leader forward hop presents. The internal control listener
+	// requires and verifies a client certificate (SEC-006), so the forward hop
+	// cannot be served without a real leaf.
+	clientLeaf tls.Certificate
 }
 
 var (
@@ -93,10 +98,16 @@ func NewDynamicMintingCA(cfg DynamicMintingCAConfig) (*DynamicMintingCA, error) 
 	if err != nil {
 		return nil, err
 	}
+	clientLeaf, err := cfg.Provider.issueOrReuseServerCert(ca, "client.crt", "client.key", "supervisor-client", nil, nil)
+	if err != nil {
+		return nil, err
+	}
 	pool := ca.CertPool()
-	d.state.Store(&dynamicMintingState{active: ca, pool: pool, serverLeaf: serverLeaf, internalLeaf: internalLeaf})
-	d.internalProvider = rafttransport.NewDynamicTLSProvider(internalLeaf, pool, pool, false)
-	d.forwardProvider = rafttransport.NewDynamicTLSProvider(tls.Certificate{}, pool, pool, false)
+	d.state.Store(&dynamicMintingState{active: ca, pool: pool, serverLeaf: serverLeaf, internalLeaf: internalLeaf, clientLeaf: clientLeaf})
+	// SEC-006: the internal listener requires a minting-CA client certificate
+	// (RequireAndVerifyClientCert), so the forward hop must present one.
+	d.internalProvider = rafttransport.NewDynamicTLSProvider(internalLeaf, pool, pool, true)
+	d.forwardProvider = rafttransport.NewDynamicTLSProvider(clientLeaf, pool, pool, true)
 	d.embeddedProvider = rafttransport.NewDynamicTLSProvider(serverLeaf, pool, pool, false)
 	return d, nil
 }
@@ -257,6 +268,7 @@ func (d *DynamicMintingCA) applyKeyring(kr *keyring.TLSKeyring) error {
 	prev := d.state.Load()
 	serverLeaf := prev.serverLeaf
 	internalLeaf := prev.internalLeaf
+	clientLeaf := prev.clientLeaf
 	if prev.active == nil || !sameCert(prev.active.CACertificate(), ca.CACertificate()) {
 		serverSANs, serverIPs := d.provider.requiredServerSANs()
 		serverLeaf, err = d.provider.issueOrReuseServerCert(ca, "server.crt", "server.key", "supervisor-server", serverSANs, serverIPs)
@@ -264,6 +276,10 @@ func (d *DynamicMintingCA) applyKeyring(kr *keyring.TLSKeyring) error {
 			return err
 		}
 		internalLeaf, err = d.provider.issueOrReuseServerCert(ca, "server-internal.crt", "server-internal.key", "supervisor-internal", d.provider.internalServerSANs(), nil)
+		if err != nil {
+			return err
+		}
+		clientLeaf, err = d.provider.issueOrReuseServerCert(ca, "client.crt", "client.key", "supervisor-client", nil, nil)
 		if err != nil {
 			return err
 		}
@@ -275,10 +291,11 @@ func (d *DynamicMintingCA) applyKeyring(kr *keyring.TLSKeyring) error {
 		keyring:      kr.Clone(),
 		serverLeaf:   serverLeaf,
 		internalLeaf: internalLeaf,
+		clientLeaf:   clientLeaf,
 	})
 	d.embeddedProvider.Update(serverLeaf, pool, pool)
 	d.internalProvider.Update(internalLeaf, pool, pool)
-	d.forwardProvider.Update(tls.Certificate{}, pool, pool)
+	d.forwardProvider.Update(clientLeaf, pool, pool)
 	d.logger.WithFields(logrus.Fields{
 		"term":          kr.Term,
 		"active_key_id": kr.ActiveKeyID,
