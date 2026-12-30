@@ -1000,7 +1000,11 @@ func TestDirectLiteralServerStillCapped(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	waitFor(t, "probe connection released", func() bool { return guard.len() == 0 })
+	// A successful dial only proves the kernel queued the probe; wait for Hertz
+	// to accept and release it before taking the dropped-counter baseline.
+	waitFor(t, "probe connection released", func() bool {
+		return guard.releases.Load() == 1 && guard.len() == 0
+	})
 
 	dropped := s.metrics.ControlConnectionsDroppedTotal
 	inUse := s.metrics.ControlConnectionsInUse.WithLabelValues("public")
