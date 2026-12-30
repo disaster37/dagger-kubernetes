@@ -497,9 +497,9 @@ inline comments. The sections below summarise the most important ones.
 |                 | `autopilot.min_quorum` / `stabilization_time` / `heartbeat_interval` | `2` / `10s` / `1s`                    | Minimum voters preserved by autopilot, membership-change spacing, leader heartbeat check.                                                      |
 |                 | `join.retry_interval` / `join.max_concurrent` | `2s` / `20`                                          | Membership reconcile retry cadence and worker bound.                                                                                          |
 |                 | `tls.enabled`                             | `false` (chart: `true`)                                  | mTLS for the Raft transport. **Mandatory for the StatefulSet lifecycle**: with `statefulset_name` set, `replicas > 1`, or more than one static peer the supervisor refuses to start without it and the chart fails to render (plaintext Raft would carry password hashes, token ciphertexts, the JWT secret and the token-encryption key in the clear). |
-|                 | `tls.trust_anchor_ca_cert`                | —                                                        | **Not supported**: `AdditionalTrustAnchorPEM` is only used when seeding a keyring with an external legacy anchor, which this project never does (runbook-only, ADR-071). |
+|                 | `tls.trust_anchor_ca_cert`                | —                                                        | **Not supported**: `AdditionalTrustAnchorPEM` is only used when seeding a keyring with an external legacy anchor, which this project never does (runbook-only, ADR-071). The built-in shared-ca → self-signed migration injects its own trust-only anchor in code (ADR-084). |
 |                 | `tls.dir`                                 | `<database.dir>/tls`                                     | Internal raft CA + per-pod leaf cert directory.                                                                                               |
-|                 | `tls.pki_mode`                            | `self-signed`                                            | Transport PKI: `self-signed` (new-install default) or `shared-ca` (legacy upgrades).                                                          |
+|                 | `tls.pki_mode`                            | `self-signed`                                            | Transport PKI: `self-signed` (new-install default) or `shared-ca` (legacy). Changing it on a running cluster is the only action an upgrade needs: the supervisor migrates a `shared-ca` keyring to self-signed automatically and in-band (ADR-084). |
 |                 | `tls.validity`                            | `8760h`                                                  | Leaf cert TTL.                                                                                                                                |
 |                 | `tls.ca_validity`                         | `262800h`                                                | CA certificate validity (30 years).                                                                                                           |
 |                 | `tls.rotation_period`                     | `24h`                                                    | How often TLS material is rotated.                                                                                                            |
@@ -2422,9 +2422,22 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   `raft.statefulset_name` + `raft.headless_service` yourself.
 - **Transport TLS:** the Raft transport is **mTLS** when `raft.tls.enabled` is
   true (the Helm chart default). New installations default to `pki_mode:
-  self-signed` (Vault-style keyring verification); existing installations
-  upgrading from the previous release must stay on `pki_mode: shared-ca` for
-  the first rollout, then migrate during a controlled rotation. In SharedCA
+  self-signed` (Vault-style keyring verification). An existing `pki_mode:
+  shared-ca` installation is migrated **automatically**: change the Helm value
+  (or drop the override, since `self-signed` is the chart default) and let
+  `helm upgrade` roll the StatefulSet — no CLI, Secret or FSM step. On its first
+  leader tick the supervisor sees self-signed configured with a stable
+  shared-ca keyring and commits **one** Raft log entry: a `STAGED` keyring whose
+  active key is the legacy CA as a **keyless trust-only anchor** and whose
+  pending key is a fresh self-signed key (the "CA injection" — it lives in the
+  replicated keyring, so it is included in the FSM and in every keyring
+  snapshot, and published to the `<release>-raft-ca` Secret by the upstream
+  rotator). The transport then trusts **both** views (`CAPool` = legacy CA,
+  `SelfSignedCerts` = the pinned new cert) while old and new pods overlap; the
+  upstream phased rotation activates the self-signed key (`ACTIVE_DUAL`) and
+  prunes the anchor only after **every** voter installed the dual-trust
+  keyring, so the settled Secret carries just the self-signed cert + key.
+  Downtime is zero and no human action is involved (ADR-084). In SharedCA
   mode a self-signed internal CA is generated with `goca` and shared across
   pods via the `<release>-raft-ca` Kubernetes Secret;
   each pod issues itself a per-node leaf certificate (SANs = pod DNS names +
@@ -2596,9 +2609,11 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
   Minting CA Secret and trust-bundle ConfigMap. There is no second writer and
   no downstream keyring-rotation gate: the library's exact
   `(term, applied_index, digest)` installation gate governs every phase.
-  Importing an external legacy CA (`ImportGeneratedBootstrap`,
-  `AdditionalTrustAnchorPEM`, trust-only keyrings) is a **runbook-only**
-  operation this project never performs in code (ADR-071).
+  Importing an **external** legacy CA (`ImportGeneratedBootstrap`,
+  `AdditionalTrustAnchorPEM`) stays a **runbook-only** operation this project
+  never performs in code (ADR-071). The one in-code exception is the built-in
+  `shared-ca` → `self-signed` transport migration, which builds a trust-only
+  anchor from the *replicated* keyring CA it is already running (ADR-084).
 - **Bootstrap-Secret admission guard:** the chart renders a
   `ValidatingAdmissionPolicy` + binding (`failurePolicy: Fail`, `Deny` + `Audit`)
   that restricts `CREATE`/`UPDATE` of the managed `<release>-raft-ca`
@@ -2616,7 +2631,9 @@ uses `go-raft/httpext.Forwarder`, which preserves incremental SSE streaming and
 - **Diagnostics:** `GET /api/v1/status` (authenticated) includes a `raft`
   snapshot with cluster/node ID, committed servers, desired replicas and
   generation, leader/indexes, keyring term/index/digest/active/presentation key
-  IDs/phase/install error, and drain/removed/tombstone state. It never exposes
+  IDs/phase/install error, per-key modes (`key_modes`, e.g.
+  `["shared-ca+trust-only","self-signed"]` mid-migration), and
+  drain/removed/tombstone state. It never exposes
   keys, sealed material, bootstrap tokens, or Secret contents.
 - **No HPA:** the chart deliberately offers **no** supervisor autoscaling —
   the Raft voter count must equal the pod count exactly, and an HPA cannot

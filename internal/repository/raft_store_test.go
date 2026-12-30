@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	raftconfig "github.com/disaster37/go-raft/config"
 	"github.com/disaster37/go-raft/discovery"
 	"github.com/disaster37/go-raft/keyring"
 	"github.com/disaster37/go-raft/pki"
@@ -416,6 +417,69 @@ func freeTCPAddr(t *testing.T) string {
 	return addr
 }
 
+// newTestSelfSignedKeyring returns a Term=1 keyring holding one self-signed key.
+func newTestSelfSignedKeyring(t *testing.T) *keyring.TLSKeyring {
+	t.Helper()
+	key, err := keyring.GenerateTLSKeyWithGoca(raftconfig.PKIModeSelfSigned, "node-0", "dagger-kubernetes-raft", nil, nil, time.Hour, nil, time.Now())
+	if err != nil {
+		t.Fatalf("GenerateTLSKeyWithGoca: %v", err)
+	}
+	return &keyring.TLSKeyring{Keys: []*keyring.TLSKey{key}, ActiveKeyID: key.ID, Term: 1}
+}
+
+// TestRaftStoreReadApplyKeyring proves the keyring wrappers delegate to the
+// node: a committed keyring is readable from the local FSM.
+func TestRaftStoreReadApplyKeyring(t *testing.T) {
+	store := newTestRaftStore(t)
+	kr, err := store.ReadKeyring()
+	if err != nil {
+		t.Fatalf("ReadKeyring: %v", err)
+	}
+	if kr != nil {
+		t.Fatalf("ReadKeyring = %v, want nil before any keyring is committed", kr)
+	}
+
+	next := newTestSelfSignedKeyring(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	index, err := store.ApplyKeyring(ctx, next)
+	if err != nil {
+		t.Fatalf("ApplyKeyring: %v", err)
+	}
+	if index == 0 {
+		t.Fatal("ApplyKeyring returned index 0")
+	}
+	got, err := store.ReadKeyring()
+	if err != nil {
+		t.Fatalf("ReadKeyring after apply: %v", err)
+	}
+	if got == nil || got.Term != 1 || got.ActiveKeyID != next.ActiveKeyID {
+		t.Fatalf("ReadKeyring after apply = %+v, want term=1 active=%q", got, next.ActiveKeyID)
+	}
+}
+
+// TestRaftStoreApplyKeyringOnFollowerIsNotLeader proves the wrapper maps a
+// follower's apply refusal onto domain.ErrNotLeader.
+func TestRaftStoreApplyKeyringOnFollowerIsNotLeader(t *testing.T) {
+	stores := newThreeNodeRaftCluster(t)
+	leader := findLeader(t, stores)
+	var follower *RaftStore
+	for _, s := range stores {
+		if s != leader {
+			follower = s
+			break
+		}
+	}
+	if follower == nil {
+		t.Fatal("no follower found")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := follower.ApplyKeyring(ctx, newTestSelfSignedKeyring(t)); !errors.Is(err, domain.ErrNotLeader) {
+		t.Fatalf("follower ApplyKeyring error = %v, want domain.ErrNotLeader", err)
+	}
+}
+
 // TestRaftStoreAutoRenewsTLSKeyringAndLeaf proves the in-band keyring rotation
 // advances to Term >= 3, seals the active private key at rest, and keeps
 // replication running. The whole scenario is retried with a fresh cluster
@@ -474,7 +538,7 @@ func runRaftStoreAutoRenewsTLSKeyringAndLeaf(t *testing.T) error {
 	var applyErr error
 	replicated := false
 	for attempt := 0; attempt < 3 && !replicated; attempt++ {
-		waitForClusterSettled(t, stores, 3, 30*time.Second)
+		waitForClusterSettled(t, stores, 3)
 		for retry := 0; retry < 20; retry++ {
 			leader = findLeader(t, stores)
 			if applyErr = leader.apply(cmd); applyErr == nil {

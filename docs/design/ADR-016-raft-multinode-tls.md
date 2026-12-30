@@ -5,7 +5,7 @@
 > keyring (`PhasedRotator` + `DynamicTLSProvider`), and manual PEM mode
 > hot-reloads via `transport.FileWatcher`.
 
-- **Status:** Accepted (revised by ADR-029, ADR-050)
+- **Status:** Accepted (revised by ADR-029, ADR-050, ADR-084)
 - **Date:** 2026-08-17
 - **Builds on:** ADR-015 (Raft replaces SQLite)
 - **Related:** ADR-005 (embedded minting CA, goca), ADR-009 (clean architecture layering), ADR-015 (Raft replaces SQLite)
@@ -16,6 +16,14 @@
 > live cluster migrated from the `.svc`-only `clusterDomain` override back to
 > the `cluster.local` FQDN default (leaf certs lacking the FQDN SAN are
 > re-issued in place under the same CA). See ADR-029.
+
+> **Revision (2026-12-29, ADR-084):** the `tls.pki_mode` choice is no longer a
+> one-way door. Switching the transport PKI model from `shared-ca` to
+> `self-signed` is automatic and in-band: the leader injects the legacy CA into
+> the Raft FSM keyring as a keyless trust-only anchor and the upstream phased
+> rotation activates a self-signed key and prunes the anchor. The per-mode trust
+> view (`CAPool` vs exact-certificate pinning) described below is unchanged and
+> both views are live at the same time during the migration. See ADR-084.
 
 > **Revision (2026-09-22, ADR-041):** risk R3 / open question OQ1 ("a
 > leader-only Service is a future enhancement") is **resolved** — and
@@ -144,6 +152,12 @@ advertises its pod FQDN, and followers serve stale reads while returning
 | Auto (K8s) | `raft.tls.enabled=true`, no manual paths, K8s clientset + `raft.tls.ca_secret` set | Pod-0 (`os.Hostname()` ends in `-0`, or `raft.tls.ca_bootstrap=true`) generates the CA via goca and writes a K8s Secret; other pods poll it (bounded by `leader_wait_timeout`) before issuing their leaf. |
 | Manual | `raft.tls.ca_cert` + `raft.tls.cert` + `raft.tls.key` all set | Operator pre-provisions CA + leaf (e.g. cert-manager). No auto-generation, no Secret. |
 | Local-only | `raft.tls.enabled=true`, no manual paths, no K8s clientset | The node generates a CA + its own leaf locally. Multi-node is rejected in this mode. |
+
+`raft.tls.pki_mode` selects the transport PKI model inside those triggers:
+`shared-ca` (goca CA + per-pod FQDN leaves, verified by chain) or `self-signed`
+(each replicated key is presented directly, verified by exact pinning; the
+new-install default). A running `shared-ca` cluster migrates to `self-signed`
+automatically when the value changes (ADR-084).
 
 ### Resolved decisions
 

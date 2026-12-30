@@ -138,6 +138,14 @@ var helmTemplateMatrix = []helmVariant{
 		},
 	},
 	{
+		// Transport PKI mode switch (ADR-084): `pkiMode` is the only knob the
+		// automatic shared-ca -> self-signed migration needs, so the chart must
+		// render it verbatim into the supervisor ConfigMap (which also changes
+		// checksum/config and therefore rolls the StatefulSet).
+		sets:   []string{"--set", "supervisor.config.raft.tls.pkiMode=shared-ca"},
+		expect: []string{`pki_mode: "shared-ca"`},
+	},
+	{
 		// Kill switches: either feature can be turned off on its own, and the
 		// other keeps its enabled-by-default behavior.
 		sets:   []string{"--set", "supervisor.config.checks.enabled=false"},

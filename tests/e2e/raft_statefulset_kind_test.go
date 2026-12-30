@@ -217,6 +217,75 @@ func TestRaftStatefulSetLifecycle(t *testing.T) {
 		})
 	})
 
+	t.Run("E2E-13 pkiMode migration shared-ca to self-signed", func(t *testing.T) {
+		if adminPasswordErr != nil {
+			t.Skipf("E2E-13 requires the bootstrap admin password: %v", adminPasswordErr)
+		}
+		// E2E-6 already left the release on pkiMode=shared-ca; re-assert it so
+		// this scenario is self-contained, then perform the ONLY action the
+		// migration is allowed to need: a Helm upgrade back to the chart default
+		// (self-signed). The suite's rotationPeriod=20s bounds the wait for the
+		// phased rotation that prunes the legacy-CA anchor.
+		runWithTimeoutBudget(t, 30*time.Minute, func(ctx context.Context) {
+			if err := c.Install(ctx, image, "--set", "supervisor.config.raft.tls.pkiMode=shared-ca"); err != nil {
+				t.Fatalf("install shared-ca: %v", err)
+			}
+			if _, err := c.Run(ctx, "kubectl", "rollout", "status", fmt.Sprintf("statefulset/%s-dagger-kubernetes", c.Release),
+				"-n", c.Namespace, "--timeout=15m"); err != nil {
+				t.Fatalf("rollout status (shared-ca): %v", err)
+			}
+			if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {
+				t.Fatalf("ready on shared-ca: %v", err)
+			}
+
+			// Helm-only change: drop the override, so the chart default
+			// (self-signed) applies and the supervisor migrates in-band.
+			if err := c.Install(ctx, image); err != nil {
+				t.Fatalf("upgrade to the self-signed default: %v", err)
+			}
+			if _, err := c.Run(ctx, "kubectl", "rollout", "status", fmt.Sprintf("statefulset/%s-dagger-kubernetes", c.Release),
+				"-n", c.Namespace, "--timeout=15m"); err != nil {
+				t.Fatalf("rollout status (self-signed): %v", err)
+			}
+			if err := c.WaitReady(ctx, 3, podWaitTimeout); err != nil {
+				t.Fatalf("ready on self-signed: %v", err)
+			}
+
+			access := setupControlAccess(t, ctx, c, adminPassword)
+			settled, err := waitForSelfSignedKeyring(ctx, access, 5*time.Minute)
+			if err != nil {
+				t.Fatalf("keyring never converged after the pkiMode-only upgrade: %v", err)
+			}
+			t.Logf("settled keyring: term=%d active=%s phase=%s modes=%v",
+				settled.KeyringTerm, settled.ActiveKeyID, settled.RotationPhase, settled.KeyModes)
+
+			pods, err := c.SupervisorPods(ctx)
+			if err != nil {
+				t.Fatalf("list pods: %v", err)
+			}
+			if why := keyringConvergence(ctx, c, pods); why != "" {
+				t.Fatalf("keyring did not converge on every pod after migration: %s", why)
+			}
+			time.Sleep(10 * time.Second)
+			for _, pod := range pods {
+				recent := c.PodLogsSince(ctx, pod, 10*time.Second)
+				if strings.Contains(recent, "bad certificate") || strings.Contains(recent, "unknown authority") {
+					t.Fatalf("persistent TLS verification failures in %s after migration", pod)
+				}
+			}
+
+			// A further scheduled rotation must complete on its own, proving the
+			// migrated cluster keeps rotating self-signed material.
+			rotated, err := waitForKeyringTermAfter(ctx, access, settled.KeyringTerm, 5*time.Minute)
+			if err != nil {
+				t.Fatalf("no further self-signed rotation after the migration: %v", err)
+			}
+			if len(rotated.KeyModes) != 1 || rotated.KeyModes[0] != "self-signed" {
+				t.Fatalf("post-migration rotation modes = %v, want [self-signed]", rotated.KeyModes)
+			}
+		})
+	})
+
 	t.Run("E2E-8 scale-down reaping and retained-PVC rejoin", func(t *testing.T) {
 		runWithTimeoutBudget(t, 30*time.Minute, func(ctx context.Context) {
 			// 3 -> 1: the survivor must observe each removed ordinal leave the
@@ -658,6 +727,63 @@ func assertClusterIDStable(t *testing.T, ctx context.Context, c *rafthelpers.Clu
 	if strings.TrimSpace(out) == "" {
 		t.Fatal("cluster-id is missing from the Raft Secret")
 	}
+}
+
+// waitForSelfSignedKeyring polls the status API until the transport keyring has
+// settled on exactly one self-signed key in the stable phase.
+func waitForSelfSignedKeyring(ctx context.Context, access *rafthelpers.ControlAccess, timeout time.Duration) (rafthelpers.RaftStatus, error) {
+	deadline := time.Now().Add(timeout)
+	var last rafthelpers.RaftStatus
+	for time.Now().Before(deadline) {
+		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		st, err := access.RaftStatus(pollCtx)
+		cancel()
+		if err == nil {
+			last = st
+			if st.KeyCount == 1 && st.RotationPhase == "stable" && len(st.KeyModes) == 1 && st.KeyModes[0] == "self-signed" {
+				return st, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return last, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return last, fmt.Errorf("keyring stayed at term %d phase %q modes %v (want key_count=1, phase=stable, modes=[self-signed])",
+		last.KeyringTerm, last.RotationPhase, last.KeyModes)
+}
+
+// waitForKeyringTermAfter polls the status API until the transport keyring
+// advances past term, then waits for it to settle again on a single self-signed
+// key so the returned snapshot is a completed rotation, not a mid-phase one.
+func waitForKeyringTermAfter(ctx context.Context, access *rafthelpers.ControlAccess, term uint64, timeout time.Duration) (rafthelpers.RaftStatus, error) {
+	deadline := time.Now().Add(timeout)
+	advanced := false
+	var last rafthelpers.RaftStatus
+	for time.Now().Before(deadline) {
+		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		st, err := access.RaftStatus(pollCtx)
+		cancel()
+		if err == nil {
+			last = st
+			if st.KeyringTerm > term {
+				advanced = true
+			}
+			if advanced && st.KeyCount == 1 && st.RotationPhase == "stable" {
+				return st, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return last, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	if !advanced {
+		return last, fmt.Errorf("keyring term stayed at %d (watched for %s)", term, timeout)
+	}
+	return last, fmt.Errorf("keyring advanced past term %d but never settled again (phase %q, key_count %d)", term, last.RotationPhase, last.KeyCount)
 }
 
 // setupControlAccess exposes the control Service on a NodePort and returns an

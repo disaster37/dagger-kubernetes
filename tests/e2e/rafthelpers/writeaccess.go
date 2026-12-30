@@ -251,13 +251,20 @@ func (a *ControlAccess) do(ctx context.Context, method, path string, body []byte
 	return resp.StatusCode, respBody, nil
 }
 
-// RaftStatus is the subset of GET /api/v1/status the failover scenario needs.
-// The status route is deliberately not leader-pinned, so any pod answers from
-// its own Raft view within milliseconds — including while the cluster has no
-// leader — which keeps leader observation latency out of the failover measurement.
+// RaftStatus is the subset of GET /api/v1/status the scenarios need. The status
+// route is deliberately not leader-pinned, so any pod answers from its own Raft
+// view within milliseconds — including while the cluster has no leader — which
+// keeps leader observation latency out of the failover measurement. The keyring
+// fields carry no key material and prove transport-PKI migration progress.
 type RaftStatus struct {
 	NodeID   string
 	LeaderID string
+
+	KeyringTerm   uint64
+	KeyCount      int
+	KeyModes      []string
+	ActiveKeyID   string
+	RotationPhase string
 }
 
 // RaftStatus reads the authenticated platform status through the Service.
@@ -271,8 +278,13 @@ func (a *ControlAccess) RaftStatus(ctx context.Context) (RaftStatus, error) {
 	}
 	var payload struct {
 		Raft *struct {
-			NodeID   string `json:"node_id"`
-			LeaderID string `json:"leader_id"`
+			NodeID        string   `json:"node_id"`
+			LeaderID      string   `json:"leader_id"`
+			KeyringTerm   uint64   `json:"keyring_term"`
+			KeyCount      int      `json:"key_count"`
+			KeyModes      []string `json:"key_modes"`
+			ActiveKeyID   string   `json:"active_key_id"`
+			RotationPhase string   `json:"rotation_phase"`
 		} `json:"raft"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -281,7 +293,15 @@ func (a *ControlAccess) RaftStatus(ctx context.Context) (RaftStatus, error) {
 	if payload.Raft == nil {
 		return RaftStatus{}, fmt.Errorf("status response carries no raft diagnostics")
 	}
-	return RaftStatus{NodeID: payload.Raft.NodeID, LeaderID: payload.Raft.LeaderID}, nil
+	return RaftStatus{
+		NodeID:        payload.Raft.NodeID,
+		LeaderID:      payload.Raft.LeaderID,
+		KeyringTerm:   payload.Raft.KeyringTerm,
+		KeyCount:      payload.Raft.KeyCount,
+		KeyModes:      payload.Raft.KeyModes,
+		ActiveKeyID:   payload.Raft.ActiveKeyID,
+		RotationPhase: payload.Raft.RotationPhase,
+	}, nil
 }
 
 // GroupRow is one row of GET /api/v1/orgs/:org/groups.
