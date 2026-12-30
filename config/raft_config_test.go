@@ -129,6 +129,29 @@ func writeRaftYAML(t *testing.T, body string) (*domain.Config, error) {
 	return Load(path)
 }
 
+// TestRaftTLSSelfSignedWithManualPEM proves a self-signed mode combined with
+// manual PEM paths still loads: the automatic shared-ca -> self-signed migration
+// is disabled for that combination by a supervisor warning, not by a startup
+// error (external tooling owns the identity there, ADR-084).
+func TestRaftTLSSelfSignedWithManualPEM(t *testing.T) {
+	cfg, err := writeRaftYAML(t, `raft:
+  tls:
+    pki_mode: "self-signed"
+    ca_cert: "/etc/tls/ca.crt"
+    cert: "/etc/tls/tls.crt"
+    key: "/etc/tls/tls.key"
+`)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Raft.TLS.PKIMode != "self-signed" {
+		t.Fatalf("pki_mode = %q, want self-signed", cfg.Raft.TLS.PKIMode)
+	}
+	if cfg.Raft.TLS.CACertPath == "" || cfg.Raft.TLS.CertPath == "" || cfg.Raft.TLS.KeyPath == "" {
+		t.Fatalf("manual PEM paths not loaded: %+v", cfg.Raft.TLS)
+	}
+}
+
 func TestRaftAutopilotDefaults(t *testing.T) {
 	cfg, err := Load(filepath.Join(t.TempDir(), "config.app.yaml"))
 	if err != nil {

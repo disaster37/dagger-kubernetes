@@ -898,12 +898,31 @@ func (s *RaftStore) populateKeyring(diag *domain.RaftDiagnostics) {
 		diag.KeyringIndex = kr.AppliedIndex
 		diag.ActiveKeyID = kr.ActiveKeyID
 		diag.KeyCount = len(kr.Keys)
+		diag.KeyModes = keyringKeyModes(kr)
 		diag.RotationPhase = string(kr.Phase())
 		if presentation := kr.PresentationKey(); presentation != nil {
 			diag.PresentationKeyID = presentation.ID
 		}
 	}
 	diag.RecoverySource = s.recoverySource()
+}
+
+// keyringKeyModes summarizes every replicated key's PKI mode for diagnostics,
+// suffixing a keyless trust-only anchor so the migration state is readable from
+// GET /api/v1/status without exposing key material.
+func keyringKeyModes(kr *keyring.TLSKeyring) []string {
+	modes := make([]string, 0, len(kr.Keys))
+	for _, key := range kr.Keys {
+		if key == nil {
+			continue
+		}
+		if key.TrustOnly {
+			modes = append(modes, fmt.Sprintf("%s+trust-only", key.PKIMode))
+			continue
+		}
+		modes = append(modes, key.PKIMode)
+	}
+	return modes
 }
 
 // recoverySource reports which durable source supplied the current keyring.
@@ -952,4 +971,22 @@ func (s *RaftStore) TLSProvider() *rafttransport.DynamicTLSProvider {
 // KeyringManager returns the in-band TLS keyring manager.
 func (s *RaftStore) KeyringManager() *keyring.Manager {
 	return s.node.KeyringManager()
+}
+
+// ReadKeyring returns the replicated transport keyring from the FSM (nil when
+// unset). Reads are served from the local FSM, so a follower observes the
+// committed state without a leader round-trip.
+func (s *RaftStore) ReadKeyring() (*keyring.TLSKeyring, error) {
+	return s.node.ReadKeyring()
+}
+
+// ApplyKeyring commits a keyring through the Raft log (SysKindSetKeyring).
+// Leader-only; apply errors are mapped to domain sentinels so callers branch on
+// domain.ErrNotLeader / domain.ErrRaftTimeout instead of library errors.
+func (s *RaftStore) ApplyKeyring(ctx context.Context, kr *keyring.TLSKeyring) (uint64, error) {
+	index, err := s.node.ApplyKeyring(ctx, kr)
+	if err != nil {
+		return 0, mapApplyError(err)
+	}
+	return index, nil
 }

@@ -73,15 +73,20 @@ type RaftDiagnostics struct {
 	LastSnapshotIndex uint64 `json:"last_snapshot_index,omitempty"`
 	LastSnapshotTerm  uint64 `json:"last_snapshot_term,omitempty"`
 
-	KeyringTerm         uint64 `json:"keyring_term,omitempty"`
-	KeyringIndex        uint64 `json:"keyring_index,omitempty"`
-	KeyringDigest       string `json:"keyring_digest,omitempty"`
-	ActiveKeyID         string `json:"active_key_id,omitempty"`
-	PresentationKeyID   string `json:"presentation_key_id,omitempty"`
-	KeyCount            int    `json:"key_count"`
-	RotationPhase       string `json:"rotation_phase,omitempty"`
-	KeyringInstallError string `json:"keyring_install_error,omitempty"`
-	RecoverySource      string `json:"recovery_source,omitempty"`
+	KeyringTerm       uint64 `json:"keyring_term,omitempty"`
+	KeyringIndex      uint64 `json:"keyring_index,omitempty"`
+	KeyringDigest     string `json:"keyring_digest,omitempty"`
+	ActiveKeyID       string `json:"active_key_id,omitempty"`
+	PresentationKeyID string `json:"presentation_key_id,omitempty"`
+	KeyCount          int    `json:"key_count"`
+	// KeyModes lists the PKI mode of every replicated transport keyring key in
+	// keyring order, suffixed with "+trust-only" for a keyless legacy-CA trust
+	// anchor. It proves shared-ca -> self-signed migration progress without
+	// exposing key material.
+	KeyModes            []string `json:"key_modes,omitempty"`
+	RotationPhase       string   `json:"rotation_phase,omitempty"`
+	KeyringInstallError string   `json:"keyring_install_error,omitempty"`
+	RecoverySource      string   `json:"recovery_source,omitempty"`
 
 	Draining   bool `json:"draining"`
 	Removed    bool `json:"removed"`

@@ -122,7 +122,7 @@ func newRaftCluster(t *testing.T, n int, tlsEnabled bool) []*RaftStore {
 func newRaftClusterWithRotation(t *testing.T, n int) []*RaftStore {
 	t.Helper()
 	stores := newRaftClusterOpts(t, n, true, true)
-	waitForClusterSettled(t, stores, n, 30*time.Second)
+	waitForClusterSettled(t, stores, n)
 	return stores
 }
 
@@ -220,15 +220,19 @@ func newThreeNodeRaftCluster(t *testing.T) []*RaftStore {
 func newThreeNodeTLSRaftCluster(t *testing.T) []*RaftStore {
 	t.Helper()
 	stores := newRaftCluster(t, 3, true)
-	waitForClusterSettled(t, stores, 3, 30*time.Second)
+	waitForClusterSettled(t, stores, 3)
 	return stores
 }
 
+// clusterSettleTimeout bounds waitForClusterSettled; every caller waits for the
+// same window.
+const clusterSettleTimeout = 30 * time.Second
+
 // waitForClusterSettled blocks until every node's latest configuration
 // contains the full voter set (len(cfg.Servers) == n).
-func waitForClusterSettled(t *testing.T, stores []*RaftStore, n int, timeout time.Duration) {
+func waitForClusterSettled(t *testing.T, stores []*RaftStore, n int) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	deadline := time.Now().Add(clusterSettleTimeout)
 	for time.Now().Before(deadline) {
 		settled := true
 		for _, s := range stores {

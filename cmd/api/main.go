@@ -22,6 +22,7 @@ import (
 
 	goauthjwt "github.com/disaster37/go-auth/jwt"
 	goraft "github.com/disaster37/go-raft"
+	raftconfig "github.com/disaster37/go-raft/config"
 	"github.com/disaster37/go-raft/discovery"
 	raftk8s "github.com/disaster37/go-raft/k8s"
 	rafttransport "github.com/disaster37/go-raft/transport"
@@ -234,6 +235,34 @@ func run(c *cli.Context) error {
 			Logger:         logger,
 		})
 		go rotator.Start(ctx)
+	}
+
+	// --- Transport PKI migration shared-ca -> self-signed (leader-only) ---
+	// The Helm parameter change (raft.tls.pki_mode) is the trigger: the leader
+	// injects the legacy CA into the Raft FSM keyring as a keyless trust-only
+	// anchor, then the upstream phased rotation activates a self-signed key and
+	// prunes the anchor (ADR-084).
+	if raftPKIModeMigrationEnabled(cfg, clientset) {
+		migrationHostname, _ := os.Hostname()
+		migrationDiscoveryCfg := raftDiscoveryConfig(cfg)
+		migrationDNSNames, migrationIPAddrs := discovery.PodSANs(&migrationDiscoveryCfg, migrationHostname)
+		migrator := repository.NewPKIModeMigrator(&repository.PKIModeMigratorConfig{
+			Store:         raftStore,
+			Mode:          raftconfig.PKIModeSelfSigned,
+			Sealer:        sealer,
+			CommonName:    discovery.NodeCommonName(cfg.Raft.NodeID, discovery.NewPeerResolver(&migrationDiscoveryCfg), migrationHostname),
+			Organization:  cfg.Raft.TLS.Organization,
+			DNSNames:      migrationDNSNames,
+			IPAddrs:       migrationIPAddrs,
+			Validity:      cfg.Raft.TLS.Validity,
+			CheckInterval: cfg.Raft.TLS.RotationCheckInterval,
+			Logger:        logger,
+		})
+		go migrator.Start(ctx)
+	} else if cfg.Raft.TLS.Enabled && cfg.Raft.TLS.PKIMode == string(raftconfig.PKIModeSelfSigned) {
+		logger.Warn("pki_mode=self-signed: automatic shared-ca -> self-signed transport PKI migration is disabled " +
+			"(it needs raft.tls.keyring_rotation_enabled=true, an automatic Secret-managed identity with no manual PEM paths, and a Kubernetes clientset); " +
+			"the existing keyring keeps serving until rotation is enabled")
 	}
 
 	// --- Sync settled CAs back to the Kubernetes Secrets/ConfigMap (leader-only) ---
@@ -1647,6 +1676,22 @@ func raftCABootstrap(cfg *domain.Config, hostname string) bool {
 		return true
 	}
 	return strings.HasSuffix(hostname, "-0")
+}
+
+// raftPKIModeMigrationEnabled reports whether the automatic shared-ca ->
+// self-signed transport PKI migration may run on this pod (ADR-084). It needs
+// the self-signed target mode, an in-band rotated (Secret-managed) identity —
+// manual PEM mode is renewed by external tooling, so migrating would fight it —
+// and a Kubernetes clientset to reach the replicated keyring. When it returns
+// false the existing keyring keeps serving and the supervisor logs why.
+func raftPKIModeMigrationEnabled(cfg *domain.Config, clientset kubernetes.Interface) bool {
+	if !cfg.Raft.TLS.Enabled || cfg.Raft.TLS.PKIMode != string(raftconfig.PKIModeSelfSigned) {
+		return false
+	}
+	if !cfg.Raft.TLS.KeyringRotationEnabled || clientset == nil || cfg.Raft.TLS.CASecret == "" {
+		return false
+	}
+	return cfg.Raft.TLS.CACertPath == "" && cfg.Raft.TLS.CertPath == "" && cfg.Raft.TLS.KeyPath == ""
 }
 
 // startRaftDiagnosticsMetrics periodically projects the read-only Raft

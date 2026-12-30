@@ -185,6 +185,50 @@ func TestRenderedPKIModeOverride(t *testing.T) {
 	}
 }
 
+// TestRenderedPKIModeSwitchRollsStatefulSet proves the pkiMode value is the only
+// knob a migration needs: the rendered ConfigMap carries it, so the
+// StatefulSet's checksum/config annotation changes and every pod rolls with the
+// new mode (the supervisor then migrates the replicated transport keyring
+// in-band, ADR-084). The whole comparison is one subtest so that a missing
+// `helm` binary skips it instead of failing the cross-variant assertion.
+func TestRenderedPKIModeSwitchRollsStatefulSet(t *testing.T) {
+	t.Run("pkiMode change changes checksum/config", func(t *testing.T) {
+		cases := []struct {
+			want string
+			args []string
+		}{
+			{want: "self-signed"},
+			{want: "shared-ca", args: []string{"--set", "supervisor.config.raft.tls.pkiMode=shared-ca"}},
+		}
+		checksums := make(map[string]string, len(cases))
+		for _, tc := range cases {
+			docs := render(t, tc.args...)
+			cm := findSupervisorConfigMap(t, docs)
+			data, _ := cm["data"].(map[string]any)
+			var cfg map[string]any
+			if err := yaml.Unmarshal([]byte(data["config.app.yaml"].(string)), &cfg); err != nil {
+				t.Fatalf("decode config.app.yaml: %v", err)
+			}
+			if got := nested(cfg, "raft", "tls", "pki_mode"); got != tc.want {
+				t.Fatalf("pki_mode = %#v, want %q", got, tc.want)
+			}
+			sts := findSupervisorStatefulSet(t, docs)
+			spec, _ := sts["spec"].(map[string]any)
+			template, _ := spec["template"].(map[string]any)
+			metadata, _ := template["metadata"].(map[string]any)
+			annotations, _ := metadata["annotations"].(map[string]any)
+			checksum, _ := annotations["checksum/config"].(string)
+			if checksum == "" {
+				t.Fatalf("the %s render carries no checksum/config annotation", tc.want)
+			}
+			checksums[tc.want] = checksum
+		}
+		if checksums["self-signed"] == checksums["shared-ca"] {
+			t.Fatal("switching pkiMode must change checksum/config so the StatefulSet rolls")
+		}
+	})
+}
+
 func TestRenderedStatefulSetLifecycle(t *testing.T) {
 	docs := render(t)
 	sts := findSupervisorStatefulSet(t, docs)

@@ -272,7 +272,7 @@ supervisor:
       tls:
         enabled: true
         clientAuth: true
-## @param supervisor.config.raft.tls.pkiMode Transport PKI model: `self-signed` (new-install default; Vault-style keyring verification) or `shared-ca` (legacy goca CA with per-pod FQDN leaves). Existing installations upgrading from v1.0.0 must keep `shared-ca` for the first rollout.
+## @param supervisor.config.raft.tls.pkiMode Transport PKI model: `self-signed` (new-install default; Vault-style keyring verification) or `shared-ca` (legacy goca CA with per-pod FQDN leaves). Switching a running `shared-ca` installation to `self-signed` (or dropping the override) triggers an automatic zero-downtime in-band migration on the next `helm upgrade`: the leader injects the legacy CA into the Raft FSM keyring as a keyless trust-only anchor, then the phased rotation activates a self-signed key and prunes the anchor once every voter installed the dual-trust keyring. No manual step. Keep `shared-ca` only to roll back.
         pkiMode: "self-signed"
 ## @param supervisor.config.raft.tls.rotationPeriod How often to rotate TLS certificates. Default: 24h.
         rotationPeriod: "24h"

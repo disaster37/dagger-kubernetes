@@ -500,6 +500,81 @@ func TestRaftCABootstrap(t *testing.T) {
 	}
 }
 
+func TestRaftPKIModeMigrationEnabled(t *testing.T) {
+	clientset := fake.NewSimpleClientset()
+	selfSigned := domain.RaftTLSConfig{
+		Enabled:                true,
+		PKIMode:                "self-signed",
+		KeyringRotationEnabled: true,
+		CASecret:               "example-release-raft-ca",
+	}
+	tests := []struct {
+		name      string
+		tls       domain.RaftTLSConfig
+		clientset kubernetes.Interface
+		want      bool
+	}{
+		{
+			name:      "self-signed with rotation, Secret and clientset",
+			tls:       selfSigned,
+			clientset: clientset,
+			want:      true,
+		},
+		{
+			name:      "shared-ca never migrates",
+			tls:       domain.RaftTLSConfig{Enabled: true, PKIMode: "shared-ca", KeyringRotationEnabled: true, CASecret: "raft-ca"},
+			clientset: clientset,
+			want:      false,
+		},
+		{
+			name:      "tls disabled never migrates",
+			tls:       domain.RaftTLSConfig{Enabled: false, PKIMode: "self-signed", KeyringRotationEnabled: true, CASecret: "raft-ca"},
+			clientset: clientset,
+			want:      false,
+		},
+		{
+			name:      "rotation disabled never migrates",
+			tls:       domain.RaftTLSConfig{Enabled: true, PKIMode: "self-signed", CASecret: "raft-ca"},
+			clientset: clientset,
+			want:      false,
+		},
+		{
+			name:      "no clientset never migrates",
+			tls:       selfSigned,
+			clientset: nil,
+			want:      false,
+		},
+		{
+			name:      "empty CA Secret never migrates",
+			tls:       domain.RaftTLSConfig{Enabled: true, PKIMode: "self-signed", KeyringRotationEnabled: true},
+			clientset: clientset,
+			want:      false,
+		},
+		{
+			name: "manual PEM mode never migrates",
+			tls: domain.RaftTLSConfig{
+				Enabled:                true,
+				PKIMode:                "self-signed",
+				KeyringRotationEnabled: true,
+				CASecret:               "raft-ca",
+				CACertPath:             "/etc/tls/ca.crt",
+				CertPath:               "/etc/tls/tls.crt",
+				KeyPath:                "/etc/tls/tls.key",
+			},
+			clientset: clientset,
+			want:      false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &domain.Config{Raft: domain.RaftConfig{TLS: tc.tls}}
+			if got := raftPKIModeMigrationEnabled(cfg, tc.clientset); got != tc.want {
+				t.Fatalf("raftPKIModeMigrationEnabled() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMintingCABootstrap(t *testing.T) {
 	tests := []struct {
 		name     string

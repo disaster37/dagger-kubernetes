@@ -282,7 +282,7 @@ raft:
   tls:
     enabled: false         # binary default (plaintext single-node dev/test only). MUST be true once statefulset_name is set, replicas > 1, or more than one static peer is configured: plaintext Raft transport is rejected at startup, and the Helm chart fails to render without it.
     dir: ""                # "" = <database.dir>/tls
-    pki_mode: "self-signed"   # "self-signed" (new-install default) | "shared-ca" (legacy upgrades).
+    pki_mode: "self-signed"   # "self-signed" (new-install default; shared-ca installations are migrated automatically in-band on the first leader tick after the change: the legacy CA is injected into the Raft FSM keyring as a trust-only anchor, then the phased rotation activates a self-signed key and prunes the anchor) | "shared-ca" (legacy; kept for downgrade).
     validity: "8760h"      # leaf cert TTL (1y).
     ca_validity: "262800h" # CA certificate validity (30y).
     rotation_period: "24h" # how often to rotate TLS material.

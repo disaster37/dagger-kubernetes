@@ -11,6 +11,12 @@
   watchdog, quorum guard + pod disruption budget, topology spread, strict chart
   duration grammar, admission break-glass).
 
+> **Revision (2026-12-29, ADR-084):** the "no migration in code" statement below
+> is narrowed to **external** CAs. The `shared-ca` → `self-signed` transport PKI
+> migration is now automatic: `repository.PKIModeMigrator` commits exactly one
+> `STAGED` keyring carrying the cluster's own legacy CA as a keyless trust-only
+> anchor, and every later phase stays upstream. See ADR-084.
+
 ## Context
 
 The supervisor's metadata store is a Hashicorp Raft cluster provided by
@@ -34,7 +40,8 @@ that downstream must absorb:
 (`CommittedConfiguration`), index-guarded removal (`RemoveServerAt`),
 targeted leadership transfer (`TransferLeadershipTo`), a bounded final
 catch-up for live removal targets, seven new lifecycle metrics, and a
-trust-only keyring format used by external-CA migration.
+trust-only keyring format used by external-CA migration (and, since ADR-084,
+by the built-in `shared-ca` → `self-signed` transport PKI migration).
 
 ## Decision
 
@@ -57,8 +64,10 @@ observes them.
 Concretely, this repository adds **no**:
 
 - wrapper around `NodeOptions.ConfigureRotator` / `KeyringRotationGate`
-  (no external-CA migration exists here — the Raft transport CA has had exactly
-  one managed writer, `SecretBootstrapProvider`, since ADR-065);
+  (no **external**-CA migration exists here — the Raft transport CA has had
+  exactly one managed writer, `SecretBootstrapProvider`, since ADR-065; the
+  built-in `shared-ca` → `self-signed` migration of ADR-084 only re-uses the CA
+  already replicated in that cluster's own keyring);
 - call to `ImportGeneratedBootstrap` and no `raft.tls.trust_anchor_ca_cert`
   field (`AdditionalTrustAnchorPEM` is only consumed when seeding a keyring
   with an external legacy anchor — runbook-only, never code);
