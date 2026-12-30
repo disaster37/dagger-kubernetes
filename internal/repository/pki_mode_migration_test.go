@@ -322,13 +322,10 @@ func assertStagedMigrationKeyring(t *testing.T, got, legacy *keyring.TLSKeyring)
 	if len(anchor.CertPEM) == 0 || !bytes.Equal(anchor.CertPEM, legacy.GetActive().CertPEM) {
 		t.Fatal("anchor certificate does not reproduce the legacy CA certificate")
 	}
-	// The anchor ID is content-derived, so every pod derives the same identity.
-	want, err := keyring.NewTrustOnlyKeyFromCAPEM(legacy.GetActive().CertPEM)
-	if err != nil {
-		t.Fatalf("deterministic anchor: %v", err)
-	}
-	if anchor.ID != want.ID {
-		t.Fatalf("anchor id = %q, want %q", anchor.ID, want.ID)
+	// Preserving ActiveKeyID avoids disconnecting replication streams during
+	// STAGED; the upstream rotator swaps it only after the installation gate.
+	if got.ActiveKeyID != legacy.ActiveKeyID || anchor.ID != legacy.ActiveKeyID {
+		t.Fatalf("staged active key id = %q, anchor id = %q, want legacy %q", got.ActiveKeyID, anchor.ID, legacy.ActiveKeyID)
 	}
 	if got.Phase() != keyring.PhaseStaged {
 		t.Fatalf("applied keyring phase = %q, want %q", got.Phase(), keyring.PhaseStaged)

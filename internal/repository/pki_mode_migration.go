@@ -140,6 +140,11 @@ func (m *PKIModeMigrator) MigrateOnce(ctx context.Context) error {
 		m.cfg.Logger.WithError(err).Warn("transport PKI migration deferred: legacy CA is not a usable trust anchor")
 		return nil
 	}
+	// Preserve ActiveKeyID during STAGED: the keyring manager disconnects every
+	// tracked transport connection on an active-key swap, while lagging
+	// followers still need existing streams to receive the dual-trust entry.
+	// The upstream rotator performs the real swap after its installation gate.
+	anchor.ID = active.ID
 	next, err := m.buildStagedKeyring(anchor, kr.Term+1)
 	if err != nil {
 		return err

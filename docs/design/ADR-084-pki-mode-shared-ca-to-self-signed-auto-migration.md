@@ -65,13 +65,19 @@ Every decision is derived from the replicated keyring, read from the local FSM:
 4. otherwise the leader assembles and `Validate`s
 
    ```
-   { Keys: [ trustOnlyAnchor(legacyCA), newSelfSignedKey ],
-     ActiveKeyID: trustOnlyAnchor.ID, Term: current.Term + 1 }   // phase = STAGED
+   { Keys: [ trustOnlyAnchor(legacyCA, legacyActive.ID), newSelfSignedKey ],
+     ActiveKeyID: legacyActive.ID, Term: current.Term + 1 }   // phase = STAGED
    ```
 
    and commits it through `Node.ApplyKeyring` (a Raft log entry, quorum + FSM
-   replicated). The anchor is `keyring.NewTrustOnlyKeyFromCAPEM(active.CertPEM)`:
-   deterministic ID, `TrustOnly: true`, **no private key**, `pki_mode: shared-ca`.
+   replicated). The anchor is constructed with
+   `keyring.NewTrustOnlyKeyFromCAPEM(active.CertPEM)` and carries
+   `TrustOnly: true`, **no private key**, and `pki_mode: shared-ca`. Its
+   constructor-derived ID is deliberately replaced with the legacy active key
+   ID: an `ActiveKeyID` change makes the keyring manager disconnect every
+   tracked transport connection, while lagging followers still need their
+   existing streams to receive the dual-trust entry. The upstream rotator
+   performs the real active-key swap only after its installation gate.
 
 After that one entry the upstream `keyring.PhasedRotator` completes the
 migration by itself: `STAGED` (anchor active, self-signed pending **presents**,
@@ -90,7 +96,10 @@ live Secret.
 2. **Dual trust during the rollout.** After installation `CAPool` = {legacy CA}
    and `SelfSignedCerts` = {new key}, so `verifyPresentedCert` accepts CA-signed
    leaves (pods still presenting a per-pod leaf) **and** the pinned self-signed
-   cert (pods past `STAGED`).
+   cert (pods past `STAGED`). The injection preserves the legacy `ActiveKeyID`,
+   so installing `STAGED` does not disconnect replication streams; the gated
+   activate commit performs the connection swap only after every voter trusts
+   both keys.
 3. **Prune is gated cluster-wide.** The anchor is dropped only after the
    library's exact `(term, applied_index, digest)` installation gate passes for
    every configured server, so no live peer can be left presenting a cert that
@@ -160,16 +169,18 @@ observable without exposing key material.
 
 - Unit (stdlib table-driven, 100% of the new file): nil keyring, settled
   self-signed, stable shared-ca (single apply with the exact anchor + pending
-  key shape, `Term+1`, keyless deterministic anchor), 2-key keyring, lone
+  key shape, `Term+1`, keyless anchor preserving the legacy `ActiveKeyID`),
+  2-key keyring, lone
   trust-only key, expired CA, non-leader, read error, `ErrNotLeader` (silent),
   other apply errors, unsealable key generation, loop start/stop.
 - Cluster (real TLS): `TestPKIModeMigrationInjectsLegacyCAAnchor` runs on a
   single-node cluster with rotation off so the `STAGED` assertion (active
   keyless anchor, pending self-signed key that presents, replication and
   diagnostics keep working, re-run is a no-op) is deterministic; the
-  three-node `TestPKIModeMigrationSettlesViaUpstreamRotator` proves the
-  cross-mode dials and that the upstream rotator settles every store on one
-  identical self-signed keyring (equal `CanonicalDigest`).
+  three-node `TestPKIModeMigrationSettlesViaUpstreamRotator` proves `STAGED`
+  `ActiveKeyID` preservation, the cross-mode dials, and that the upstream
+  rotator settles every store on one identical self-signed keyring (equal
+  `CanonicalDigest`).
 - Helm: the rendered `pki_mode` follows the value and changes `checksum/config`
   (so the StatefulSet rolls); the Dagger template matrix asserts the rendered
   value.

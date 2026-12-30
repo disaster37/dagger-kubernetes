@@ -52,6 +52,21 @@ func newMigrationMigrator(store keyringApplier, sealer storage.Sealer) *PKIModeM
 	})
 }
 
+// migrationKeyringRecorder captures the exact write without reading mutable
+// cluster state after the upstream rotator may have advanced it.
+type migrationKeyringRecorder struct {
+	keyringApplier
+	applied *keyring.TLSKeyring
+}
+
+func (r *migrationKeyringRecorder) ApplyKeyring(ctx context.Context, kr *keyring.TLSKeyring) (uint64, error) {
+	index, err := r.keyringApplier.ApplyKeyring(ctx, kr)
+	if err == nil {
+		r.applied = kr.Clone()
+	}
+	return index, err
+}
+
 // TestPKIModeMigrationInjectsLegacyCAAnchor proves the single migration write on
 // a real TLS cluster: the legacy CA lands in the Raft FSM keyring as a keyless
 // trust-only anchor, the self-signed key is pending and presents, replication
@@ -65,6 +80,15 @@ func TestPKIModeMigrationInjectsLegacyCAAnchor(t *testing.T) {
 	stores := newRaftCluster(t, 1, true)
 	seedSharedCAKeyring(t, stores)
 	leader := stores[0]
+	legacy, err := leader.ReadKeyring()
+	if err != nil {
+		t.Fatalf("ReadKeyring before migration: %v", err)
+	}
+	legacyActive := legacy.GetActive()
+	if legacyActive == nil {
+		t.Fatal("legacy keyring has no active key")
+	}
+	legacyActiveID := legacyActive.ID
 
 	if err := newMigrationMigrator(leader, nil).MigrateOnce(context.Background()); err != nil {
 		t.Fatalf("MigrateOnce: %v", err)
@@ -83,12 +107,9 @@ func TestPKIModeMigrationInjectsLegacyCAAnchor(t *testing.T) {
 	if anchor.PKIMode != string(raftconfig.PKIModeSharedCA) {
 		t.Fatalf("anchor pki_mode = %q, want shared-ca", anchor.PKIMode)
 	}
-	wantAnchor, err := keyring.NewTrustOnlyKeyFromCAPEM(anchor.CertPEM)
-	if err != nil {
-		t.Fatalf("deterministic anchor: %v", err)
-	}
-	if anchor.ID != wantAnchor.ID {
-		t.Fatalf("anchor id = %q, want the content-derived %q", anchor.ID, wantAnchor.ID)
+	// The injection must not trigger an early active-key connection swap.
+	if staged.ActiveKeyID != legacyActiveID || anchor.ID != legacyActiveID {
+		t.Fatalf("staged active key id = %q, anchor id = %q, want legacy %q", staged.ActiveKeyID, anchor.ID, legacyActiveID)
 	}
 	pending := staged.PendingKey()
 	if pending == nil || pending.PKIMode != string(raftconfig.PKIModeSelfSigned) || pending.KeyPEM == "" {
@@ -153,16 +174,28 @@ func TestPKIModeMigrationSettlesViaUpstreamRotator(t *testing.T) {
 	stores := newRaftClusterOpts(t, 3, true, true)
 	waitForClusterSettled(t, stores, 3)
 	leader := findLeader(t, stores)
-	waitForEveryStore(t, stores, "seeded shared-ca keyring", 60*time.Second, func(kr *keyring.TLSKeyring) bool {
+	seeded := waitForEveryStore(t, stores, "seeded shared-ca keyring", 60*time.Second, func(kr *keyring.TLSKeyring) bool {
 		return kr != nil && len(kr.Keys) == 1 && kr.Keys[0].PKIMode == string(raftconfig.PKIModeSharedCA)
 	})
+	seededActive := seeded.GetActive()
+	if seededActive == nil {
+		t.Fatal("seeded keyring has no active key")
+	}
+	legacyActiveID := seededActive.ID
 
 	sealer, err := DeriveSealer(encryptionKey)
 	if err != nil {
 		t.Fatalf("DeriveSealer: %v", err)
 	}
-	if err := newMigrationMigrator(leader, sealer).MigrateOnce(context.Background()); err != nil {
+	recorder := &migrationKeyringRecorder{keyringApplier: leader}
+	if err := newMigrationMigrator(recorder, sealer).MigrateOnce(context.Background()); err != nil {
 		t.Fatalf("MigrateOnce: %v", err)
+	}
+	if recorder.applied == nil {
+		t.Fatal("migration did not apply a keyring")
+	}
+	if recorder.applied.ActiveKeyID != legacyActiveID {
+		t.Fatalf("staged ActiveKeyID = %q, want legacy %q", recorder.applied.ActiveKeyID, legacyActiveID)
 	}
 
 	// Cross-mode dials: replication is one TLS dial per peer, so a write that
