@@ -341,12 +341,16 @@ supervisor:
 ## @param supervisor.config.cache.s3.region S3 region (ignored by MinIO).
 ## @param supervisor.config.cache.s3.endpoint S3-compatible endpoint for the supervisor's shared S3 client (CLI tarball cache, OTLP archive, workflow artifacts and remote-cache storage). Auto-wired to `<release>-minio.<namespace>.svc:9000` when the minio subchart is enabled; the Service name follows the subchart's own fullname rules and honors its `fullnameOverride`/`nameOverride`. It is also the default host engines dial for the remote cache (see `cache.remote.engineEndpoint`).
 ## @param supervisor.config.cache.s3.useSSL Use HTTPS for the S3 endpoint.
-##   Credentials are NOT chart values: the supervisor reads them from the
-##   `engine-s3-auth` Secret via DAGGER_KUBERNETES_CACHE_S3_ACCESS_KEY /
-##   ..._SECRET_KEY (empty falls back to the AWS env credential chain).
-##   The `engine-s3-auth` Secret (keys `accessKey`/`secretKey`) is rendered
-##   from the MinIO root credentials when minio.enabled; with an external S3
-##   provider create it before enabling the backend:
+##   Credentials are injected from a Secret, never rendered into config.app.yaml.
+##   Bundled MinIO supports two modes:
+##   - `minio.rootUser/rootPassword` (default): render `engine-s3-auth` with
+##     keys `accessKey`/`secretKey` for the supervisor and image-cache mirrors.
+##   - `minio.existingSecret`: MinIO, the supervisor and the mirrors reference
+##     the existing Secret's `rootUser`/`rootPassword` keys directly; the parent
+##     chart does not render `engine-s3-auth` and this mode takes precedence over
+##     the explicit root credentials.
+##   With an external S3 provider (minio.enabled=false), provide
+##   `engine-s3-auth` before enabling the backend:
 ##     kubectl -n <namespace> create secret generic engine-s3-auth \
 ##       --from-literal=accessKey=... --from-literal=secretKey=...
 ## @param supervisor.config.cache.remote.enabled Enable the read-through remote cache. Served to engines >= v1.0.0-beta.28 only (earlier releases never dial /v1/engine and never get remoteCache in engine.json).
@@ -1718,9 +1722,11 @@ minio:
     enabled: true
     storageClass: ""
     size: 50Gi
-  ## @param minio.rootUser MinIO root access key. Dev default; MUST be changed in production.
+  ## @param minio.existingSecret Name of an existing Secret containing the MinIO root credentials in its rootUser and rootPassword keys. Requires minio.enabled=true (the render fails otherwise). When set, it takes precedence over minio.rootUser/rootPassword: the subchart, supervisor and image-cache mirrors all reference this Secret directly, and the parent chart does not render engine-s3-auth. Create it with `kubectl -n <namespace> create secret generic <name> --from-literal=rootUser=... --from-literal=rootPassword=...`.
+  existingSecret: ""
+  ## @param minio.rootUser MinIO root access key used when minio.existingSecret is empty. Dev default; MUST be changed in production. Rendered into the engine-s3-auth Secret (key accessKey).
   rootUser: "minioadmin"
-  ## @param minio.rootPassword MinIO root secret key. Dev default; MUST be changed in production.
+  ## @param minio.rootPassword MinIO root secret key used when minio.existingSecret is empty. Dev default; MUST be changed in production. Rendered into the engine-s3-auth Secret (key secretKey).
   rootPassword: "minioadmin"
   ## @param minio.users [array] Extra MinIO users to create (default empty: the built-in console user is disabled).
   users: []

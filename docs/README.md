@@ -204,10 +204,14 @@ subchart's post-install hook. The server image is
 (https://silo.pgsty.com) — MinIO itself archived the open-source projects and
 no longer publishes anonymously pullable images. The supervisor's cache
 endpoint, bucket, and
-region are auto-wired to the in-cluster MinIO Service, and engine cache
-credentials live in the `engine-s3-auth` Secret (rendered from the MinIO root
-credentials). To use an external S3-compatible store, disable the subchart and
-set `supervisor.config.cache.s3.endpoint` (plus bucket/region as needed).
+region are auto-wired to the in-cluster MinIO Service. Cache credentials support
+two bundled-MinIO modes: the default `minio.rootUser/rootPassword` values render
+the `engine-s3-auth` Secret (`accessKey`/`secretKey`), while
+`minio.existingSecret` makes MinIO, the supervisor and image-cache mirrors
+reference an existing Secret's `rootUser`/`rootPassword` keys directly and takes
+precedence over the explicit values. To use an external S3-compatible store,
+disable the subchart and set `supervisor.config.cache.s3.endpoint` (plus
+bucket/region as needed).
 Engine image-pull credentials live in the `engine-image-auth` Secret (key
 `.dockerconfigjson`, rendered by the chart from
 `supervisor.config.fleet.engineDockerConfig`; empty = `{}`), which the engine
@@ -837,8 +841,8 @@ The supervisor's on-the-fly Dagger CLI addon (`cli.enabled`) stores verified
 CLI tarballs in a **S3-compatible object store** (MinIO when the Helm subchart
 is enabled, or any external S3 endpoint) under
 `cli-cache/<version>/<os>/<arch>/<filename>`. The S3 client is configured once
-under `cache.s3.*` (endpoint, region, SSL — credentials come from the
-`engine-s3-auth` Secret, never from values):
+under `cache.s3.*` (endpoint, region, SSL — credentials are injected from
+Kubernetes Secrets, never rendered into this config):
 
 ```yaml
 cache:
@@ -854,13 +858,32 @@ cli:
   s3_prefix: "cli-cache"
 ```
 
-Credentials are never rendered into the config file: in the Helm chart the
-`engine-s3-auth` Secret (keys `accessKey`/`secretKey`) holds the MinIO root
-credentials, injected into the supervisor as
-`DAGGER_KUBERNETES_CACHE_S3_ACCESS_KEY` / `..._SECRET_KEY` (falling back to the
-standard AWS environment chain when empty). With an external S3 provider,
-create the `engine-s3-auth` Secret yourself (or inject the keys via env) and
-set `supervisor.config.cache.s3.endpoint`.
+Credentials are never rendered into the config file. With bundled MinIO, the
+default `minio.rootUser/rootPassword` mode renders `engine-s3-auth` (keys
+`accessKey`/`secretKey`) and injects it into the supervisor as
+`DAGGER_KUBERNETES_CACHE_S3_ACCESS_KEY` / `..._SECRET_KEY`. Alternatively,
+`minio.existingSecret` references a pre-existing Secret directly; it must contain
+`rootUser`/`rootPassword`, takes precedence over the explicit root values, and
+is shared by MinIO, the supervisor and image-cache mirrors without rendering
+`engine-s3-auth`:
+
+```bash
+kubectl -n <namespace> create secret generic minio-root \
+  --from-literal=rootUser=... --from-literal=rootPassword=...
+```
+
+```yaml
+minio:
+  existingSecret: minio-root
+```
+
+Rotating explicit root values rolls the supervisor, MinIO and Zot mirrors via
+their checksum annotations. After rotating an existing Secret's data, roll out
+the consuming workloads manually; its data is not part of the chart's
+`checksum/secret`. `minio.existingSecret` requires `minio.enabled=true` and
+fails the render otherwise. With an external S3 provider, create
+`engine-s3-auth` with `accessKey`/`secretKey` yourself (or inject the keys via
+env) and set `supervisor.config.cache.s3.endpoint`.
 
 The CLI-cache (`cli-cache/`) prefix is never swept — it uses immutable
 versioned keys.
@@ -1040,8 +1063,9 @@ credentialsFile`).
   `image-cache` bucket (`imageCache.storage.s3.bucket`, auto-created by the
   MinIO subchart; endpoint auto-wired to the in-cluster MinIO Service when
   `minio.enabled`). Credentials are injected as `AWS_ACCESS_KEY_ID`/
-  `AWS_SECRET_ACCESS_KEY` from the `engine-s3-auth` Secret, never embedded in
-  the ConfigMap.
+  `AWS_SECRET_ACCESS_KEY` from the chart-managed `engine-s3-auth` Secret or,
+  with `minio.existingSecret`, directly from that Secret's `rootUser`/
+  `rootPassword` keys, never embedded in the ConfigMap.
 - `pvc` — per-mirror `PersistentVolumeClaim`
   (`imageCache.storage.pvc.storageClass`/`size`, default `20Gi`).
 
@@ -2681,16 +2705,18 @@ subcommand remain (they import flat-file tokens, not SQLite data):
   (`DAGGER_KUBERNETES_AUTH_JWT_SECRET`,
   `DAGGER_KUBERNETES_AUTH_OAUTH_CLIENT_SECRET`,
   `DAGGER_KUBERNETES_AUTH_BOOTSTRAP_ADMIN_PASSWORD`); the S3 credentials are
-  read from the `engine-s3-auth` Secret (keys `accessKey`/`secretKey`) and
-  injected as `DAGGER_KUBERNETES_CACHE_S3_ACCESS_KEY` /
-  `..._SECRET_KEY` for the supervisor's own S3 client (image-cache mirrors read
-  the same Secret keys directly). To manage
-  secrets outside Helm (e.g. SealedSecrets/ExternalSecrets), point
+  read from the chart-managed `engine-s3-auth` Secret (keys
+  `accessKey`/`secretKey`) or directly from `minio.existingSecret` (keys
+  `rootUser`/`rootPassword`), and injected as
+  `DAGGER_KUBERNETES_CACHE_S3_ACCESS_KEY` / `..._SECRET_KEY` for the
+  supervisor's own S3 client (image-cache mirrors use the same source). To
+  manage secrets outside Helm (e.g. SealedSecrets/ExternalSecrets), point
   `auth.jwt.secretRef`, `auth.oauth.clientSecretRef`, or
   `auth.bootstrapAdmin.secretRef` at a pre-existing Secret (`{name, key}`);
   the referenced value takes precedence over the plaintext Helm value and the
-  chart-managed Secret is not rendered. For non-Helm deploys, set those keys
-  via environment variables or the config file directly.
+  chart-managed Secret is not rendered. For S3, set `minio.existingSecret`;
+  it likewise takes precedence over `minio.rootUser/rootPassword`. For non-Helm
+  deploys, set those keys via environment variables or the config file directly.
 - The Raft data directory (`raft.db`, `snapshots/`, `node-id`) holds password
   hashes, token hashes/ciphertexts, the JWT secret, and the token-encryption
   key. `raft.db` and `node-id` are created with `0600` permissions; the
@@ -4399,7 +4425,7 @@ Requires a >= v1.0.0-beta.33 CLI/engine.
 - [ ] Use `cert-manager` (`supervisor.dataplane.tls.provider: cert-manager`) for a publicly trusted server certificate (optional; `embedded` is fully auto-provisioned but self-signed)
 - [ ] Back up the auto-generated `<release>-minting-ca` and `<release>-raft-ca` Secrets (or set `supervisor.dataplane.tls.caCrt`/`caKey` explicitly to reuse a known CA)
 - [ ] Configure persistent storage for all stateful components
-- [ ] Change the MinIO root credentials (`minio.rootUser`/`minio.rootPassword`) and/or the `engine-s3-auth` Secret for production
+- [ ] Change the MinIO root credentials (`minio.rootUser`/`minio.rootPassword`) or set `minio.existingSecret` to a strong pre-existing Secret for production
 - [ ] Set appropriate resource requests/limits per component
 - [ ] Configure ingress with TLS for the control plane (or expose via the Gateway API, `gateway.enabled`, with `gateway.annotations.cert-manager.io/cluster-issuer` for listener certs — ADR-060)
 - [ ] Enable Prometheus ServiceMonitor if using Prometheus Operator

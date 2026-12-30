@@ -111,3 +111,12 @@ configuration. Disabled features may name any namespace.
   allowlisted rather than patched.
 - Vendored chart archives are out of scope; `imageCache.dedupe` stays off (Zot
   rejects dedupe on the S3 driver without a remote DB).
+
+## Update 2026-12-30 — MinIO existingSecret
+
+ADR-083 adds a second supported credential source for bundled MinIO:
+`minio.existingSecret` references a pre-existing Secret directly from MinIO,
+the supervisor and the Zot mirrors, while the explicit
+`minio.rootUser/rootPassword` mode keeps rendering `engine-s3-auth`. This does
+not restore the dead `cache.s3.accessKey/secretKey` values removed by D1 and
+does not render credentials into the ConfigMap.

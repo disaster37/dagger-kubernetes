@@ -275,24 +275,76 @@ cache s3 bucket -> MinIO default bucket. */}}
 {{- end -}}
 {{- end -}}
 
-{{/* Resolve the S3 access key. Defaults to the MinIO root user when minio is
-enabled; falls back to the engine-s3-auth secret in all cases. */}}
+{{/* Return the existing MinIO root-credentials Secret name when the subchart
+uses one. Empty means the parent chart manages engine-s3-auth. */}}
+{{- define "dagger-kubernetes.s3ExistingSecret" -}}
+{{- if and .Values.minio.enabled .Values.minio.existingSecret -}}
+{{- .Values.minio.existingSecret -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Resolve the Secret holding the shared S3 credentials. */}}
+{{- define "dagger-kubernetes.s3CredentialsSecret" -}}
+{{- default "engine-s3-auth" (include "dagger-kubernetes.s3ExistingSecret" .) -}}
+{{- end -}}
+
+{{/* Resolve the Secret key holding the S3 access key. The MinIO existingSecret
+contract uses rootUser/rootPassword; engine-s3-auth uses accessKey/secretKey. */}}
+{{- define "dagger-kubernetes.s3CredentialsAccessKey" -}}
+{{- if include "dagger-kubernetes.s3ExistingSecret" . -}}
+rootUser
+{{- else -}}
+accessKey
+{{- end -}}
+{{- end -}}
+
+{{/* Resolve the Secret key holding the S3 secret key. */}}
+{{- define "dagger-kubernetes.s3CredentialsSecretKey" -}}
+{{- if include "dagger-kubernetes.s3ExistingSecret" . -}}
+rootPassword
+{{- else -}}
+secretKey
+{{- end -}}
+{{- end -}}
+
+{{/* Resolve the chart-managed S3 access key. Empty when minio.existingSecret
+is used because the parent does not render engine-s3-auth in that mode. */}}
 {{- define "dagger-kubernetes.s3AccessKey" -}}
-{{- if .Values.minio.enabled -}}
+{{- if include "dagger-kubernetes.s3ExistingSecret" . -}}
+{{- "" -}}
+{{- else if .Values.minio.enabled -}}
 {{- .Values.minio.rootUser | default "minioadmin" -}}
 {{- else -}}
 {{- "" -}}
 {{- end -}}
 {{- end -}}
 
-{{/* Resolve the S3 secret key. Defaults to the MinIO root password when minio
-is enabled; falls back to the engine-s3-auth secret in all cases. */}}
+{{/* Resolve the chart-managed S3 secret key. Empty when minio.existingSecret
+is used because the parent does not render engine-s3-auth in that mode. */}}
 {{- define "dagger-kubernetes.s3SecretKey" -}}
-{{- if .Values.minio.enabled -}}
+{{- if include "dagger-kubernetes.s3ExistingSecret" . -}}
+{{- "" -}}
+{{- else if .Values.minio.enabled -}}
 {{- .Values.minio.rootPassword | default "minioadmin" -}}
 {{- else -}}
 {{- "" -}}
 {{- end -}}
+{{- end -}}
+
+{{/* Digest the S3 credential source for image-cache pod rollouts. Explicit
+mode includes the chart-managed credential values so rotation rolls Zot.
+Existing-secret mode includes only the name/key refs; data rotation still
+requires an explicit rollout because the chart never reads the Secret data. */}}
+{{- define "dagger-kubernetes.s3CredentialsChecksum" -}}
+{{- $material := dict
+  "secretName" (include "dagger-kubernetes.s3CredentialsSecret" .)
+  "accessKeyRef" (include "dagger-kubernetes.s3CredentialsAccessKey" .)
+  "secretKeyRef" (include "dagger-kubernetes.s3CredentialsSecretKey" .) -}}
+{{- if not (include "dagger-kubernetes.s3ExistingSecret" .) -}}
+{{- $_ := set $material "accessKey" (include "dagger-kubernetes.s3AccessKey" .) -}}
+{{- $_ := set $material "secretKey" (include "dagger-kubernetes.s3SecretKey" .) -}}
+{{- end -}}
+{{- $material | toJson | sha256sum -}}
 {{- end -}}
 
 {{/* Resolve the S3 endpoint for the image-cache mirrors. Explicit value wins;
@@ -344,6 +396,15 @@ pullSecrets is a plain list of Secret NAMES (the app-config contract). */}}
 {{- $pullSecrets = append $pullSecrets .name -}}
 {{- end -}}
 {{- toYaml (dict "image" $image "pullSecrets" $pullSecrets) -}}
+{{- end -}}
+
+{{/* An existing MinIO root Secret is meaningful only while the bundled MinIO
+subchart is enabled. Do not silently ignore a security-relevant credential
+setting when the operator disables the subchart. */}}
+{{- define "dagger-kubernetes.validateS3Credentials" -}}
+{{- if and (not .Values.minio.enabled) .Values.minio.existingSecret -}}
+{{- fail "minio.existingSecret requires minio.enabled=true; unset minio.existingSecret when using an external S3 provider and use the engine-s3-auth/AWS env credential path instead" -}}
+{{- end -}}
 {{- end -}}
 
 {{/* Fail closed when a check-run or workflow Job namespace cannot be reached by
@@ -731,8 +792,8 @@ upgrade. This helper instead emits a canonical JSON document (Go's json
 marshaler sorts map keys, so it is deterministic) holding exactly the data
 of the Secrets the chart renders in secret.yaml:
   <fullname>-admin-password, <fullname>-jwt, <fullname>-oauth,
-  <fullname>-github-integration-oauth, engine-s3-auth, engine-image-auth,
-  <fullname>-minting-ca, <fullname>-tls.
+  <fullname>-github-integration-oauth, engine-s3-auth (when chart-managed),
+  engine-image-auth, <fullname>-minting-ca, <fullname>-tls.
 Deliberate exclusions:
   * <fullname>-metrics-token: /metrics re-reads the token file on every
     request, so rotating the token requires no pod restart, and including a
@@ -741,6 +802,9 @@ Deliberate exclusions:
   * Secrets referenced via *Ref values are not rendered by this chart and
     never were part of the digest; changing a *Ref name/key updates the pod
     template env directly, which rolls the pods on its own.
+  * minio.existingSecret follows the same rule: its data is not hashed, its
+    name/key refs update the pod template directly, and rotating its data
+    requires an explicit workload rollout.
 */}}
 {{- define "dagger-kubernetes.secretChecksum" -}}
 {{- $secrets := dict -}}
@@ -757,7 +821,9 @@ Deliberate exclusions:
 {{- if and .Values.supervisor.config.forge.github.oauth.clientSecret (not .Values.supervisor.config.forge.github.oauth.clientSecretRef.name) -}}
 {{- $_ := set $secrets (printf "%s-github-integration-oauth" $fullname) (dict "client_secret" .Values.supervisor.config.forge.github.oauth.clientSecret) -}}
 {{- end -}}
+{{- if not (include "dagger-kubernetes.s3ExistingSecret" .) -}}
 {{- $_ := set $secrets "engine-s3-auth" (dict "accessKey" (include "dagger-kubernetes.s3AccessKey" .) "secretKey" (include "dagger-kubernetes.s3SecretKey" .)) -}}
+{{- end -}}
 {{- $_ := set $secrets "engine-image-auth" (dict ".dockerconfigjson" (.Values.supervisor.config.fleet.engineDockerConfig | default "e30K")) -}}
 {{- if and .Values.supervisor.dataplane.tls.caCrt .Values.supervisor.dataplane.tls.caKey -}}
 {{- $_ := set $secrets (printf "%s-minting-ca" $fullname) (dict "ca.crt" .Values.supervisor.dataplane.tls.caCrt "ca.key" .Values.supervisor.dataplane.tls.caKey) -}}
