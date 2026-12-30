@@ -135,6 +135,11 @@ spec:
         # Roll the pod when the rendered Zot config changes. ConfigMap-only
         # changes do not restart a Deployment by themselves.
         checksum/zot-config: {{ sha256sum $configJSON }}
+        {{- if eq $backend "s3" }}
+        # Roll Zot when chart-managed S3 credentials or the external Secret
+        # name/key refs change. External Secret data rotation remains manual.
+        checksum/s3-credentials: {{ include "dagger-kubernetes.s3CredentialsChecksum" $root }}
+        {{- end }}
       labels:
         app.kubernetes.io/name: {{ include "dagger-kubernetes.name" $root }}
         app.kubernetes.io/instance: {{ $root.Release.Name }}
@@ -173,19 +178,19 @@ spec:
             {{- if eq $backend "s3" }}
             # Zot's S3 driver uses the AWS SDK default credential chain; inject
             # the shared engine S3 credentials rather than embedding them in
-            # the ConfigMap.
+            # the ConfigMap. minio.existingSecret is referenced directly and required.
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
-                  name: engine-s3-auth
-                  key: accessKey
-                  optional: true
+                  name: {{ include "dagger-kubernetes.s3CredentialsSecret" $root }}
+                  key: {{ include "dagger-kubernetes.s3CredentialsAccessKey" $root }}
+                  optional: {{ not (include "dagger-kubernetes.s3ExistingSecret" $root) }}
             - name: AWS_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
-                  name: engine-s3-auth
-                  key: secretKey
-                  optional: true
+                  name: {{ include "dagger-kubernetes.s3CredentialsSecret" $root }}
+                  key: {{ include "dagger-kubernetes.s3CredentialsSecretKey" $root }}
+                  optional: {{ not (include "dagger-kubernetes.s3ExistingSecret" $root) }}
             {{- end }}
           livenessProbe:
             httpGet:

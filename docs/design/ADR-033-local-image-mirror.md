@@ -70,8 +70,10 @@ PVC).
   `forcepathstyle=true`, `secure=false`, `rootdirectory=/<slug>`. Credentials
   are **not** embedded in the ConfigMap: Zot uses the AWS SDK default
   credential chain, fed by `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env vars
-  injected from the existing `engine-s3-auth` Secret. Cached blobs live under
-  the `image-cache` bucket, namespaced per upstream by the root directory.
+  injected from the chart-managed `engine-s3-auth` Secret or, when
+  `minio.existingSecret` is set, directly from that Secret's `rootUser`/
+  `rootPassword` keys (ADR-083). Cached blobs live under the `image-cache`
+  bucket, namespaced per upstream by the root directory.
 - **Digest fidelity:** `http.compat: ["docker2s2"]` keeps Docker media types
   as-is, so upstream manifest digests are preserved (no OCI conversion / digest
   drift) and `@digest` pulls plus the supervisor's prune-by-digest keep working.

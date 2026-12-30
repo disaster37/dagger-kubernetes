@@ -825,13 +825,45 @@ Configure the shared S3 client under `supervisor.config.cache.s3`:
 | `supervisor.config.cache.s3.useSSL` | `false` | Use HTTPS for the S3 endpoint. |
 | `supervisor.config.cli.s3Bucket` / `supervisor.config.cli.s3Prefix` | `""` / `cli-cache` | CLI-tarball bucket + key prefix. |
 
-**Credentials:** the chart does NOT render S3 secrets into the ConfigMap.
-Create the `engine-s3-auth` Secret in the release namespace (keys `accessKey`
-and `secretKey`) — the image-cache mirrors read it directly for their S3
-storage — and the supervisor pods read the same keys from it via optional
-env injection (`DAGGER_KUBERNETES_CACHE_S3_ACCESS_KEY` /
-`DAGGER_KUBERNETES_CACHE_S3_SECRET_KEY`; when the Secret is absent the
-S3 client falls back to the AWS env credential chain):
+**Credentials:** the chart never renders S3 credentials into the ConfigMap.
+Bundled MinIO supports two modes:
+
+- **Explicit root values (default):** set `minio.rootUser` and
+  `minio.rootPassword`. The chart renders `engine-s3-auth` with keys
+  `accessKey`/`secretKey`; the supervisor and image-cache mirrors read that
+  Secret through optional env injection. Change the public `minioadmin`
+  defaults in production.
+- **Existing Secret:** set `minio.existingSecret` to a Secret containing the
+  keys `rootUser` and `rootPassword`. This takes precedence over
+  `minio.rootUser/rootPassword`, even when those values are still present. The
+  chart does **not** render `engine-s3-auth`; MinIO, the supervisor and the
+  image-cache mirrors all reference the existing Secret directly, with required
+  (non-optional) `secretKeyRef`s.
+
+```bash
+kubectl -n <namespace> create secret generic minio-root \
+  --from-literal=rootUser=... --from-literal=rootPassword=...
+```
+
+```yaml
+minio:
+  existingSecret: minio-root
+```
+
+When migrating an existing release, create the external Secret with the current
+credentials **before** `helm upgrade`: the chart stops managing
+`engine-s3-auth` and the subchart stops managing `<release>-minio`, so Helm
+removes both resources. To switch back to explicit values, set strong
+`minio.rootUser/rootPassword` values before upgrading.
+
+Rotating explicit root values updates the chart-managed Secrets and rolls the
+supervisor, MinIO and Zot mirrors through their checksum annotations. An
+existing Secret's data is not hashed: after rotating its values, roll out the
+MinIO, supervisor and image-cache workloads so they read the new credentials.
+`minio.existingSecret` requires `minio.enabled=true`; the render fails rather
+than silently ignoring it when the subchart is disabled. For an external S3
+provider (`minio.enabled=false`), provide `engine-s3-auth` yourself with keys
+`accessKey`/`secretKey`:
 
 ```bash
 kubectl -n <namespace> create secret generic engine-s3-auth \
@@ -1403,7 +1435,8 @@ subchart values.
 | `opentelemetry-collector.config.processors.batch.send_batch_size` / `send_batch_max_size` | int | `512` / `512` | Batch items cap bounding the loki exporter's push at ~32 MiB with the largest record the engine emits (65 586 B stdout chunks, measured on the filtered and baseline OTLP archives). Collector 0.108 cannot bound batches in bytes (no byte key passes schema validation), and batching cannot split a single oversized record, so this cap plus Loki's 64 MiB recv limit form the ingest ladder that ended the large-batch incident (3 581 records / 5.1 MB batch dropped against the 4 MiB default). See ADR-074. |
 
 | `minio.enabled` | bool | `true` | Install MinIO subchart (S3-compatible object store for the local image cache and the CLI cache). |
-| `minio.rootUser` / `minio.rootPassword` | string | `"minioadmin"` | MinIO root credentials (dev defaults; change in production). Rendered into the `engine-s3-auth` Secret. |
+| `minio.existingSecret` | string | `""` | Existing Secret with `rootUser`/`rootPassword` keys. Takes precedence over the explicit root values; MinIO, the supervisor and Zot mirrors reference it directly and `engine-s3-auth` is not rendered. |
+| `minio.rootUser` / `minio.rootPassword` | string | `"minioadmin"` | MinIO root credentials used when `minio.existingSecret` is empty (dev defaults; change in production). Rendered into `engine-s3-auth` as `accessKey`/`secretKey`. |
 | `minio.users` | array | `[]` | Extra MinIO users to create; empty (default) disables the subchart's built-in `console` user. |
 | `minio.buckets` | array | `[{name: dagger-cache}, {name: image-cache}]` | Buckets created on install by the MinIO chart's post-install hook (`image-cache` backs the local image mirror). |
 | `tempo.enabled` | bool | `true` | Install Grafana Tempo subchart (traces). |
