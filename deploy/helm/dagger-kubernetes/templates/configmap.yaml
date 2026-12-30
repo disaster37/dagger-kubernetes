@@ -1,4 +1,5 @@
 {{- include "dagger-kubernetes.validateRunnerNamespaces" . }}
+{{- include "dagger-kubernetes.validateS3Credentials" . }}
 {{- if eq (include "dagger-kubernetes.dataplaneTLSProvider" .) "external" }}
 {{- if not (or .Values.dataCert.enabled (ne (include "dagger-kubernetes.dataTLSSecretName" .) "")) }}
 {{- if not (and .Values.supervisor.dataplane.tls.crt .Values.supervisor.dataplane.tls.key) }}
@@ -190,8 +191,9 @@ data:
         endpoint: {{ include "dagger-kubernetes.s3Endpoint" . | quote }}
         use_ssl: {{ .Values.supervisor.config.cache.s3.useSSL }}
         # Credentials are intentionally absent: the supervisor reads them from
-        # the engine-s3-auth Secret via the DAGGER_KUBERNETES_CACHE_S3_* env
-        # vars (empty falls back to the AWS env credential chain).
+        # the shared S3 credentials Secret via DAGGER_KUBERNETES_CACHE_S3_* env
+        # vars (chart-managed engine-s3-auth or minio.existingSecret; optional
+        # empty refs fall back to the AWS env credential chain).
       remote:
         enabled: {{ .Values.supervisor.config.cache.remote.enabled }}
         bucket: {{ .Values.supervisor.config.cache.remote.bucket | quote }}
